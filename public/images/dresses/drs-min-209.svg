@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pearlLace" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F5F3EE"/>
+      <stop offset="100%" stop-color="#E5E0D5"/>
+    </linearGradient>
+    <pattern id="lacePat" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="6" cy="6" r="3" fill="none" stroke="#CBD5E1" stroke-width="0.7" opacity="0.65"/>
+      <circle cx="6" cy="6" r="1" fill="#E2E8F0" opacity="0.8"/>
+    </pattern>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="74" ry="11" fill="url(#floorShadow)"/>
+  <path d="M166 66 L184 66 L200 84 L216 66 L234 66 L252 126 L236 134 L232 110 L234 162 L274 282 Q200 296 126 282 L166 162 L168 110 L164 134 L148 126 Z" fill="url(#pearlLace)" stroke="#CBD5E1" stroke-width="1.3"/>
+     <path d="M166 66 L184 66 L200 84 L216 66 L234 66 L252 126 L236 134 L232 110 L234 162 L274 282 Q200 296 126 282 L166 162 L168 110 L164 134 L148 126 Z" fill="url(#lacePat)"/>
+     <path d="M166 162 Q200 168 234 162" fill="none" stroke="#94A3B8" stroke-width="1.2"/>
+</svg>

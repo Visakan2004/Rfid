@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="aubAnar" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="50%" stop-color="#5B21B6"/>
+      <stop offset="100%" stop-color="#3B0764"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="82" ry="12" fill="url(#floorShadow)"/>
+  <path d="M170 64 L200 88 L230 64 L264 88 L286 196 L260 204 L240 132 L236 164 L296 336 Q200 356 104 336 L164 164 L160 132 L140 204 L114 196 L136 88 Z" fill="url(#aubAnar)" stroke="#2E1065" stroke-width="1.3"/>
+     <path d="M164 164 Q200 172 236 164" stroke="#F59E0B" stroke-width="2"/>
+     <path d="M126 320 Q200 338 274 320" fill="none" stroke="#F59E0B" stroke-width="2.5"/>
+     <path d="M174 170 L138 338 M200 172 L200 344 M226 170 L262 338" stroke="#DDD6FE" stroke-width="1.1" opacity="0.4"/>
+</svg>

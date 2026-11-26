@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="kanjRed" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="50%" stop-color="#991B1B"/>
+      <stop offset="100%" stop-color="#6B0F1A"/>
+    </linearGradient>
+    <linearGradient id="goldZari" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="50%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FACC15"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="82" ry="12" fill="url(#floorShadow)"/>
+  <!-- Draped Pallu & Pleated Skirt -->
+     <path d="M142 74 L216 74 L244 156 L262 342 Q200 356 132 342 L148 164 Z" fill="url(#kanjRed)" stroke="#580B13" stroke-width="1.3"/>
+     <!-- Diagonal Pallu Sash -->
+     <path d="M142 74 L258 176 L244 214 L132 108 Z" fill="#B91C1C" stroke="url(#goldZari)" stroke-width="3.5"/>
+     <!-- Zari Gold Bottom Border -->
+     <path d="M134 318 Q200 330 260 318 L262 342 Q200 356 132 342 Z" fill="url(#goldZari)" opacity="0.9"/>
+     <!-- Pleats -->
+     <line x1="176" y1="168" x2="168" y2="342" stroke="#FDE047" stroke-width="1" opacity="0.45"/>
+     <line x1="194" y1="172" x2="192" y2="346" stroke="#FDE047" stroke-width="1" opacity="0.45"/>
+     <line x1="212" y1="172" x2="216" y2="344" stroke="#FDE047" stroke-width="1" opacity="0.45"/>
+</svg>

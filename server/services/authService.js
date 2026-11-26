@@ -1,0 +1,391 @@
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import { recordAudit } from './auditService.js';
+
+export function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+export function generateToken(bytes = 32) {
+  return crypto.randomBytes(bytes).toString('hex');
+}
+
+export function createAuthService(db, config, logger) {
+  const bcryptRounds = config.nodeEnv === 'test' ? 4 : 10;
+
+  function hashPassword(plainText) {
+    return bcrypt.hashSync(plainText, bcryptRounds);
+  }
+
+  function verifyPassword(plainText, hash) {
+    return bcrypt.compareSync(plainText, hash);
+  }
+
+  function getUserAuthContext(userId) {
+    const user = db.prepare(`
+      SELECT u.id, u.username, u.email, u.full_name, u.status, u.assigned_store_id,
+             u.last_login_at, u.preferences_json, u.created_at, s.name AS assigned_store_name
+      FROM users u
+      LEFT JOIN stores s ON s.id = u.assigned_store_id
+      WHERE u.id = ? AND u.deleted_at IS NULL
+    `).get(userId);
+
+    if (!user) return null;
+
+    const roles = db.prepare(`
+      SELECT r.id, r.name, r.slug
+      FROM roles r
+      JOIN user_roles ur ON ur.role_id = r.id
+      WHERE ur.user_id = ?
+      ORDER BY r.id ASC
+    `).all(userId);
+
+    const permissionsRows = db.prepare(`
+      SELECT DISTINCT p.code
+      FROM permissions p
+      JOIN role_permissions rp ON rp.permission_id = p.id
+      JOIN user_roles ur ON ur.role_id = rp.role_id
+      WHERE ur.user_id = ?
+      ORDER BY p.code ASC
+    `).all(userId);
+
+    return {
+      ...user,
+      preferences: safeParseJson(user.preferences_json, {}),
+      roles,
+      roleSlugs: roles.map((r) => r.slug),
+      primaryRole: roles[0]?.name ?? 'User',
+      permissions: permissionsRows.map((p) => p.code),
+    };
+  }
+
+  function login({ identifier, password, rememberMe = false, ipAddress = 'unknown', userAgent = '' }) {
+    const normalized = String(identifier || '').trim().toLowerCase();
+    const user = db.prepare(`
+      SELECT id, username, email, full_name, password_hash, status, assigned_store_id,
+             failed_login_attempts, locked_until, deleted_at
+      FROM users
+      WHERE (LOWER(email) = ? OR LOWER(username) = ?) AND deleted_at IS NULL
+    `).get(normalized, normalized);
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    if (!user) {
+      db.prepare(`
+        INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+        VALUES (?, ?, 0, 'invalid_credentials')
+      `).run(normalized, ipAddress);
+      recordAudit(db, {
+        actorEmail: normalized,
+        action: 'auth.login_failed',
+        resourceType: 'auth',
+        ipAddress,
+        metadata: { reason: 'user_not_found' },
+      });
+      return { ok: false, status: 401, code: 'INVALID_CREDENTIALS', message: 'Invalid email/username or password.' };
+    }
+
+    if (user.status === 'inactive') {
+      db.prepare(`
+        INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+        VALUES (?, ?, 0, 'account_inactive')
+      `).run(normalized, ipAddress);
+      recordAudit(db, {
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'auth.login_failed',
+        resourceType: 'user',
+        resourceId: user.id,
+        ipAddress,
+        metadata: { reason: 'account_inactive' },
+      });
+      return { ok: false, status: 403, code: 'ACCOUNT_INACTIVE', message: 'Your account is deactivated. Contact an administrator.' };
+    }
+
+    // Check active lockout
+    if (user.status === 'locked' || (user.locked_until && new Date(user.locked_until) > now)) {
+      if (user.locked_until && new Date(user.locked_until) <= now && user.status === 'locked') {
+        db.prepare(`UPDATE users SET status = 'active', failed_login_attempts = 0, locked_until = NULL WHERE id = ?`).run(user.id);
+      } else {
+        const retryMinutes = user.locked_until
+          ? Math.max(1, Math.ceil((new Date(user.locked_until).getTime() - now.getTime()) / 60000))
+          : config.lockoutDurationMin;
+        db.prepare(`
+          INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+          VALUES (?, ?, 0, 'account_locked')
+        `).run(normalized, ipAddress);
+        return {
+          ok: false,
+          status: 423,
+          code: 'ACCOUNT_LOCKED',
+          message: `Account temporarily locked due to repeated failed attempts. Try again in ${retryMinutes} minute(s).`,
+        };
+      }
+    }
+
+    const passwordValid = verifyPassword(password, user.password_hash);
+    if (!passwordValid) {
+      const nextAttempts = (user.failed_login_attempts || 0) + 1;
+      const shouldLock = nextAttempts >= config.lockoutThreshold;
+      const lockedUntil = shouldLock
+        ? new Date(now.getTime() + config.lockoutDurationMin * 60 * 1000).toISOString()
+        : null;
+
+      db.prepare(`
+        UPDATE users
+        SET failed_login_attempts = ?,
+            status = CASE WHEN ? = 1 THEN 'locked' ELSE status END,
+            locked_until = COALESCE(?, locked_until),
+            updated_at = ?
+        WHERE id = ?
+      `).run(nextAttempts, shouldLock ? 1 : 0, lockedUntil, nowIso, user.id);
+
+      db.prepare(`
+        INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+        VALUES (?, ?, 0, ?)
+      `).run(normalized, ipAddress, shouldLock ? 'locked_after_failures' : 'invalid_password');
+
+      recordAudit(db, {
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: shouldLock ? 'auth.account_locked' : 'auth.login_failed',
+        resourceType: 'user',
+        resourceId: user.id,
+        ipAddress,
+        metadata: { attempts: nextAttempts, locked: shouldLock },
+      });
+
+      if (shouldLock) {
+        return {
+          ok: false,
+          status: 423,
+          code: 'ACCOUNT_LOCKED',
+          message: `Account locked for ${config.lockoutDurationMin} minutes after ${config.lockoutThreshold} failed login attempts.`,
+        };
+      }
+      return { ok: false, status: 401, code: 'INVALID_CREDENTIALS', message: 'Invalid email/username or password.' };
+    }
+
+    // Success: reset failure counters and issue session
+    db.prepare(`
+      UPDATE users
+      SET failed_login_attempts = 0,
+          locked_until = NULL,
+          status = 'active',
+          last_login_at = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(nowIso, nowIso, user.id);
+
+    const sessionId = generateToken(16);
+    const rawSessionToken = generateToken(32);
+    const tokenHash = sha256(rawSessionToken);
+    const csrfToken = generateToken(24);
+    const ttlMs = rememberMe
+      ? config.rememberMeDays * 24 * 60 * 60 * 1000
+      : config.sessionTtlHours * 60 * 60 * 1000;
+    const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+
+    db.prepare(`
+      INSERT INTO sessions (id, user_id, token_hash, csrf_token, remember_me, ip_address, user_agent, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(sessionId, user.id, tokenHash, csrfToken, rememberMe ? 1 : 0, ipAddress, userAgent.slice(0, 255), expiresAt);
+
+    db.prepare(`
+      INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+      VALUES (?, ?, 1, NULL)
+    `).run(normalized, ipAddress);
+
+    recordAudit(db, {
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.login_success',
+      resourceType: 'session',
+      resourceId: sessionId,
+      ipAddress,
+      metadata: { rememberMe: Boolean(rememberMe) },
+    });
+
+    const authUser = getUserAuthContext(user.id);
+    logger?.info('User logged in', { userId: user.id, email: user.email });
+
+    return {
+      ok: true,
+      rawSessionToken,
+      csrfToken,
+      expiresAt,
+      ttlMs,
+      user: authUser,
+    };
+  }
+
+  function validateSession(rawSessionToken) {
+    if (!rawSessionToken) return null;
+    const tokenHash = sha256(rawSessionToken);
+    const session = db.prepare(`
+      SELECT id, user_id, csrf_token, remember_me, expires_at, revoked_at
+      FROM sessions
+      WHERE token_hash = ?
+    `).get(tokenHash);
+
+    if (!session || session.revoked_at) return null;
+    if (new Date(session.expires_at) <= new Date()) {
+      db.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ?`).run(new Date().toISOString(), session.id);
+      return null;
+    }
+
+    const user = getUserAuthContext(session.user_id);
+    if (!user || user.status !== 'active') {
+      return null;
+    }
+
+    db.prepare(`UPDATE sessions SET last_activity_at = ? WHERE id = ?`).run(new Date().toISOString(), session.id);
+    return { session, user };
+  }
+
+  function logout(rawSessionToken, ipAddress = 'unknown') {
+    if (!rawSessionToken) return;
+    const tokenHash = sha256(rawSessionToken);
+    const session = db.prepare(`
+      SELECT s.id, s.user_id, u.email
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ?
+    `).get(tokenHash);
+
+    if (session) {
+      db.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ?`).run(new Date().toISOString(), session.id);
+      recordAudit(db, {
+        actorUserId: session.user_id,
+        actorEmail: session.email,
+        action: 'auth.logout',
+        resourceType: 'session',
+        resourceId: session.id,
+        ipAddress,
+      });
+    }
+  }
+
+  function requestPasswordReset(email, ipAddress = 'unknown') {
+    const normalized = String(email || '').trim().toLowerCase();
+    const user = db.prepare(`
+      SELECT id, email, full_name, status FROM users WHERE LOWER(email) = ? AND deleted_at IS NULL
+    `).get(normalized);
+
+    if (!user || user.status === 'inactive') {
+      recordAudit(db, {
+        actorEmail: normalized,
+        action: 'auth.password_reset_requested',
+        resourceType: 'auth',
+        ipAddress,
+        metadata: { matched: false },
+      });
+      return { delivered: true };
+    }
+
+    const rawToken = generateToken(24);
+    const tokenHash = sha256(rawToken);
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+    // Invalidate prior unused tokens
+    db.prepare(`UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL`).run(new Date().toISOString(), user.id);
+    db.prepare(`
+      INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+      VALUES (?, ?, ?)
+    `).run(user.id, tokenHash, expiresAt);
+
+    recordAudit(db, {
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.password_reset_requested',
+      resourceType: 'user',
+      resourceId: user.id,
+      ipAddress,
+      metadata: { matched: true },
+    });
+
+    // Only expose verification preview token in non-production environments for QA/demo
+    return {
+      delivered: true,
+      ...(config.isProduction ? {} : { devVerificationToken: rawToken, expiresAt }),
+    };
+  }
+
+  function resetPassword({ token, newPassword, ipAddress = 'unknown' }) {
+    const tokenHash = sha256(String(token || '').trim());
+    const row = db.prepare(`
+      SELECT prt.id, prt.user_id, prt.expires_at, prt.used_at, u.email, u.status
+      FROM password_reset_tokens prt
+      JOIN users u ON u.id = prt.user_id
+      WHERE prt.token_hash = ? AND u.deleted_at IS NULL
+    `).get(tokenHash);
+
+    if (!row || row.used_at || new Date(row.expires_at) <= new Date()) {
+      return { ok: false, status: 400, message: 'Password reset token is invalid or has expired.' };
+    }
+
+    if (row.status === 'inactive') {
+      return { ok: false, status: 403, message: 'Account is inactive.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const newHash = hashPassword(newPassword);
+
+    db.prepare(`UPDATE users SET password_hash = ?, failed_login_attempts = 0, locked_until = NULL, status = 'active', updated_at = ? WHERE id = ?`).run(newHash, nowIso, row.user_id);
+    db.prepare(`UPDATE password_reset_tokens SET used_at = ? WHERE id = ?`).run(nowIso, row.id);
+    db.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(nowIso, row.user_id);
+
+    recordAudit(db, {
+      actorUserId: row.user_id,
+      actorEmail: row.email,
+      action: 'auth.password_reset_completed',
+      resourceType: 'user',
+      resourceId: row.user_id,
+      ipAddress,
+    });
+
+    return { ok: true };
+  }
+
+  function changePassword({ userId, currentPassword, newPassword, ipAddress = 'unknown' }) {
+    const user = db.prepare(`SELECT id, email, password_hash FROM users WHERE id = ? AND deleted_at IS NULL`).get(userId);
+    if (!user) return { ok: false, status: 404, message: 'User not found.' };
+    if (!verifyPassword(currentPassword, user.password_hash)) {
+      return { ok: false, status: 400, message: 'Current password is incorrect.' };
+    }
+    const nowIso = new Date().toISOString();
+    db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(hashPassword(newPassword), nowIso, userId);
+
+    recordAudit(db, {
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.password_changed',
+      resourceType: 'user',
+      resourceId: user.id,
+      ipAddress,
+    });
+
+    return { ok: true };
+  }
+
+  return {
+    hashPassword,
+    verifyPassword,
+    getUserAuthContext,
+    login,
+    validateSession,
+    logout,
+    requestPasswordReset,
+    resetPassword,
+    changePassword,
+  };
+}
+
+function safeParseJson(str, fallback) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}

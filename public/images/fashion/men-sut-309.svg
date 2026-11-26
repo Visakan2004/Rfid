@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="noirSuit" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#272D38"/>
+      <stop offset="50%" stop-color="#161A22"/>
+      <stop offset="100%" stop-color="#0B0E14"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="82" ry="12" fill="url(#floorShadow)"/>
+  <!-- Suit Trousers beneath -->
+     <path d="M158 220 L242 220 L236 346 L206 346 L200 248 L194 346 L164 346 Z" fill="#0D1017" stroke="#05070A" stroke-width="1.2"/>
+     <!-- Crisp White Shirt V -->
+     <polygon points="176,58 224,58 200,136" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.8"/>
+     <polygon points="196,68 204,68 202,126 198,126" fill="#1E293B"/>
+     <!-- Suit Jacket -->
+     <path d="M168 58 L200 132 L232 58 L272 80 L300 218 L274 226 L256 140 L256 266 L200 274 L144 266 L144 140 L126 226 L100 218 L128 80 Z" fill="url(#noirSuit)" stroke="#05070A" stroke-width="1.3"/>
+     <polygon points="168,58 148,104 168,112 200,144" fill="#1D222C" stroke="#334155" stroke-width="0.8"/>
+     <polygon points="232,58 252,104 232,112 200,144" fill="#1D222C" stroke="#334155" stroke-width="0.8"/>
+     <circle cx="200" cy="182" r="2.8" fill="#475569"/>
+     <circle cx="200" cy="212" r="2.8" fill="#475569"/>
+</svg>

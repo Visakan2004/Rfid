@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crimsonVelvet" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="48%" stop-color="#881337"/>
+      <stop offset="100%" stop-color="#4C0519"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="74" ry="11" fill="url(#floorShadow)"/>
+  <path d="M166 64 L164 96" stroke="#881337" stroke-width="4" stroke-linecap="round"/>
+     <path d="M234 64 L236 96" stroke="#881337" stroke-width="4" stroke-linecap="round"/>
+     <path d="M162 94 Q182 86 200 96 Q218 86 238 94 L240 166 L252 316 Q200 330 148 316 L160 166 Z" fill="url(#crimsonVelvet)" stroke="#4C0519" stroke-width="1.2"/>
+     <path d="M164 134 Q200 148 236 134 M162 158 Q200 172 238 158 M160 184 Q200 198 240 184" fill="none" stroke="#FDA4AF" stroke-width="1.4" opacity="0.4"/>
+</svg>

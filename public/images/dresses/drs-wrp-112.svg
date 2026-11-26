@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="terraWrap" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#D98162"/>
+      <stop offset="50%" stop-color="#BD6244"/>
+      <stop offset="100%" stop-color="#96462C"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="74" ry="11" fill="url(#floorShadow)"/>
+  <path d="M156 66 L178 66 L200 124 L222 66 L244 66 L266 118 L246 128 L236 106 L236 168 L278 318 Q200 340 122 318 L164 168 L164 106 L154 128 L134 118 Z" fill="url(#terraWrap)" stroke="#7C3720" stroke-width="1.2"/>
+     <path d="M178 68 L220 166" fill="none" stroke="#7C3720" stroke-width="1.5"/>
+     <rect x="162" y="164" width="76" height="11" rx="3" fill="#9E4A2F" stroke="#6E2E19" stroke-width="1"/>
+     <path d="M214 175 L230 226 L220 229 L208 175 Z" fill="#A65034" stroke="#6E2E19" stroke-width="0.9"/>
+     <path d="M196 175 Q208 245 228 326" fill="none" stroke="#F6CBB9" stroke-width="1.6" opacity="0.42"/>
+</svg>

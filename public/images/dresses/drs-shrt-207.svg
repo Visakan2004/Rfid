@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="skyPoplin" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="50%" stop-color="#BAE6FD"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <pattern id="blueStripe" width="10" height="10" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#0284C7" stroke-width="1" opacity="0.28"/>
+    </pattern>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="74" ry="11" fill="url(#floorShadow)"/>
+  <path d="M170 62 L184 54 L200 66 L216 54 L230 62 L264 118 L244 134 L236 112 L238 168 L276 322 Q200 340 124 322 L162 168 L164 112 L156 134 L136 118 Z" fill="url(#skyPoplin)" stroke="#0369A1" stroke-width="1.2"/>
+     <path d="M170 62 L184 54 L200 66 L216 54 L230 62 L264 118 L244 134 L236 112 L238 168 L276 322 Q200 340 124 322 L162 168 L164 112 L156 134 L136 118 Z" fill="url(#blueStripe)"/>
+     <polygon points="184,54 200,72 174,78" fill="#FFFFFF" stroke="#0369A1" stroke-width="0.9"/>
+     <polygon points="216,54 200,72 226,78" fill="#FFFFFF" stroke="#0369A1" stroke-width="0.9"/>
+     <line x1="200" y1="72" x2="200" y2="328" stroke="#0369A1" stroke-width="1.2" opacity="0.5"/>
+     <rect x="160" y="164" width="80" height="10" rx="2" fill="#0284C7" opacity="0.8"/>
+</svg>

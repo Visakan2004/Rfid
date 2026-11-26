@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sageSilk" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#A7C4B5"/>
+      <stop offset="50%" stop-color="#7FA391"/>
+      <stop offset="100%" stop-color="#5B7E6C"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="356" rx="74" ry="11" fill="url(#floorShadow)"/>
+  <path d="M168 62 L166 96" stroke="#5B7E6C" stroke-width="4" stroke-linecap="round"/>
+     <path d="M234 74 L236 102" stroke="#5B7E6C" stroke-width="3.5" stroke-linecap="round"/>
+     <path d="M165 94 L238 100 L236 168 L266 306 Q206 330 138 294 L162 168 Z" fill="url(#sageSilk)" stroke="#496858" stroke-width="1.2"/>
+     <path d="M166 104 Q202 140 235 128" fill="none" stroke="#DCEBE3" stroke-width="2" opacity="0.6"/>
+     <path d="M164 136 Q200 162 234 150" fill="none" stroke="#DCEBE3" stroke-width="1.5" opacity="0.45"/>
+     <path d="M180 174 Q194 240 210 318" fill="none" stroke="#486657" stroke-width="1.4" opacity="0.35"/>
+</svg>

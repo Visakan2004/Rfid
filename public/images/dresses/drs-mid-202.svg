@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="espressoKnit" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#61463B"/>
+      <stop offset="50%" stop-color="#473229"/>
+      <stop offset="100%" stop-color="#31211B"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="364" rx="76" ry="12" fill="url(#floorShadow)"/>
+  <path d="M172 58 L228 58 L254 88 L266 196 L248 202 L238 118 L234 166 L246 336 Q200 342 154 336 L166 166 L162 118 L152 202 L134 196 L146 88 Z" fill="url(#espressoKnit)" stroke="#261914" stroke-width="1.2"/>
+     <path d="M178 66 Q200 76 222 66" fill="none" stroke="#856558" stroke-width="2" opacity="0.5"/>
+     <path d="M180 80 L176 334 M190 78 L188 336 M200 78 L200 336 M210 78 L212 336 M220 80 L224 334" stroke="#261914" stroke-width="1" opacity="0.32"/>
+</svg>

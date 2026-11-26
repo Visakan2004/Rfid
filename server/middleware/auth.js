@@ -1,0 +1,122 @@
+export const SESSION_COOKIE_NAME = 'rfid_session';
+export const CSRF_COOKIE_NAME = 'rfid_csrf';
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+export function createAuthMiddleware(authService, config) {
+  function setAuthCookies(res, { rawSessionToken, csrfToken, ttlMs }) {
+    const baseOpts = {
+      sameSite: 'lax',
+      secure: config.cookieSecure,
+      path: '/',
+      maxAge: ttlMs,
+    };
+
+    res.cookie(SESSION_COOKIE_NAME, rawSessionToken, {
+      ...baseOpts,
+      httpOnly: true,
+    });
+
+    res.cookie(CSRF_COOKIE_NAME, csrfToken, {
+      ...baseOpts,
+      httpOnly: false,
+    });
+  }
+
+  function clearAuthCookies(res) {
+    res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
+  }
+
+  function authenticate(req, res, next) {
+    const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
+    const validated = authService.validateSession(rawToken);
+    if (!validated) {
+      return res.status(401).json({
+        error: 'UNAUTHORIZED',
+        message: 'Authentication required. Please sign in.',
+      });
+    }
+
+    req.auth = validated;
+    return next();
+  }
+
+  function verifyCsrf(req, res, next) {
+    if (SAFE_METHODS.has(req.method)) return next();
+    if (!req.auth) return next();
+
+    const headerToken = req.get('x-csrf-token');
+    const cookieToken = req.cookies?.[CSRF_COOKIE_NAME];
+    if (!headerToken || !cookieToken || headerToken !== cookieToken || headerToken !== req.auth.session.csrf_token) {
+      return res.status(403).json({
+        error: 'CSRF_INVALID',
+        message: 'Invalid or missing CSRF token.',
+      });
+    }
+    return next();
+  }
+
+  function requirePermission(permissionCode) {
+    return (req, res, next) => {
+      if (!req.auth) {
+        return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      if (req.auth.user.roleSlugs.includes('super_admin')) {
+        return next();
+      }
+      if (!req.auth.user.permissions.includes(permissionCode)) {
+        return res.status(403).json({
+          error: 'FORBIDDEN',
+          message: `Missing required permission: ${permissionCode}`,
+        });
+      }
+      return next();
+    };
+  }
+
+  function requireAnyPermission(permissionCodes) {
+    return (req, res, next) => {
+      if (!req.auth) {
+        return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      if (req.auth.user.roleSlugs.includes('super_admin')) {
+        return next();
+      }
+      const hasAny = permissionCodes.some((code) => req.auth.user.permissions.includes(code));
+      if (!hasAny) {
+        return res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'You do not have permission to perform this action.',
+        });
+      }
+      return next();
+    };
+  }
+
+  function requireRole(...allowedSlugs) {
+    return (req, res, next) => {
+      if (!req.auth) {
+        return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+      const hasRole = req.auth.user.roleSlugs.some((slug) => allowedSlugs.includes(slug));
+      if (!hasRole) {
+        return res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Your role is not authorized for this resource.',
+        });
+      }
+      return next();
+    };
+  }
+
+  return {
+    setAuthCookies,
+    clearAuthCookies,
+    authenticate,
+    verifyCsrf,
+    requirePermission,
+    requireAnyPermission,
+    requireRole,
+  };
+}

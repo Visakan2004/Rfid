@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="noirCrepe" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#303644"/>
+      <stop offset="45%" stop-color="#1E232E"/>
+      <stop offset="100%" stop-color="#11151C"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="364" rx="76" ry="12" fill="url(#floorShadow)"/>
+  <path d="M162 66 L176 66 L178 106 L222 106 L224 66 L238 66 L246 166 L260 334 Q200 340 140 334 L154 166 Z" fill="url(#noirCrepe)" stroke="#0D1017" stroke-width="1.2"/>
+     <path d="M178 106 L222 106" stroke="#475569" stroke-width="1.2" opacity="0.55"/>
+     <path d="M174 108 Q176 146 170 172" fill="none" stroke="#475569" stroke-width="1.2" opacity="0.45"/>
+     <path d="M226 108 Q224 146 230 172" fill="none" stroke="#475569" stroke-width="1.2" opacity="0.45"/>
+     <path d="M156 170 L244 170" stroke="#0B0E14" stroke-width="2" opacity="0.7"/>
+     <path d="M200 172 L200 334" stroke="#334155" stroke-width="1" opacity="0.35"/>
+</svg>

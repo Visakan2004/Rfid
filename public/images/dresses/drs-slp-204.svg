@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <defs>
+    <radialGradient id="studioBg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rubySlip" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#A62D44"/>
+      <stop offset="45%" stop-color="#7C1B2F"/>
+      <stop offset="100%" stop-color="#510E1D"/>
+    </linearGradient>
+    <linearGradient id="rubyHighlight" x1="0%" y1="0%" x2="100%" y2="30%">
+      <stop offset="0%" stop-color="#E16B82" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#510E1D" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#studioBg)"/>
+  <ellipse cx="200" cy="364" rx="76" ry="12" fill="url(#floorShadow)"/>
+  <path d="M170 60 L166 96" stroke="#6B1527" stroke-width="2.5" stroke-linecap="round"/>
+     <path d="M230 60 L234 96" stroke="#6B1527" stroke-width="2.5" stroke-linecap="round"/>
+     <path d="M164 94 Q200 116 236 94 L238 164 L268 344 Q218 332 140 296 L162 164 Z" fill="url(#rubySlip)" stroke="#490C19" stroke-width="1.2"/>
+     <path d="M168 100 Q200 132 232 100 Q218 148 190 220 Q168 156 168 100 Z" fill="url(#rubyHighlight)"/>
+     <path d="M214 166 Q228 248 252 336" fill="none" stroke="#E87C91" stroke-width="2" opacity="0.38"/>
+</svg>
