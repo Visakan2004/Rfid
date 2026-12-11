@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { DEPARTMENT_SHORT_LABELS } from '../utils/catalogueTaxonomy.js';
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -246,7 +247,7 @@ export default function DressGallery({
                 const isCompared = compareIds.includes(d.id);
                 const intensityPct = Math.round(((d.sessions || 0) / maxSessions) * 100);
                 const imgUrl = resolveSafeProductImage(d);
-                const deptLabel = d.department === 'men' ? "Men's" : "Women's";
+                const deptLabel = DEPARTMENT_SHORT_LABELS[d.department] || d.department || 'Apparel';
                 const sz = d.size || d.dress_size;
                 const clr = d.color || d.dress_color || '-';
                 const catLabel = d.category_name || d.subcategory || d.dress_type || 'Fashion';
@@ -447,7 +448,7 @@ export default function DressGallery({
                     )}
                   </div>
                   <div>
-                    <div className="text-[11px] font-mono text-[#64748B]">{d.sku} • {d.department === 'men' ? "Men's" : "Women's"}</div>
+                    <div className="text-[11px] font-mono text-[#64748B]">{d.sku} • {DEPARTMENT_SHORT_LABELS[d.department] || d.department}</div>
                     <div className="text-[13px] font-semibold text-[#172033] leading-snug mt-0.5">{d.name}</div>
                     <div className="text-[11px] text-[#64748B] mt-0.5">
                       {d.category_name || d.subcategory || d.dress_type} • Size {d.size || d.dress_size} • {d.color || d.dress_color}

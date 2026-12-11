@@ -294,7 +294,7 @@ export function createOverheadRfidService(db) {
     return { enabled: true, alreadySeeded: true };
   }
 
-  function toggleSimulation({ enabled, action = 'toggle', count = 12 } = {}) {
+  function toggleSimulation({ enabled, action = 'toggle', count = 12, department = '', scenario = 'mixed' } = {}) {
     const nextVal = enabled !== undefined ? (enabled ? 'true' : 'false') : (isSimulationEnabled() ? 'true' : 'false');
     db.prepare(`
       INSERT INTO system_settings (setting_key, setting_value, value_type, category, description)
@@ -315,9 +315,14 @@ export function createOverheadRfidService(db) {
 
     if (action === 'emit') {
       ensureOverheadSeeded();
-      const items = db.prepare('SELECT * FROM overhead_products WHERE is_simulated = 1 ORDER BY RANDOM() LIMIT ?').all(Math.min(50, Math.max(1, Number(count) || 12)));
+      const safeDept = department === 'men' || department === 'women' ? department : '';
+      const limitCount = Math.min(50, Math.max(1, Number(count) || 12));
+      const items = safeDept
+        ? db.prepare('SELECT * FROM overhead_products WHERE is_simulated = 1 AND department = ? ORDER BY RANDOM() LIMIT ?').all(safeDept, limitCount)
+        : db.prepare('SELECT * FROM overhead_products WHERE is_simulated = 1 ORDER BY RANDOM() LIMIT ?').all(limitCount);
       const nowMs = Date.now();
       let inserted = 0;
+      const sampleEvents = [];
       withTransaction(db, () => {
         const insertDet = db.prepare(`
           INSERT INTO overhead_detections (
@@ -326,19 +331,55 @@ export function createOverheadRfidService(db) {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         `);
         items.forEach((item, idx) => {
-          const zones = db.prepare('SELECT * FROM overhead_zones WHERE store_id = ?').all(item.store_id);
-          const targetZ = zones[idx % zones.length];
-          const rdr = db.prepare('SELECT * FROM overhead_readers WHERE store_id = ? AND (primary_zone_id = ? OR coverage_zone_codes LIKE ?) LIMIT 1').get(item.store_id, targetZ.id, `%${targetZ.code}%`);
+          const allZones = db.prepare('SELECT * FROM overhead_zones WHERE store_id = ?').all(item.store_id);
+          let candidateZones = allZones;
+          if (scenario === 'fitting_room') {
+            const fitZ = allZones.filter((z) => z.zone_type === 'fitting_room');
+            if (fitZ.length > 0) candidateZones = fitZ;
+          } else if (scenario === 'transfer') {
+            const nonHome = allZones.filter((z) => z.id !== item.home_zone_id);
+            if (nonHome.length > 0) candidateZones = nonHome;
+          } else if (scenario === 'presence') {
+            const homeOrDisplay = allZones.filter((z) => z.id === item.home_zone_id || z.zone_type === 'display');
+            if (homeOrDisplay.length > 0) candidateZones = homeOrDisplay;
+          }
+          const targetZ = candidateZones[idx % candidateZones.length] || allZones[0];
+          const fromZ = allZones.find((z) => z.id === item.home_zone_id) || null;
+          const rdr = db.prepare('SELECT * FROM overhead_readers WHERE store_id = ? AND (primary_zone_id = ? OR coverage_zone_codes LIKE ?) LIMIT 1').get(item.store_id, targetZ?.id, `%${targetZ?.code}%`);
           if (!targetZ || !rdr) return;
-          const mv = targetZ.zone_type === 'fitting_room' ? 'entry' : targetZ.zone_type === 'display' ? 'return_to_display' : 'transfer';
+          const mv = scenario === 'presence'
+            ? 'presence'
+            : targetZ.zone_type === 'fitting_room'
+              ? 'entry'
+              : targetZ.zone_type === 'display'
+                ? 'return_to_display'
+                : 'transfer';
+          const dwellSec = 45 + ((idx * 19) % 210);
+          const tsIso = new Date(nowMs - idx * 2000).toISOString();
+          const uid = `OH-LIVE-SIM-${nowMs}-${idx}`;
           insertDet.run(
-            `OH-LIVE-SIM-${nowMs}-${idx}`, item.id, item.epc, item.store_id, targetZ.id, item.home_zone_id,
-            rdr.id, rdr.reader_code, mv, 45 + (idx * 19) % 210, 3, -49.5, new Date(nowMs - idx * 2000).toISOString()
+            uid, item.id, item.epc, item.store_id, targetZ.id, item.home_zone_id,
+            rdr.id, rdr.reader_code, mv, dwellSec, 3, -49.5, tsIso
           );
           inserted += 1;
+          sampleEvents.push({
+            detectionUid: uid,
+            sku: item.sku,
+            name: item.name,
+            department: item.department,
+            categoryName: item.category_name,
+            epc: item.epc,
+            zoneName: targetZ.name,
+            fromZoneName: fromZ?.name || null,
+            readerCode: rdr.reader_code,
+            movementType: mv,
+            dwellSec,
+            eventTimestamp: tsIso,
+            isSimulated: true,
+          });
         });
       });
-      return { enabled: true, emitted: inserted };
+      return { enabled: true, emitted: inserted, department: safeDept || 'all', scenario, sampleEvents };
     }
 
     const res = ensureOverheadSeeded();
@@ -424,6 +465,7 @@ export function createOverheadRfidService(db) {
 
     const curAgg = db.prepare(`
       SELECT COUNT(*) AS total_detections,
+             COUNT(DISTINCT d.epc) AS unique_tags,
              COUNT(DISTINCT d.overhead_product_id) AS unique_products,
              COUNT(DISTINCT d.zone_id) AS active_zones,
              ROUND(COALESCE(AVG(d.dwell_sec), 0), 1) AS avg_dwell_sec,
@@ -436,6 +478,7 @@ export function createOverheadRfidService(db) {
 
     const prevAgg = db.prepare(`
       SELECT COUNT(*) AS total_detections,
+             COUNT(DISTINCT d.epc) AS unique_tags,
              COUNT(DISTINCT d.overhead_product_id) AS unique_products,
              COUNT(DISTINCT d.zone_id) AS active_zones,
              ROUND(COALESCE(AVG(d.dwell_sec), 0), 1) AS avg_dwell_sec
@@ -537,7 +580,7 @@ export function createOverheadRfidService(db) {
       };
     });
 
-    // Aggregate per canonical zone name when All Boutiques selected for comparison chart
+    // Aggregate per canonical zone name for zone comparison chart
     const zoneByNameMap = new Map();
     for (const z of zonesOverview) {
       const prev = zoneByNameMap.get(z.name);
@@ -715,10 +758,12 @@ export function createOverheadRfidService(db) {
 
     const readerPerformance = db.prepare(`
       SELECT r.id, r.reader_code, r.name, r.model, r.status, r.antenna_beams, r.mount_height_m,
-             r.last_heartbeat_at, oz.name AS primary_zone_name, st.name AS store_name,
+             r.coverage_zone_codes, r.is_simulated, r.last_heartbeat_at,
+             oz.name AS primary_zone_name, st.name AS store_name,
              COUNT(d.id) AS detections,
              COUNT(DISTINCT d.overhead_product_id) AS unique_products,
-             ROUND(COALESCE(AVG(d.dwell_sec), 0), 1) AS avg_dwell_sec
+             ROUND(COALESCE(AVG(d.dwell_sec), 0), 1) AS avg_dwell_sec,
+             MAX(d.event_timestamp) AS last_detected_at
       FROM overhead_readers r
       JOIN stores st ON st.id = r.store_id
       LEFT JOIN overhead_zones oz ON oz.id = r.primary_zone_id
@@ -732,13 +777,96 @@ export function createOverheadRfidService(db) {
       ORDER BY detections DESC, r.reader_code ASC
     `).all(...buildWhere(filters, range.startIso, range.endIso, 'd2').params, ...zoneWhereParams);
 
+    const recentDetections = db.prepare(`
+      SELECT d.id, d.detection_uid, d.epc, d.reader_code, d.movement_type, d.dwell_sec, d.read_count, d.rssi,
+             d.event_timestamp, d.is_simulated,
+             p.sku, p.name AS product_name, p.department, p.category_name,
+             z.name AS zone_name, fz.name AS from_zone_name, st.name AS store_name
+      FROM overhead_detections d
+      JOIN overhead_products p ON p.id = d.overhead_product_id
+      JOIN overhead_zones z ON z.id = d.zone_id
+      LEFT JOIN overhead_zones fz ON fz.id = d.from_zone_id
+      JOIN stores st ON st.id = d.store_id
+      WHERE ${curW.where}
+      ORDER BY d.event_timestamp DESC, d.id DESC
+      LIMIT 50
+    `).all(...curW.params);
+
+    const curSessionsAgg = db.prepare(`
+      SELECT COUNT(*) AS cnt,
+             ROUND(COALESCE(AVG(session_dwell_sec), 0), 1) AS avg_duration_sec
+      FROM (
+        SELECT AVG(d.dwell_sec) AS session_dwell_sec
+        FROM overhead_detections d
+        JOIN overhead_products p ON p.id = d.overhead_product_id
+        WHERE ${curW.where}
+        GROUP BY d.overhead_product_id, d.zone_id, substr(d.event_timestamp, 1, 13)
+      )
+    `).get(...curW.params);
+
+    const prevSessionsAgg = db.prepare(`
+      SELECT COUNT(*) AS cnt,
+             ROUND(COALESCE(AVG(session_dwell_sec), 0), 1) AS avg_duration_sec
+      FROM (
+        SELECT AVG(d.dwell_sec) AS session_dwell_sec
+        FROM overhead_detections d
+        JOIN overhead_products p ON p.id = d.overhead_product_id
+        WHERE ${prevW.where}
+        GROUP BY d.overhead_product_id, d.zone_id, substr(d.event_timestamp, 1, 13)
+      )
+    `).get(...prevW.params);
+
+    const qualifiedZoneSessions = curSessionsAgg.cnt || 0;
+    const prevQualifiedSessions = prevSessionsAgg.cnt || 0;
+    const avgSessionDurationSec = curSessionsAgg.avg_duration_sec || 0;
+    const prevAvgSessionDurationSec = prevSessionsAgg.avg_duration_sec || 0;
+
+    const overviewKpis = [
+      {
+        id: 'total_detections',
+        title: 'Total RFID Detections',
+        value: curAgg.total_detections || 0,
+        previousValue: prevAgg.total_detections || 0,
+        changePct: calcGrowthPct(curAgg.total_detections || 0, prevAgg.total_detections || 0),
+        unit: 'reads',
+        definition: 'Raw overhead RFID tag reads captured across active readers in the selected range.',
+      },
+      {
+        id: 'unique_tags',
+        title: 'Unique RFID Tags',
+        value: curAgg.unique_tags || 0,
+        previousValue: prevAgg.unique_tags || 0,
+        changePct: calcGrowthPct(curAgg.unique_tags || 0, prevAgg.unique_tags || 0),
+        unit: 'tags',
+        definition: 'Distinct EPC tags read within the selected boutique, zone, and time period.',
+      },
+      {
+        id: 'qualified_sessions',
+        title: 'Qualified Interaction Sessions',
+        value: qualifiedZoneSessions,
+        previousValue: prevQualifiedSessions,
+        changePct: calcGrowthPct(qualifiedZoneSessions, prevQualifiedSessions),
+        unit: 'sessions',
+        definition: 'Deduplicated product-zone-hour engagement sessions (repeated pings are not inflated).',
+      },
+      {
+        id: 'avg_interaction_duration',
+        title: 'Average Interaction Duration',
+        value: avgSessionDurationSec,
+        previousValue: prevAvgSessionDurationSec,
+        changePct: calcGrowthPct(avgSessionDurationSec, prevAvgSessionDurationSec),
+        unit: 'sec',
+        definition: 'Average dwell duration across qualified overhead interaction sessions.',
+      },
+    ];
+
     const storesList = db.prepare('SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC').all();
     const categoriesList = db.prepare('SELECT id, department, name FROM product_categories WHERE is_active = 1 ORDER BY department, sort_order').all();
 
     return {
       hardwareReference: {
         vendor: 'i-TEK RFID',
-        model: 'SkaniXa ZX-OH Overhead RFID',
+        model: 'Skanixa ZX-OH – Overhead RFID System',
         positioningDisclaimer: 'Ceiling beam telemetry tracks zone-level presence, entries, and transitions; it does not claim millimeter X/Y triangulation.',
       },
       range,
@@ -748,9 +876,12 @@ export function createOverheadRfidService(db) {
         simulatedDetectionsCount: curAgg.simulated_count || 0,
         liveDetectionsCount: curAgg.live_count || 0,
         totalDetectionsCount: curAgg.total_detections || 0,
+        qualifiedZoneSessions,
       },
       kpis,
+      overviewKpis,
       zonesOverview,
+      recentDetections,
       zonePerformance: {
         comparison: zoneComparison,
         highestZones: zoneComparison.slice(0, 3),

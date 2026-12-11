@@ -29,6 +29,7 @@ export function DataTable({
   enableColumnToggle = true,
   onRowClick = null,
   toolbarExtra = null,
+  compact = false,
 }) {
   const [localSortKey, setLocalSortKey] = useState(null);
   const [localSortDir, setLocalSortDir] = useState('asc');
@@ -95,7 +96,7 @@ export function DataTable({
                   onChange={(e) => onSearchChange(e.target.value)}
                   placeholder={searchPlaceholder}
                   aria-label={searchPlaceholder}
-                  className="w-full h-9 pl-9 pr-8 text-[13px] bg-white border border-[#E2E8F0] rounded-lg text-[#172033] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#3B82F6] focus:ring-2 focus:ring-[#2563EB]/15 transition-colors"
+                  className="w-full h-9 pl-9 pr-8 text-[13px] bg-white border border-[#E5EAF1] rounded-lg text-[#172B4D] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#2864DC] focus:ring-2 focus:ring-[#2864DC]/15 transition-colors"
                 />
                 {searchValue && (
                   <button
@@ -187,9 +188,15 @@ export function DataTable({
           }
         />
       ) : (
-        <div className="overflow-x-auto max-h-[600px] border border-[#E2E8F0] rounded-xl bg-white">
+        <>
+        {visibleColumns.length > 4 && (
+          <div className="sm:hidden text-[11px] text-[#718096] mb-1.5">
+            Swipe horizontally to view all columns
+          </div>
+        )}
+        <div className="overflow-x-auto max-h-[600px] border border-[#E5EAF1] rounded-xl bg-white">
           <table className="w-full text-left border-collapse">
-            <thead className="sticky top-0 z-10 bg-[#F8FAFC] border-b border-[#E2E8F0]">
+            <thead className="sticky top-0 z-10 bg-[#F6F8FC] border-b border-[#E5EAF1]">
               <tr>
                 {visibleColumns.map((col) => {
                   const key = col.sortKey || col.key;
@@ -198,7 +205,7 @@ export function DataTable({
                   return (
                     <th
                       key={col.key}
-                      className={`px-4 py-3 text-[12px] font-semibold text-[#64748B] whitespace-nowrap ${
+                      className={`${compact ? 'px-2.5 py-2.5 text-[11.5px]' : 'px-4 py-3 text-[12px]'} font-semibold text-[#718096] whitespace-nowrap ${
                         col.align === 'right' ? 'text-right' : ''
                       }`}
                     >
@@ -206,16 +213,16 @@ export function DataTable({
                         <button
                           type="button"
                           onClick={() => handleSort(col)}
-                          className={`inline-flex items-center gap-1 hover:text-[#2563EB] transition-colors ${
+                          className={`inline-flex items-center gap-1 hover:text-[#2864DC] transition-colors ${
                             col.align === 'right' ? 'flex-row-reverse' : ''
                           }`}
                         >
                           <span>{col.label}</span>
                           {isSorted ? (
                             activeSortDir === 'asc' ? (
-                              <ArrowUp className="w-3.5 h-3.5 text-[#2563EB]" />
+                              <ArrowUp className="w-3.5 h-3.5 text-[#2864DC]" />
                             ) : (
-                              <ArrowDown className="w-3.5 h-3.5 text-[#2563EB]" />
+                              <ArrowDown className="w-3.5 h-3.5 text-[#2864DC]" />
                             )
                           ) : (
                             <ArrowUpDown className="w-3 h-3 text-[#94A3B8]" />
@@ -229,19 +236,26 @@ export function DataTable({
                 })}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#F1F5F9] text-[13px]">
+            <tbody className={`divide-y divide-[#EEF2F7] ${compact ? 'text-[12.5px]' : 'text-[13px]'}`}>
               {displayRows.map((row, idx) => (
                 <tr
                   key={row.id ?? idx}
+                  tabIndex={onRowClick ? 0 : undefined}
                   onClick={onRowClick ? () => onRowClick(row) : undefined}
-                  className={`transition-colors hover:bg-[#EFF6FF]/65 ${
-                    onRowClick ? 'cursor-pointer' : ''
+                  onKeyDown={onRowClick ? (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onRowClick(row);
+                    }
+                  } : undefined}
+                  className={`min-h-[46px] transition-colors hover:bg-[#EAF1FF]/60 ${
+                    onRowClick ? 'cursor-pointer focus-visible:outline-none focus-visible:bg-[#EAF1FF]' : ''
                   }`}
                 >
                   {visibleColumns.map((col) => (
                     <td
                       key={col.key}
-                      className={`px-4 py-3.5 text-[#172033] align-middle ${
+                      className={`${compact ? 'px-2.5 py-2.5' : 'px-4 py-3'} text-[#172B4D] align-middle ${
                         col.align === 'right' ? 'text-right tabular-nums' : ''
                       } ${col.className || ''}`}
                     >
@@ -253,6 +267,7 @@ export function DataTable({
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       {pagination && pagination.totalPages > 1 && onPageChange && (
@@ -266,7 +281,7 @@ export function DataTable({
               type="button"
               disabled={pagination.page <= 1}
               onClick={() => onPageChange(pagination.page - 1)}
-              className="h-8 px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#EFF6FF] hover:text-[#2563EB] text-[#172033] font-medium disabled:opacity-40 disabled:pointer-events-none inline-flex items-center gap-1 transition-colors"
+              className="h-9 sm:h-8 px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#EFF6FF] hover:text-[#2563EB] text-[#172033] font-medium disabled:opacity-40 disabled:pointer-events-none inline-flex items-center gap-1 transition-colors"
             >
               <ChevronLeft className="w-3.5 h-3.5" /> Previous
             </button>
@@ -274,7 +289,7 @@ export function DataTable({
               type="button"
               disabled={pagination.page >= pagination.totalPages}
               onClick={() => onPageChange(pagination.page + 1)}
-              className="h-8 px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#EFF6FF] hover:text-[#2563EB] text-[#172033] font-medium disabled:opacity-40 disabled:pointer-events-none inline-flex items-center gap-1 transition-colors"
+              className="h-9 sm:h-8 px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#EFF6FF] hover:text-[#2563EB] text-[#172033] font-medium disabled:opacity-40 disabled:pointer-events-none inline-flex items-center gap-1 transition-colors"
             >
               Next <ChevronRight className="w-3.5 h-3.5" />
             </button>

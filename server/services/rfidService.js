@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { withTransaction } from '../db/connection.js';
-import { processEventIntoSession } from './sessionizationService.js';
+import { getSessionizationRules, processEventIntoSession } from './sessionizationService.js';
 import { createNotification, getNotificationSettings } from './notificationService.js';
 
 export function createRfidService(db, { wsService = null, logger = null } = {}) {
@@ -8,12 +8,14 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     const rows = db.prepare(`
       SELECT setting_key, setting_value
       FROM system_settings
-      WHERE setting_key IN ('reader_warning_threshold_sec', 'reader_offline_threshold_sec')
+      WHERE setting_key IN ('reader_warning_threshold_sec', 'reader_offline_threshold_sec', 'signal_loss_threshold_sec', 'duplicate_window_sec')
     `).all();
     const map = Object.fromEntries(rows.map((r) => [r.setting_key, Number(r.setting_value)]));
     return {
       warningSec: Number.isFinite(map.reader_warning_threshold_sec) ? map.reader_warning_threshold_sec : 120,
       offlineSec: Number.isFinite(map.reader_offline_threshold_sec) ? map.reader_offline_threshold_sec : 300,
+      signalLossSec: Number.isFinite(map.signal_loss_threshold_sec) ? map.signal_loss_threshold_sec : 90,
+      duplicateWindowSec: Number.isFinite(map.duplicate_window_sec) ? map.duplicate_window_sec : 5,
     };
   }
 
@@ -24,7 +26,55 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     return d.toISOString();
   }
 
-  function ingestEvent(payload, { sourceType = 'http', isSimulated = false } = {}) {
+  function resolveReaderZone(reader, payload) {
+    if (!reader) return null;
+    const requestedZoneId = payload?.storeZoneId ? Number(payload.storeZoneId) : null;
+    const requestedZoneCode = payload?.zoneCode ? String(payload.zoneCode).trim() : '';
+
+    if (requestedZoneId) {
+      const assigned = db.prepare(`
+        SELECT store_zone_id FROM reader_zone_assignments
+        WHERE reader_id = ? AND store_zone_id = ? AND is_active = 1
+      `).get(reader.id, requestedZoneId);
+      if (assigned) return assigned.store_zone_id;
+      const directZone = db.prepare(`SELECT id FROM store_zones WHERE id = ? AND store_id = ? AND deleted_at IS NULL`).get(requestedZoneId, reader.store_id);
+      if (directZone) return directZone.id;
+    }
+
+    if (requestedZoneCode) {
+      const zoneByCode = db.prepare(`
+        SELECT z.id
+        FROM store_zones z
+        JOIN reader_zone_assignments rza ON rza.store_zone_id = z.id
+        WHERE rza.reader_id = ? AND rza.is_active = 1 AND z.code = ? AND z.deleted_at IS NULL
+        LIMIT 1
+      `).get(reader.id, requestedZoneCode);
+      if (zoneByCode) return zoneByCode.id;
+
+      const storeZoneByCode = db.prepare(`
+        SELECT id FROM store_zones WHERE store_id = ? AND code = ? AND deleted_at IS NULL LIMIT 1
+      `).get(reader.store_id, requestedZoneCode);
+      if (storeZoneByCode) return storeZoneByCode.id;
+    }
+
+    if (reader.store_zone_id) return reader.store_zone_id;
+    const firstAssigned = db.prepare(`
+      SELECT store_zone_id FROM reader_zone_assignments
+      WHERE reader_id = ? AND is_active = 1
+      ORDER BY priority ASC, id ASC LIMIT 1
+    `).get(reader.id);
+    return firstAssigned?.store_zone_id ?? null;
+  }
+
+  function ingestEvent(payload, {
+    sourceType = 'http',
+    isSimulated = false,
+    pipeline = null,
+    simulationRunId = null,
+    isBaseline = false,
+    dataSourceLabel = null,
+    rulesOverride = null,
+  } = {}) {
     const tagEpc = String(payload?.tagEpc || payload?.epc || '').trim().toUpperCase();
     const readerCode = String(payload?.readerCode || payload?.readerId || '').trim();
     const normalizedTs = normalizeTimestamp(payload?.timestamp || payload?.eventTimestamp);
@@ -43,6 +93,13 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       return { ok: false, status: 'rejected', reason: 'RSSI out of valid range (-130 to 0 dBm)' };
     }
 
+    const phaseDeg = payload?.phaseDeg !== undefined && payload?.phaseDeg !== null && payload?.phaseDeg !== ''
+      ? Number(payload.phaseDeg)
+      : null;
+    if (phaseDeg !== null && (!Number.isFinite(phaseDeg) || phaseDeg < 0 || phaseDeg > 360)) {
+      return { ok: false, status: 'rejected', reason: 'Phase out of valid range (0 to 360 degrees)' };
+    }
+
     const antennaPort = payload?.antennaPort ? Number(payload.antennaPort) : 1;
     const eventUid = payload?.eventId || payload?.eventUid
       ? String(payload.eventId || payload.eventUid).trim()
@@ -54,7 +111,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     }
 
     const reader = db.prepare(`
-      SELECT id, reader_code, store_id, store_zone_id, is_active, is_live_hardware
+      SELECT id, reader_code, store_id, store_zone_id, is_active, is_live_hardware, integration_mode, pipeline, status
       FROM rfid_readers
       WHERE reader_code = ? AND deleted_at IS NULL
     `).get(readerCode);
@@ -65,24 +122,39 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       WHERE epc = ?
     `).get(tagEpc);
 
+    const resolvedIsSimulated = isSimulated || sourceType === 'simulator' || reader?.pipeline === 'synthetic';
+    const resolvedPipeline = pipeline || (resolvedIsSimulated ? 'synthetic' : 'physical');
+    const resolvedLabel = dataSourceLabel || (resolvedPipeline === 'synthetic' ? 'SIMULATED' : 'PHYSICAL_SKANIXA');
+    const eventType = String(payload?.eventType || 'detection');
+
+    // Enforce strict two-pipeline separation
+    if (reader && reader.pipeline && reader.pipeline !== resolvedPipeline) {
+      return {
+        ok: false,
+        status: 'rejected',
+        reason: `Pipeline mismatch: reader ${readerCode} is assigned to '${reader.pipeline}', cannot ingest '${resolvedPipeline}' event.`,
+      };
+    }
+
     let eventStatus = 'processed';
-    if (!reader || !reader.is_active) {
-      eventStatus = 'unmapped_reader';
+    if (!reader || !reader.is_active || reader.status === 'offline' || reader.status === 'disconnected') {
+      eventStatus = !reader || !reader.is_active ? 'unmapped_reader' : 'rejected';
     } else if (!tag || !tag.product_id) {
       eventStatus = 'unmapped_tag';
     }
 
     const storeId = reader?.store_id ?? tag?.store_id ?? null;
-    const storeZoneId = reader?.store_zone_id ?? null;
+    const storeZoneId = resolveReaderZone(reader, payload);
     const productId = tag?.product_id ?? null;
 
     const result = withTransaction(db, () => {
       const info = db.prepare(`
         INSERT INTO rfid_events (
           event_uid, rfid_tag_id, tag_epc, rfid_reader_id, reader_code,
-          store_id, store_zone_id, product_id, rssi, antenna_port,
-          event_timestamp, status, is_simulated, source_type, raw_payload
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          store_id, store_zone_id, product_id, rssi, phase_deg, antenna_port,
+          event_timestamp, status, event_type, is_simulated, source_type,
+          pipeline, simulation_run_id, is_baseline, data_source_label, raw_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         eventUid,
         tag?.id ?? null,
@@ -93,30 +165,40 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
         storeZoneId,
         productId,
         rssi,
+        phaseDeg,
         antennaPort,
         normalizedTs,
         eventStatus,
-        isSimulated || sourceType === 'simulator' ? 1 : 0,
+        eventType,
+        resolvedIsSimulated ? 1 : 0,
         sourceType,
+        resolvedPipeline,
+        simulationRunId ?? null,
+        isBaseline ? 1 : 0,
+        resolvedLabel,
         JSON.stringify(payload || {})
       );
 
       const insertedId = Number(info.lastInsertRowid);
       const insertedEvent = db.prepare('SELECT * FROM rfid_events WHERE id = ?').get(insertedId);
 
-      if (reader) {
+      if (reader && eventStatus !== 'rejected') {
         db.prepare(`
           UPDATE rfid_readers
           SET last_event_at = ?,
               last_heartbeat_at = COALESCE(last_heartbeat_at, ?),
-              status = CASE WHEN status = 'unknown' THEN 'online' ELSE status END,
+              status = CASE
+                WHEN status = 'unknown' AND is_live_hardware = 1 THEN 'online'
+                WHEN status = 'unknown' AND is_live_hardware = 0 THEN 'simulated'
+                ELSE status
+              END,
               total_events = total_events + 1,
               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
           WHERE id = ?
         `).run(normalizedTs, normalizedTs, reader.id);
       }
 
-      if (tag) {
+      if (tag && eventStatus !== 'rejected') {
         db.prepare(`
           UPDATE rfid_tags
           SET last_seen_at = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -126,13 +208,12 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
 
       let sessionResult = { action: 'skipped' };
       if (eventStatus === 'processed') {
-        sessionResult = processEventIntoSession(db, insertedEvent);
+        sessionResult = processEventIntoSession(db, insertedEvent, rulesOverride);
       }
 
-      // Reload event in case burst deduplication updated status
       const finalEvent = db.prepare(`
-        SELECT e.*, p.name AS product_name, p.sku AS product_sku,
-               s.name AS store_name, z.name AS zone_name, r.name AS reader_name
+        SELECT e.*, p.name AS product_name, p.sku AS product_sku, p.department,
+               s.name AS store_name, z.name AS zone_name, z.code AS zone_code, r.name AS reader_name
         FROM rfid_events e
         LEFT JOIN products p ON p.id = e.product_id
         LEFT JOIN stores s ON s.id = e.store_id
@@ -201,6 +282,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     const idxTs = headers.findIndex((h) => ['timestamp', 'event_timestamp', 'time'].includes(h));
     const idxRssi = headers.findIndex((h) => ['rssi', 'signal_strength'].includes(h));
     const idxEvId = headers.findIndex((h) => ['eventid', 'event_id', 'event_uid'].includes(h));
+    const idxZone = headers.findIndex((h) => ['zonecode', 'zone_code'].includes(h));
 
     if (idxEpc === -1 || idxReader === -1) {
       return { ok: false, message: 'CSV header must contain tag_epc (or epc) and reader_code (or reader_id).' };
@@ -213,36 +295,118 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
         eventId: idxEvId >= 0 ? cols[idxEvId] : undefined,
         tagEpc: cols[idxEpc],
         readerCode: cols[idxReader],
+        zoneCode: idxZone >= 0 && cols[idxZone] ? cols[idxZone] : undefined,
         timestamp: idxTs >= 0 && cols[idxTs] ? cols[idxTs] : new Date().toISOString(),
         rssi: idxRssi >= 0 && cols[idxRssi] ? Number(cols[idxRssi]) : -55,
       });
     }
 
-    const summary = ingestBatch(batch, { sourceType: 'csv', isSimulated: Boolean(options.isSimulated) });
+    const summary = ingestBatch(batch, {
+      sourceType: 'csv',
+      isSimulated: Boolean(options.isSimulated),
+      pipeline: options.isSimulated ? 'synthetic' : 'physical',
+    });
     return { ok: true, ...summary };
   }
 
   function recordHeartbeat({ readerCode, status = 'online', cpuTemp = null, signalNoise = null, firmwareVersion = null, uptimeSec = null, isSimulated = false }) {
-    const reader = db.prepare('SELECT id, reader_code, name, is_live_hardware FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL').get(readerCode);
+    const reader = db.prepare('SELECT id, reader_code, name, is_live_hardware, pipeline FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL').get(readerCode);
     if (!reader) return { ok: false, message: 'Unknown reader code' };
 
     const nowIso = new Date().toISOString();
+    const resolvedStatus = reader.is_live_hardware === 0 && status === 'online' ? 'simulated' : status;
+
     db.prepare(`
       INSERT INTO reader_heartbeats (rfid_reader_id, status, cpu_temp, signal_noise, firmware_version, uptime_sec, is_simulated, recorded_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(reader.id, status, cpuTemp, signalNoise, firmwareVersion, uptimeSec, isSimulated ? 1 : 0, nowIso);
+    `).run(reader.id, status === 'simulated' ? 'online' : status, cpuTemp, signalNoise, firmwareVersion, uptimeSec, isSimulated ? 1 : 0, nowIso);
 
     db.prepare(`
       UPDATE rfid_readers
       SET status = ?, last_heartbeat_at = ?, updated_at = ?
       WHERE id = ?
-    `).run(status, nowIso, nowIso, reader.id);
+    `).run(resolvedStatus, nowIso, nowIso, reader.id);
 
     if (wsService) {
-      wsService.broadcast('rfid:reader_status', { readerId: reader.id, readerCode: reader.reader_code, status, lastHeartbeatAt: nowIso });
+      wsService.broadcast('rfid:reader_status', { readerId: reader.id, readerCode: reader.reader_code, status: resolvedStatus, lastHeartbeatAt: nowIso });
     }
 
-    return { ok: true, readerId: reader.id, status, recordedAt: nowIso };
+    return { ok: true, readerId: reader.id, status: resolvedStatus, recordedAt: nowIso };
+  }
+
+  /**
+   * Evaluate missing-read signal loss across recent sessions without claiming exact physical disappearance time.
+   */
+  function evaluateSignalLoss({ thresholdSecOverride = null, nowMs = Date.now(), simulationRunId = null } = {}) {
+    const rules = getSessionizationRules(db);
+    const thresholdSec = thresholdSecOverride ?? rules.signalLossThresholdSec;
+
+    // Check recent closed/active sessions that do not yet have a signal_loss_events row and have not been seen since
+    const candidates = db.prepare(`
+      SELECT s.id, s.rfid_tag_id, t.epc AS tag_epc, s.product_id, s.store_id, s.store_zone_id,
+             s.rfid_reader_id, s.last_detected_at, s.pipeline, s.simulation_run_id, s.is_baseline, s.is_simulated
+      FROM interaction_sessions s
+      JOIN rfid_tags t ON t.id = s.rfid_tag_id
+      WHERE s.signal_loss_confirmed_at IS NULL
+        AND s.outcome = 'UNCLASSIFIED'
+        AND NOT EXISTS (
+          SELECT 1 FROM signal_loss_events sle
+          WHERE sle.rfid_tag_id = s.rfid_tag_id
+            AND sle.last_successful_detection_at = s.last_detected_at
+            AND sle.pipeline = s.pipeline
+        )
+      ORDER BY s.last_detected_at DESC
+      LIMIT 100
+    `).all();
+
+    let created = 0;
+    for (const c of candidates) {
+      const lastMs = new Date(c.last_detected_at).getTime();
+      const missingSec = Math.max(0, (nowMs - lastMs) / 1000);
+      if (missingSec < rules.duplicateWindowSec * 2) continue;
+
+      const inferredStartIso = new Date(lastMs + rules.duplicateWindowSec * 1000).toISOString();
+      const confirmed = missingSec >= thresholdSec;
+      const confirmedIso = confirmed ? new Date(lastMs + thresholdSec * 1000).toISOString() : null;
+      const status = confirmed ? 'confirmed' : 'inferred';
+
+      db.prepare(`
+        INSERT INTO signal_loss_events (
+          rfid_tag_id, tag_epc, product_id, store_id, store_zone_id, rfid_reader_id,
+          last_successful_detection_at, inferred_signal_loss_start_at, signal_loss_confirmed_at,
+          missing_duration_sec, threshold_sec, status, pipeline, simulation_run_id, is_baseline, is_simulated
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        c.rfid_tag_id,
+        c.tag_epc,
+        c.product_id,
+        c.store_id,
+        c.store_zone_id,
+        c.rfid_reader_id,
+        c.last_detected_at,
+        inferredStartIso,
+        confirmedIso,
+        Number(missingSec.toFixed(1)),
+        thresholdSec,
+        status,
+        c.pipeline,
+        simulationRunId ?? c.simulation_run_id ?? null,
+        c.is_baseline,
+        c.is_simulated
+      );
+
+      db.prepare(`
+        UPDATE interaction_sessions
+        SET last_successful_detection_at = ?,
+            inferred_signal_loss_start_at = ?,
+            signal_loss_confirmed_at = ?
+        WHERE id = ?
+      `).run(c.last_detected_at, inferredStartIso, confirmedIso, c.id);
+
+      created += 1;
+    }
+
+    return { evaluated: candidates.length, created, thresholdSec };
   }
 
   function evaluateReaderHealth() {
@@ -251,15 +415,14 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     const nowMs = Date.now();
 
     const readers = db.prepare(`
-      SELECT id, reader_code, name, status, last_heartbeat_at, is_live_hardware, integration_mode, is_active
+      SELECT id, reader_code, name, status, last_heartbeat_at, is_live_hardware, integration_mode, is_active, pipeline
       FROM rfid_readers
       WHERE deleted_at IS NULL AND is_active = 1
     `).all();
 
     const updated = [];
     for (const r of readers) {
-      // Simulator / virtual readers keep their configured simulation health unless explicitly updated
-      if (r.integration_mode === 'simulator' && r.is_live_hardware === 0) {
+      if ((r.integration_mode === 'simulator' || r.pipeline === 'synthetic') && r.is_live_hardware === 0) {
         continue;
       }
 
@@ -279,7 +442,6 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
         db.prepare(`UPDATE rfid_readers SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(nextStatus, r.id);
         updated.push({ id: r.id, readerCode: r.reader_code, from: r.status, to: nextStatus });
 
-        // Never trigger false offline hardware alerts unless reader is configured as live hardware!
         if (
           nextStatus === 'offline' &&
           r.is_live_hardware === 1 &&
@@ -301,19 +463,20 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     return { checked: readers.length, transitions: updated };
   }
 
-  function generateSimulatedEvents({ count = 5, storeId = null } = {}) {
+  function generateSimulatedEvents({ count = 5, storeId = null, simulationRunId = null } = {}) {
     let query = `
       SELECT t.epc, t.product_id, t.store_id, p.default_zone_id,
-             r.reader_code
+             r.reader_code, z.code AS zone_code
       FROM rfid_tags t
       JOIN products p ON p.id = t.product_id
-      JOIN product_categories c ON c.id = p.category_id
-      JOIN rfid_readers r ON r.store_id = t.store_id AND r.store_zone_id = p.default_zone_id
+      JOIN rfid_readers r ON r.store_id = t.store_id AND r.pipeline = 'synthetic' AND r.is_active = 1 AND r.deleted_at IS NULL
+      LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.store_zone_id = p.default_zone_id AND rza.is_active = 1
+      LEFT JOIN store_zones z ON z.id = COALESCE(rza.store_zone_id, r.store_zone_id)
       WHERE t.status = 'assigned'
         AND p.deleted_at IS NULL
         AND p.is_active = 1
-        AND r.is_active = 1
-        AND r.deleted_at IS NULL
+        AND r.status NOT IN ('offline', 'disconnected')
+        AND (rza.id IS NOT NULL OR r.store_zone_id = p.default_zone_id)
     `;
     const params = [];
     if (storeId) {
@@ -322,7 +485,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     }
     const candidates = db.prepare(query).all(...params);
     if (!candidates.length) {
-      return { ok: false, message: 'No assigned tag + active reader pairs available for simulation.' };
+      return { ok: false, message: 'No assigned tag + active virtual reader pairs available for simulation.' };
     }
 
     const batch = [];
@@ -332,15 +495,21 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
         eventId: `SIM-LIVE-${Date.now()}-${i}-${crypto.randomBytes(2).toString('hex')}`,
         tagEpc: pick.epc,
         readerCode: pick.reader_code,
+        zoneCode: pick.zone_code || undefined,
         timestamp: new Date(Date.now() + i * 1000).toISOString(),
         rssi: Number((-44 - Math.random() * 24).toFixed(1)),
-        antennaPort: (i % 2) + 1,
+        antennaPort: (i % 4) + 1,
       });
-      // Keep simulator readers alive
-      db.prepare(`UPDATE rfid_readers SET status = 'online', last_heartbeat_at = ? WHERE reader_code = ? AND is_live_hardware = 0`).run(new Date().toISOString(), pick.reader_code);
     }
 
-    const res = ingestBatch(batch, { sourceType: 'simulator', isSimulated: true });
+    const res = ingestBatch(batch, {
+      sourceType: 'simulator',
+      isSimulated: true,
+      pipeline: 'synthetic',
+      simulationRunId,
+      isBaseline: false,
+      dataSourceLabel: 'SIMULATED',
+    });
     logger?.debug('Generated simulated RFID events', { count: batch.length });
     return { ok: true, ...res };
   }
@@ -350,6 +519,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     ingestBatch,
     parseCsvAndIngest,
     recordHeartbeat,
+    evaluateSignalLoss,
     evaluateReaderHealth,
     generateSimulatedEvents,
   };

@@ -1,6 +1,16 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { recordAudit } from '../services/auditService.js';
+import { createRfidDeviceService } from '../services/rfidDeviceService.js';
+
+function isValidApiKey(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(String(provided));
+  const b = Buffer.from(String(expected));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 const readerSchema = z.object({
   reader_code: z.string().trim().min(2).max(50),
@@ -33,9 +43,10 @@ const ingestEventSchema = z.object({
   antennaPort: z.coerce.number().int().min(1).max(32).optional(),
 });
 
-export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
+export function createRfidRoutes({ db, config, authMiddleware, rfidService, simulationService = null, physicalAdapterService = null, logger = null }) {
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
+  const deviceService = createRfidDeviceService(db, logger);
 
   function scopedStoreId(req) {
     const u = req.auth.user;
@@ -69,15 +80,34 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
     }
 
     const items = db.prepare(`
-      SELECT r.*, s.name AS store_name, z.name AS zone_name
+      SELECT r.*, s.name AS store_name, z.name AS zone_name, z.code AS zone_code
       FROM rfid_readers r
       LEFT JOIN stores s ON s.id = r.store_id
       LEFT JOIN store_zones z ON z.id = r.store_zone_id
       WHERE ${clauses.join(' AND ')}
-      ORDER BY r.id ASC
+      ORDER BY r.pipeline ASC, r.reader_code ASC
     `).all(...params);
 
-    res.json({ items });
+    const assignRows = db.prepare(`
+      SELECT rza.reader_id, z.id AS zone_id, z.code AS zone_code, z.name AS zone_name, z.store_id, st.name AS store_name
+      FROM reader_zone_assignments rza
+      JOIN store_zones z ON z.id = rza.store_zone_id
+      JOIN stores st ON st.id = z.store_id
+      WHERE rza.is_active = 1 AND z.deleted_at IS NULL
+      ORDER BY rza.priority ASC, z.code ASC
+    `).all();
+    const assignMap = new Map();
+    for (const a of assignRows) {
+      if (!assignMap.has(a.reader_id)) assignMap.set(a.reader_id, []);
+      assignMap.get(a.reader_id).push(a);
+    }
+
+    res.json({
+      items: items.map((r) => ({
+        ...r,
+        assignedZones: assignMap.get(r.id) || [],
+      })),
+    });
   });
 
   // Reader detail + recent logs + heartbeats
@@ -116,11 +146,12 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
       if (existing) {
         return res.status(409).json({ error: 'CONFLICT', message: 'A reader with this code already exists.' });
       }
+      const pipeline = data.is_live_hardware || data.integration_mode !== 'simulator' ? 'physical' : 'synthetic';
       const info = db.prepare(`
         INSERT INTO rfid_readers (
           reader_code, name, model, store_id, store_zone_id, ip_address, mac_address,
-          integration_mode, is_live_hardware, status, config_json, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
+          integration_mode, pipeline, is_live_hardware, status, config_json, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
       `).run(
         data.reader_code,
         data.name,
@@ -130,11 +161,15 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
         data.ip_address ?? null,
         data.mac_address ?? null,
         data.integration_mode,
+        pipeline,
         data.is_live_hardware ? 1 : 0,
         JSON.stringify(data.config_json || {}),
         data.is_active ? 1 : 0
       );
       const id = Number(info.lastInsertRowid);
+      if (data.store_zone_id) {
+        db.prepare(`INSERT OR IGNORE INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active) VALUES (?, ?, 1, 1)`).run(id, data.store_zone_id);
+      }
       recordAudit(db, {
         actorUserId: req.auth.user.id,
         actorEmail: req.auth.user.email,
@@ -158,6 +193,9 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
       if (!existing) return res.status(404).json({ error: 'NOT_FOUND', message: 'Reader not found.' });
 
       const data = readerSchema.partial().parse(req.body);
+      const nextLive = data.is_live_hardware !== undefined ? (data.is_live_hardware ? 1 : 0) : existing.is_live_hardware;
+      const nextMode = data.integration_mode ?? existing.integration_mode;
+      const nextPipeline = nextLive === 1 || nextMode !== 'simulator' ? 'physical' : 'synthetic';
       db.prepare(`
         UPDATE rfid_readers
         SET name = COALESCE(?, name),
@@ -166,8 +204,9 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
             store_zone_id = ?,
             ip_address = ?,
             mac_address = ?,
-            integration_mode = COALESCE(?, integration_mode),
-            is_live_hardware = COALESCE(?, is_live_hardware),
+            integration_mode = ?,
+            pipeline = ?,
+            is_live_hardware = ?,
             is_active = COALESCE(?, is_active),
             config_json = COALESCE(?, config_json),
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -179,8 +218,9 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
         data.store_zone_id !== undefined ? data.store_zone_id : existing.store_zone_id,
         data.ip_address !== undefined ? data.ip_address : existing.ip_address,
         data.mac_address !== undefined ? data.mac_address : existing.mac_address,
-        data.integration_mode ?? null,
-        data.is_live_hardware !== undefined ? (data.is_live_hardware ? 1 : 0) : null,
+        nextMode,
+        nextPipeline,
+        nextLive,
         data.is_active !== undefined ? (data.is_active ? 1 : 0) : null,
         data.config_json ? JSON.stringify(data.config_json) : null,
         id
@@ -230,7 +270,7 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
   // Reader heartbeat (allows either authenticated user or hardware API key)
   router.post('/readers/heartbeat', (req, res) => {
     const apiKey = req.get('x-rfid-api-key');
-    if (apiKey && apiKey === config.rfidApiKey) {
+    if (isValidApiKey(apiKey, config.rfidApiKey)) {
       const hb = rfidService.recordHeartbeat(req.body || {});
       return res.status(hb.ok ? 200 : 404).json(hb);
     }
@@ -461,7 +501,7 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
       }
     };
 
-    if (apiKey && apiKey === config.rfidApiKey) {
+    if (isValidApiKey(apiKey, config.rfidApiKey)) {
       return runIngestion();
     }
 
@@ -631,6 +671,272 @@ export function createRfidRoutes({ db, config, authMiddleware, rfidService }) {
       hasLiveHardware: readers.some((r) => r.is_live_hardware === 1),
       storeClauseActive: Boolean(storeClause),
     });
+  });
+
+  // Virtual Reader Zone Assignments (many-to-many)
+  router.put('/virtual-readers/:id/zones', authenticate, verifyCsrf, requirePermission('rfid.manage'), (req, res) => {
+    if (!simulationService) {
+      return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    }
+    const readerId = Number(req.params.id);
+    const zoneIds = Array.isArray(req.body?.zoneIds) ? req.body.zoneIds : [];
+    const result = simulationService.updateVirtualReaderAssignments(readerId, zoneIds);
+    if (!result.ok) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: result.message });
+    }
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'rfid.virtual_reader_zones_updated',
+      resourceType: 'rfid_reader',
+      resourceId: readerId,
+      ipAddress: req.ip,
+      metadata: { zoneIds },
+    });
+    return res.json(result);
+  });
+
+  // Signal-Loss Events monitoring
+  router.get('/signal-loss', authenticate, requirePermission('rfid.view'), (req, res) => {
+    const storeId = scopedStoreId(req);
+    const status = String(req.query.status || '').trim();
+    const dataSource = String(req.query.dataSource || 'all').trim();
+    const search = String(req.query.search || '').trim();
+    const page = Math.max(1, Number(req.query.page || 1));
+    const pageSize = Math.min(100, Math.max(5, Number(req.query.pageSize || 25)));
+    const offset = (page - 1) * pageSize;
+
+    const clauses = ['1=1'];
+    const params = [];
+    if (storeId) {
+      clauses.push('sle.store_id = ?');
+      params.push(storeId);
+    }
+    if (status) {
+      clauses.push('sle.status = ?');
+      params.push(status);
+    }
+    if (dataSource === 'simulated') {
+      clauses.push("sle.pipeline = 'synthetic'");
+    } else if (dataSource === 'live' || dataSource === 'physical') {
+      clauses.push("sle.pipeline = 'physical'");
+    }
+    if (search) {
+      const q = `%${search}%`;
+      clauses.push('(sle.tag_epc LIKE ? OR p.name LIKE ? OR p.sku LIKE ? OR r.reader_code LIKE ?)');
+      params.push(q, q, q, q);
+    }
+
+    const where = clauses.join(' AND ');
+    const total = db.prepare(`
+      SELECT COUNT(*) AS cnt
+      FROM signal_loss_events sle
+      LEFT JOIN products p ON p.id = sle.product_id
+      LEFT JOIN rfid_readers r ON r.id = sle.rfid_reader_id
+      WHERE ${where}
+    `).get(...params).cnt;
+
+    const items = db.prepare(`
+      SELECT sle.*, p.name AS product_name, p.sku AS product_sku, p.department,
+             z.code AS zone_code, z.name AS zone_name, r.reader_code, r.name AS reader_name, s.name AS store_name
+      FROM signal_loss_events sle
+      LEFT JOIN products p ON p.id = sle.product_id
+      LEFT JOIN store_zones z ON z.id = sle.store_zone_id
+      LEFT JOIN rfid_readers r ON r.id = sle.rfid_reader_id
+      LEFT JOIN stores s ON s.id = sle.store_id
+      WHERE ${where}
+      ORDER BY sle.last_successful_detection_at DESC, sle.id DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, pageSize, offset);
+
+    res.json({ items, total, page, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)) });
+  });
+
+  router.post('/signal-loss/evaluate', authenticate, verifyCsrf, requirePermission('rfid.ingest'), (req, res) => {
+    const threshold = req.body?.thresholdSec ? Number(req.body.thresholdSec) : null;
+    const result = rfidService.evaluateSignalLoss({ thresholdSecOverride: threshold });
+    res.json({ ok: true, ...result });
+  });
+
+  // Simulation Studio Endpoints (Pipeline A — Synthetic RFID)
+  router.get('/simulation/state', authenticate, requirePermission('rfid.view'), (req, res) => {
+    if (!simulationService) {
+      return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    }
+    return res.json(simulationService.getStudioState());
+  });
+
+  router.post('/simulation/start', authenticate, verifyCsrf, requirePermission('rfid.ingest'), (req, res) => {
+    if (!simulationService) {
+      return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    }
+    const body = req.body || {};
+    const state = simulationService.startSimulation({
+      scenario: body.scenario || 'normal_retail',
+      seed: body.seed ?? 20261127,
+      speed: body.speed ?? 1,
+      signalLossThresholdSec: body.signalLossThresholdSec ?? 90,
+      returnThresholdSec: body.returnThresholdSec ?? 120,
+      storeId: scopedStoreId(req) || body.storeId || null,
+      targetReaderCode: body.targetReaderCode || 'VR-03',
+      totalSteps: body.totalSteps ?? 20,
+      immediateSteps: body.immediateSteps ?? 1,
+    });
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'simulation.started',
+      resourceType: 'simulation_run',
+      resourceId: state.activeRun?.id,
+      ipAddress: req.ip,
+      metadata: { scenario: body.scenario || 'normal_retail', seed: body.seed ?? 20261127 },
+    });
+    return res.json(state);
+  });
+
+  router.post('/simulation/pause', authenticate, verifyCsrf, requirePermission('rfid.ingest'), (req, res) => {
+    if (!simulationService) return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    const state = simulationService.pauseSimulation();
+    return res.json(state);
+  });
+
+  router.post('/simulation/resume', authenticate, verifyCsrf, requirePermission('rfid.ingest'), (req, res) => {
+    if (!simulationService) return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    const state = simulationService.resumeSimulation();
+    return res.json(state);
+  });
+
+  router.post('/simulation/stop', authenticate, verifyCsrf, requirePermission('rfid.ingest'), (req, res) => {
+    if (!simulationService) return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    const state = simulationService.stopSimulation();
+    return res.json(state);
+  });
+
+  router.post('/simulation/reset', authenticate, verifyCsrf, requirePermission('rfid.ingest'), (req, res) => {
+    if (!simulationService) return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    const result = simulationService.resetSimulationActivity();
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'simulation.reset',
+      resourceType: 'simulation_run',
+      ipAddress: req.ip,
+      metadata: result.deleted,
+    });
+    return res.json(result);
+  });
+
+  router.post('/simulation/regenerate-baseline', authenticate, verifyCsrf, requirePermission('settings.manage'), (req, res) => {
+    if (!simulationService) return res.status(503).json({ error: 'UNAVAILABLE', message: 'Simulation service unavailable.' });
+    if (req.body?.confirm !== true) {
+      return res.status(400).json({
+        error: 'CONFIRMATION_REQUIRED',
+        message: 'Baseline regeneration requires explicit confirmation (confirm: true).',
+      });
+    }
+    const result = simulationService.regenerateBaseline({
+      seed: req.body?.seed ?? 20261127,
+      signalLossThresholdSec: req.body?.signalLossThresholdSec ?? 90,
+      returnThresholdSec: req.body?.returnThresholdSec ?? 120,
+    });
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'simulation.baseline_regenerated',
+      resourceType: 'simulation_run',
+      ipAddress: req.ip,
+      metadata: result.baseline,
+    });
+    return res.json(result);
+  });
+
+  // Pipeline B — Physical RFID Adapter (Pending Skanixa ZX-OH Integration)
+  router.get('/physical/status', authenticate, requirePermission('rfid.view'), (req, res) => {
+    if (!physicalAdapterService) {
+      return res.status(503).json({ error: 'UNAVAILABLE', message: 'Physical adapter service unavailable.' });
+    }
+    return res.json(physicalAdapterService.getStatus());
+  });
+
+  router.post('/physical/ingest', (req, res) => {
+    if (!physicalAdapterService) {
+      return res.status(503).json({ error: 'UNAVAILABLE', message: 'Physical adapter service unavailable.' });
+    }
+    const apiKey = req.get('x-rfid-api-key');
+    const run = () => {
+      const result = physicalAdapterService.ingestPhysicalEvent(req.body || {});
+      return res.status(result.ok ? 201 : 400).json(result);
+    };
+    if (isValidApiKey(apiKey, config.rfidApiKey)) return run();
+    return authenticate(req, res, () =>
+      verifyCsrf(req, res, () => requirePermission('rfid.ingest')(req, res, run))
+    );
+  });
+
+  // RFID Hardware Device Module (Skanixa ZX-OH & RFID Smart Mirror)
+  router.get('/devices/overview', authenticate, requirePermission('rfid.view'), (_req, res) => {
+    res.json(deviceService.getDevicesOverview());
+  });
+
+  router.get('/devices/zx-oh', authenticate, requirePermission('rfid.view'), (req, res) => {
+    const zoneId = req.query.zoneId ? Number(req.query.zoneId) : null;
+    res.json(deviceService.getZxOhDetail({ zoneId: Number.isInteger(zoneId) && zoneId > 0 ? zoneId : null }));
+  });
+
+  router.put('/devices/zx-oh/config', authenticate, verifyCsrf, requirePermission('rfid.manage'), (req, res) => {
+    const updated = deviceService.saveZxOhConfig(req.body || {});
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'rfid.zx_oh_config_updated',
+      resourceType: 'rfid_device',
+      ipAddress: req.ip,
+      metadata: { device: 'zx-oh' },
+    });
+    res.json(updated);
+  });
+
+  router.post('/devices/zx-oh/test-connection', authenticate, verifyCsrf, requirePermission('rfid.view'), (req, res) => {
+    const result = deviceService.testZxOhConnection();
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'rfid.zx_oh_connection_tested',
+      resourceType: 'rfid_device',
+      ipAddress: req.ip,
+      metadata: result,
+    });
+    res.json(result);
+  });
+
+  router.get('/devices/smart-mirror', authenticate, requirePermission('rfid.view'), (_req, res) => {
+    res.json(deviceService.getSmartMirrorDetail());
+  });
+
+  router.put('/devices/smart-mirror/config', authenticate, verifyCsrf, requirePermission('rfid.manage'), (req, res) => {
+    const updated = deviceService.saveSmartMirrorConfig(req.body || {});
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'rfid.smart_mirror_config_updated',
+      resourceType: 'rfid_device',
+      ipAddress: req.ip,
+      metadata: { device: 'smart-mirror' },
+    });
+    res.json(updated);
+  });
+
+  router.post('/devices/smart-mirror/test-connection', authenticate, verifyCsrf, requirePermission('rfid.view'), (_req, res) => {
+    const result = deviceService.testSmartMirrorConnection();
+    recordAudit(db, {
+      actorUserId: req.auth.user.id,
+      actorEmail: req.auth.user.email,
+      action: 'rfid.smart_mirror_connection_tested',
+      resourceType: 'rfid_device',
+      ipAddress: req.ip,
+      metadata: result,
+    });
+    res.json(result);
   });
 
   return router;

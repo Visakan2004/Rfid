@@ -42,16 +42,25 @@ export function AuthProvider({ children }) {
   const hasPermission = useCallback(
     (permCode) => {
       if (!user) return false;
-      if (user.roleSlugs?.includes('super_admin')) return true;
+      if (user.roleSlugs?.includes('super_admin') || user.roleSlugs?.includes('owner')) return true;
       return user.permissions?.includes(permCode);
     },
     [user]
   );
 
+  const ROLE_ALIASES = {
+    owner: 'super_admin',
+    super_admin: 'owner',
+    administrator: 'store_manager',
+    store_manager: 'administrator',
+    operator: 'staff',
+    staff: 'operator',
+  };
+
   const hasRole = useCallback(
     (...slugs) => {
       if (!user) return false;
-      return slugs.some((s) => user.roleSlugs?.includes(s));
+      return slugs.some((s) => user.roleSlugs?.includes(s) || user.roleSlugs?.includes(ROLE_ALIASES[s]));
     },
     [user]
   );

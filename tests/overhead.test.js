@@ -61,27 +61,30 @@ test('Overhead RFID Intelligence (SkaniXa ZX-OH) & Simplified 8-Item Navigation 
     const appSrc = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
     const layoutSrc = fs.readFileSync(new URL('../src/components/Layout.jsx', import.meta.url), 'utf8');
 
-    assert.equal(nav.MAIN_NAV.length, 6);
+    assert.equal(nav.MAIN_NAV.length, 5);
     assert.deepEqual(
       nav.MAIN_NAV.map((m) => m.label),
       [
         'Overview',
-        'RFID Monitoring',
-        'Customer Analysis',
+        'RFID',
+        '3D Store',
         'Product Management',
-        'Store Analytics',
-        'Reports',
+        'AI Store Intelligence',
       ]
     );
 
-    assert.equal(nav.SECTION_TABS.customer_analysis.length, 7, 'Customer Analysis must expose strictly 7 analytical areas');
+    assert.deepEqual(
+      nav.SECTION_TABS.rfid.map((t) => ({ label: t.label, path: t.path })),
+      [
+        { label: 'Skanixa ZX-OH', path: '/rfid/zx-oh' },
+        { label: 'RFID Smart Mirror', path: '/rfid/smart-mirror' },
+      ],
+      'RFID tabs must expose only Skanixa ZX-OH and RFID Smart Mirror'
+    );
 
     for (const item of nav.MAIN_NAV) {
       assert.equal(item.items, undefined, `Sidebar item "${item.label}" must not nest submenu arrays`);
       assert.ok(appSrc.includes(`path="${item.path}"`), `Route "${item.path}" must exist in App.jsx`);
-    }
-    for (const tab of nav.SECTION_TABS.customer_analysis) {
-      assert.ok(appSrc.includes(`path="${tab.path}"`), `Customer Analysis route "${tab.path}" must exist in App.jsx`);
     }
 
     assert.ok(layoutSrc.includes('Collapse Sidebar'));
@@ -104,12 +107,29 @@ test('Overhead RFID Intelligence (SkaniXa ZX-OH) & Simplified 8-Item Navigation 
     assert.equal(res.status, 200);
     const body = await res.json();
 
-    assert.equal(body.hardwareReference.model, 'SkaniXa ZX-OH Overhead RFID');
+    assert.equal(body.hardwareReference.model, 'Skanixa ZX-OH – Overhead RFID System');
+    assert.ok(Array.isArray(body.recentDetections), 'recentDetections array should be included');
+    assert.ok(body.dataNotice.qualifiedZoneSessions >= 0, 'qualifiedZoneSessions count should be reported');
     assert.equal(body.kpis.length, 4);
     assert.deepEqual(
       body.kpis.map((k) => k.id),
       ['total_detections', 'unique_products', 'active_zones', 'avg_dwell_time']
     );
+    assert.ok(Array.isArray(body.overviewKpis), 'overviewKpis must be returned for the Overview tab');
+    assert.deepEqual(
+      body.overviewKpis.map((k) => k.id),
+      ['total_detections', 'unique_tags', 'qualified_sessions', 'avg_interaction_duration']
+    );
+    const totalReads = body.overviewKpis.find((k) => k.id === 'total_detections').value;
+    const qualifiedSess = body.overviewKpis.find((k) => k.id === 'qualified_sessions').value;
+    assert.ok(totalReads > 0 && qualifiedSess > 0 && qualifiedSess <= totalReads, 'Sessionized interactions must stay distinct from raw reads');
+    assert.ok(body.overviewKpis.find((k) => k.id === 'unique_tags').value > 0);
+    assert.ok(body.overviewKpis.find((k) => k.id === 'avg_interaction_duration').value > 0);
+
+    const zxOhPageSrc = fs.readFileSync(new URL('../src/pages/SkanixaZxOhPage.jsx', import.meta.url), 'utf8');
+    for (const tabLabel of ['Live Monitoring & Zones', 'Device Configuration', 'Diagnostics']) {
+      assert.ok(zxOhPageSrc.includes(`label: '${tabLabel}'`), `Expected Skanixa ZX-OH tab: ${tabLabel}`);
+    }
 
     const prodCount = db.prepare('SELECT COUNT(*) AS cnt FROM overhead_products').get().cnt;
     assert.ok(prodCount >= 300 && prodCount <= 500, `Expected 300-500 overhead products, got ${prodCount}`);
@@ -121,7 +141,7 @@ test('Overhead RFID Intelligence (SkaniXa ZX-OH) & Simplified 8-Item Navigation 
     assert.equal(body.dataNotice.containsSimulatedData, true);
     assert.ok(body.kpis[0].value > 0, 'Total overhead RFID detections should be > 0');
     assert.ok(body.kpis[1].value > 0, 'Unique products detected should be > 0');
-    assert.equal(body.kpis[2].value, 16, 'All 16 boutique overhead zones (8 canonical types x 2 boutiques) should show activity');
+    assert.equal(body.kpis[2].value, 8, 'All 8 boutique overhead zones (8 canonical types x 1 boutique) should show activity');
     assert.equal(body.zonePerformance.comparison.length, 8, 'All 8 canonical overhead zone types should show activity');
     assert.ok(body.kpis[3].value > 0, 'Average zone dwell time should be > 0');
 
@@ -250,5 +270,32 @@ test('Overhead RFID Intelligence (SkaniXa ZX-OH) & Simplified 8-Item Navigation 
         }
       }
     }
+  });
+
+  await t.test('RFID Devices & AI Store Intelligence endpoints load cleanly with seeded data', async () => {
+    for (const ep of [
+      '/api/rfid/devices/overview',
+      '/api/rfid/devices/zx-oh',
+      '/api/rfid/devices/smart-mirror',
+      '/api/analytics/ai-intelligence?datePreset=30d',
+    ]) {
+      const res = await fetch(`${baseUrl}${ep}`, { headers: { Cookie: cookieHeader(admin.jar) } });
+      assert.equal(res.status, 200, `Expected 200 for ${ep}`);
+      const json = await res.json();
+      assert.ok(json && typeof json === 'object');
+    }
+
+    const askRes = await fetch(`${baseUrl}/api/analytics/ai-intelligence/ask`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader(admin.jar),
+        'X-CSRF-Token': admin.jar.rfid_csrf,
+      },
+      body: JSON.stringify({ question: 'Which store zones are most active?', filters: { datePreset: '30d' } }),
+    });
+    assert.equal(askRes.status, 200);
+    const askJson = await askRes.json();
+    assert.ok(typeof askJson.answer === 'string' && askJson.answer.length > 0);
   });
 });

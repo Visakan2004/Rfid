@@ -16,27 +16,17 @@ import {
   Shield,
   Sliders,
   User,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useFilters } from '../context/FilterContext.jsx';
+import { useWebSocket } from '../context/WebSocketContext.jsx';
 import { ADMIN_NAV, MAIN_NAV, SETTINGS_NAV, findBreadcrumb } from '../config/navigation.js';
 import { apiRequest } from '../api/client.js';
 import CommandPalette from './CommandPalette.jsx';
-
-function RetailPulseLogo() {
-  return (
-    <svg width="30" height="30" viewBox="0 0 36 36" fill="none" aria-hidden="true" className="shrink-0">
-      <rect width="36" height="36" rx="10" fill="#2563EB" />
-      <path
-        d="M11 23C11 17.477 15.477 13 21 13M11 23V25M15 23C15 19.686 17.686 17 21 17M19 23C19 21.895 19.895 21 21 21"
-        stroke="#FFFFFF"
-        strokeWidth="2.2"
-        strokeLinecap="round"
-      />
-      <circle cx="24" cy="24" r="2.2" fill="#93C5FD" />
-    </svg>
-  );
-}
+import { BrandLogo, BrandMark } from './BrandLogo.jsx';
 
 /**
  * Shared white-and-blue navigation rail content used by both the collapsible desktop sidebar
@@ -53,25 +43,17 @@ function SidebarNavContent({
   return (
     <>
       <div
-        className={`h-16 flex items-center border-b border-[#E2E8F0] shrink-0 ${
-          collapsed ? 'justify-center px-2' : 'justify-between px-4'
+        className={`h-20 flex items-center border-b border-[#E5EAF1] shrink-0 ${
+          collapsed ? 'justify-center px-2' : 'justify-between gap-1.5 px-2'
         }`}
       >
         {!collapsed && (
           <Link
             to="/dashboard"
             onClick={onNavigate || undefined}
-            className="flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] rounded-lg"
+            className="flex-1 flex items-center min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] rounded-lg"
           >
-            <RetailPulseLogo />
-            <div className="min-w-0">
-              <span className="font-semibold text-[15px] text-[#172033] block leading-tight tracking-tight truncate">
-                RetailPulse
-              </span>
-              <span className="text-[11px] text-[#64748B] block leading-tight truncate">
-                Customer Intelligence
-              </span>
-            </div>
+            <BrandLogo size={45} showSubtitle />
           </Link>
         )}
 
@@ -104,7 +86,7 @@ function SidebarNavContent({
         )}
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-2.5 py-4 space-y-1" aria-label="Main navigation">
+      <nav className="flex-1 overflow-hidden px-2.5 py-4 space-y-1" aria-label="Main navigation">
         {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const active = isNavItemActive(item);
@@ -116,16 +98,16 @@ function SidebarNavContent({
                 aria-label={item.label}
                 aria-current={active ? 'page' : undefined}
                 className={`flex items-center ${
-                  collapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3 py-2.5'
-                } rounded-lg text-[13.5px] border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] ${
+                  collapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3 py-3 sm:py-2.5'
+                } min-h-[44px] sm:min-h-0 rounded-lg text-[13px] border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2864DC] ${
                   active
-                    ? 'bg-[#EFF6FF] text-[#2563EB] border-[#BFDBFE] font-semibold'
-                    : 'bg-transparent border-transparent text-[#172033] font-medium hover:bg-[#EFF6FF]/65 hover:text-[#2563EB]'
+                    ? 'bg-[#EAF1FF] text-[#2864DC] border-[#C7DAFC] font-semibold'
+                    : 'bg-transparent border-transparent text-[#172B4D] font-medium hover:bg-[#EAF1FF]/60 hover:text-[#2864DC]'
                 }`}
               >
                 <Icon
                   className={`w-[18px] h-[18px] shrink-0 transition-colors ${
-                    active ? 'text-[#2563EB]' : 'text-[#64748B] group-hover/nav:text-[#2563EB]'
+                    active ? 'text-[#2864DC]' : 'text-[#718096] group-hover/nav:text-[#2864DC]'
                   }`}
                   aria-hidden="true"
                 />
@@ -156,6 +138,8 @@ function SidebarNavContent({
 
 export default function Layout({ children }) {
   const { user, logout, hasPermission } = useAuth();
+  const { filters } = useFilters();
+  const { status: wsStatus } = useWebSocket();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -312,7 +296,7 @@ export default function Layout({ children }) {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen w-full overflow-x-hidden flex bg-[#F8FAFC]">
+      <div className="min-h-screen w-full overflow-x-clip flex bg-[#F6F8FC]">
         {/* Static Compact Collapsible White Sidebar (Desktop) */}
         <motion.aside
           id="retailpulse-static-sidebar"
@@ -320,7 +304,7 @@ export default function Layout({ children }) {
           initial={false}
           animate={{ width: collapsed ? 72 : 240 }}
           transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-          className="hidden lg:flex lg:flex-col lg:shrink-0 sticky top-0 h-screen bg-white border-r border-[#E2E8F0] select-none z-20 overflow-hidden"
+          className="hidden lg:flex lg:flex-col lg:shrink-0 sticky top-0 h-screen bg-white border-r border-[#E5EAF1] select-none z-20 overflow-hidden"
         >
           <SidebarNavContent
             visibleNavItems={visibleNavItems}
@@ -365,7 +349,7 @@ export default function Layout({ children }) {
 
         {/* Main Content Column (Header + Workspace) */}
         <div className="flex-1 min-w-0 flex flex-col">
-          <header className="h-16 bg-white border-b border-[#E2E8F0] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3 sticky top-0 z-30">
+          <header className="h-[60px] bg-white border-b border-[#E5EAF1] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3 sticky top-0 z-30">
             <div className="flex items-center gap-3 min-w-0">
               <div className="relative group/menu lg:hidden">
                 <button
@@ -376,7 +360,7 @@ export default function Layout({ children }) {
                   aria-expanded={drawerOpen}
                   aria-controls="retailpulse-nav-drawer"
                   title={drawerOpen ? 'Close Navigation' : 'Open Navigation'}
-                  className="w-9 h-9 rounded-lg bg-white border border-[#E2E8F0] text-[#172033] hover:bg-[#EFF6FF] hover:border-[#2563EB] hover:text-[#2563EB] flex items-center justify-center transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] cursor-pointer shrink-0"
+                  className="w-10 h-10 sm:w-9 sm:h-9 rounded-lg bg-white border border-[#E2E8F0] text-[#172033] hover:bg-[#EFF6FF] hover:border-[#2563EB] hover:text-[#2563EB] flex items-center justify-center transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] cursor-pointer shrink-0"
                 >
                   {drawerOpen ? <X className="w-[18px] h-[18px]" aria-hidden="true" /> : <Menu className="w-[18px] h-[18px]" aria-hidden="true" />}
                 </button>
@@ -384,26 +368,80 @@ export default function Layout({ children }) {
 
               <Link
                 to="/dashboard"
-                className="flex lg:hidden items-center gap-2 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] rounded-lg pr-1"
+                className="flex lg:hidden items-center gap-2 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2864DC] rounded-lg pr-1"
               >
-                <RetailPulseLogo />
-                <span className="font-semibold text-[15px] text-[#172033] tracking-tight hidden sm:inline">
-                  RetailPulse
+                <BrandMark size={30} />
+                <span className="font-bold text-[15px] tracking-tight hidden sm:inline">
+                  <span className="text-[#172B4D]">Style</span>
+                  <span className="text-[#2864DC]">Hub</span>
                 </span>
               </Link>
 
-              <span className="h-5 w-px bg-[#E2E8F0] hidden sm:inline-block lg:hidden shrink-0" aria-hidden="true" />
+              <span className="h-5 w-px bg-[#E5EAF1] hidden sm:inline-block lg:hidden shrink-0" aria-hidden="true" />
 
               <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[12px] min-w-0">
-                <span className="text-[#64748B] font-medium hidden md:inline truncate">
+                <span className="text-[#718096] font-medium hidden md:inline truncate">
                   {breadcrumb.group}
                 </span>
                 <ChevronRight className="w-3.5 h-3.5 text-[#94A3B8] hidden md:inline shrink-0" aria-hidden="true" />
-                <span className="text-[#172033] font-semibold truncate">{breadcrumb.page}</span>
+                <span className="text-[#172B4D] font-semibold truncate">{breadcrumb.page}</span>
               </nav>
             </div>
 
             <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+              <div
+                title={
+                  filters.dataSource === 'live'
+                    ? 'Filtering Physical Hardware Telemetry Only'
+                    : filters.dataSource === 'simulated'
+                      ? 'Filtering Simulated Telemetry Only'
+                      : 'Showing Combined Telemetry (Pipeline-Tagged)'
+                }
+                className="hidden xl:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-medium text-[#475569]"
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    filters.dataSource === 'live'
+                      ? 'bg-[#16A34A]'
+                      : filters.dataSource === 'simulated'
+                        ? 'bg-[#2563EB]'
+                        : 'bg-[#64748B]'
+                  }`}
+                />
+                <span>
+                  {filters.dataSource === 'live'
+                    ? 'Source: Physical'
+                    : filters.dataSource === 'simulated'
+                      ? 'Source: Simulated'
+                      : 'Source: All'}
+                </span>
+              </div>
+
+              <div
+                aria-label={`WebSocket ${wsStatus}`}
+                title={`Live Telemetry Socket: ${wsStatus}`}
+                className={`hidden md:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-[11px] font-semibold ${
+                  wsStatus === 'connected'
+                    ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#15966A]'
+                    : wsStatus === 'connecting'
+                      ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#B4710E]'
+                      : 'bg-[#FEF2F2] border-[#FECACA] text-[#DC4C4C]'
+                }`}
+              >
+                {wsStatus === 'connected' ? (
+                  <Wifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {wsStatus === 'connected'
+                    ? 'WS Connected'
+                    : wsStatus === 'connecting'
+                      ? 'WS Connecting'
+                      : 'WS Disconnected'}
+                </span>
+              </div>
+
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
@@ -620,7 +658,7 @@ export default function Layout({ children }) {
           </header>
 
           {/* Clean Enterprise Workspace */}
-          <main className="flex-1 w-full max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          <main className="flex-1 w-full max-w-[1600px] mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 min-w-0">
             <motion.div
               key={location.pathname}
               initial={{ opacity: 0, y: 4 }}

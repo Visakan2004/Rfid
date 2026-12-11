@@ -62,7 +62,7 @@ export function createAuthMiddleware(authService, config) {
       if (!req.auth) {
         return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       }
-      if (req.auth.user.roleSlugs.includes('super_admin')) {
+      if (req.auth.user.roleSlugs.includes('super_admin') || req.auth.user.roleSlugs.includes('owner')) {
         return next();
       }
       if (!req.auth.user.permissions.includes(permissionCode)) {
@@ -80,7 +80,7 @@ export function createAuthMiddleware(authService, config) {
       if (!req.auth) {
         return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       }
-      if (req.auth.user.roleSlugs.includes('super_admin')) {
+      if (req.auth.user.roleSlugs.includes('super_admin') || req.auth.user.roleSlugs.includes('owner')) {
         return next();
       }
       const hasAny = permissionCodes.some((code) => req.auth.user.permissions.includes(code));
@@ -94,12 +94,23 @@ export function createAuthMiddleware(authService, config) {
     };
   }
 
+  const ROLE_ALIASES = {
+    owner: 'super_admin',
+    super_admin: 'owner',
+    administrator: 'store_manager',
+    store_manager: 'administrator',
+    operator: 'staff',
+    staff: 'operator',
+  };
+
   function requireRole(...allowedSlugs) {
     return (req, res, next) => {
       if (!req.auth) {
         return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       }
-      const hasRole = req.auth.user.roleSlugs.some((slug) => allowedSlugs.includes(slug));
+      const hasRole = req.auth.user.roleSlugs.some(
+        (slug) => allowedSlugs.includes(slug) || allowedSlugs.includes(ROLE_ALIASES[slug])
+      );
       if (!hasRole) {
         return res.status(403).json({
           error: 'FORBIDDEN',

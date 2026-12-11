@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Calendar, ChevronDown, Filter, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
+import { Calendar, Check, ChevronDown, Filter, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { useFilters } from '../../context/FilterContext.jsx';
 
 const DATE_LABELS = {
@@ -18,7 +18,130 @@ const SOURCE_LABELS = {
   all: 'All Telemetry',
   live: 'Live Hardware Only',
   simulated: 'Simulated Only',
+  imported: 'Imported Historical (Synthetic)',
 };
+
+const DEPT_LABELS = {
+  men: "Men's Wear",
+  women: "Women's Wear",
+  kids: "Kids' Wear",
+  boys: "Boys' Wear",
+  girls: "Girls' Wear",
+  baby: 'Baby Wear',
+};
+
+const DEPT_SHORT = {
+  men: "Men's",
+  women: "Women's",
+  kids: "Kids'",
+  boys: "Boys'",
+  girls: "Girls'",
+  baby: 'Baby',
+};
+
+function MultiSelectPopover({ label, options = [], selectedValues = [], onApply, disabled = false }) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(selectedValues);
+  const [q, setQ] = useState('');
+  const ref = useRef(null);
+
+  useEffect(() => {
+    setDraft(selectedValues);
+  }, [selectedValues]);
+
+  useEffect(() => {
+    function handleOutside(e) {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    }
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
+
+  if (options.length === 0) return null;
+  const count = selectedValues.length;
+  const visible = q.trim()
+    ? options.filter((o) => o.label.toLowerCase().includes(q.trim().toLowerCase()))
+    : options;
+
+  const toggleVal = (val) => {
+    const s = String(val);
+    setDraft((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
+  };
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+        className={`h-9 sm:h-8 px-2.5 text-[12px] font-medium border rounded-lg inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+          count > 0
+            ? 'bg-[#EAF1FF] border-[#C7DAFC] text-[#2864DC] font-semibold'
+            : 'bg-[#F6F8FC] hover:bg-[#EAF1FF] border-[#E5EAF1] text-[#172B4D]'
+        }`}
+      >
+        <span>{count > 0 ? `${label} (${count})` : label}</span>
+        <ChevronDown className="w-3.5 h-3.5 text-[#718096]" />
+      </button>
+
+      {open && (
+        <div className="absolute left-0 top-10 sm:top-9 z-40 w-60 max-w-[calc(100vw-2.5rem)] bg-white border border-[#E5EAF1] rounded-xl shadow-[0_8px_24px_rgba(23,43,77,0.12)] p-2 space-y-2">
+          {options.length > 6 && (
+            <input
+              type="text"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder={`Filter ${label.toLowerCase()}...`}
+              className="w-full h-7 px-2 text-[11.5px] rounded-md border border-[#E5EAF1] bg-[#F6F8FC] focus:outline-none focus:border-[#2864DC]"
+            />
+          )}
+          <div className="max-h-48 overflow-y-auto space-y-0.5">
+            {visible.map((o) => {
+              const sVal = String(o.value);
+              const checked = draft.includes(sVal);
+              return (
+                <button
+                  key={sVal}
+                  type="button"
+                  onClick={() => toggleVal(sVal)}
+                  className={`w-full px-2 py-1.5 rounded-md text-left text-[12px] flex items-center justify-between gap-2 cursor-pointer ${
+                    checked ? 'bg-[#EAF1FF] text-[#2864DC] font-semibold' : 'text-[#172B4D] hover:bg-[#F6F8FC]'
+                  }`}
+                >
+                  <span className="truncate">{o.label}</span>
+                  {checked && <Check className="w-3.5 h-3.5 shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+          <div className="pt-1.5 border-t border-[#EEF2F7] flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setDraft([]);
+                onApply([]);
+                setOpen(false);
+              }}
+              className="text-[11px] font-medium text-[#718096] hover:text-[#DC4C4C] cursor-pointer"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onApply(draft);
+                setOpen(false);
+              }}
+              className="h-7 px-2.5 rounded-md bg-[#2864DC] hover:bg-[#1E52BA] text-white text-[11.5px] font-semibold cursor-pointer"
+            >
+              Apply
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function FilterBar({
   showReader = true,
@@ -26,24 +149,52 @@ export function FilterBar({
   showDataSource = true,
   showZone = true,
   showPrimaryDateStore = true,
+  showDataSourceInPrimary = false,
+  showBiControls = true,
   collapsibleAdvanced = false,
   compact = false,
+  clearLabel = 'Reset Filters',
 }) {
-  const { filters, updateFilter, resetFilters, catalog } = useFilters();
+  const { filters, updateFilter, resetFilters, catalog, applicableFilters } = useFilters();
   const [advancedOpen, setAdvancedOpen] = useState(!collapsibleAdvanced);
 
-  const filteredZones = filters.storeId
-    ? catalog.zones.filter((z) => String(z.store_id) === String(filters.storeId))
-    : catalog.zones;
-  const filteredReaders = filters.storeId
-    ? catalog.readers.filter((r) => String(r.store_id) === String(filters.storeId))
-    : catalog.readers;
-  const filteredCategories = filters.department
-    ? (catalog.categories || []).filter((c) => c.department === filters.department)
+  // Prune dropdown options strictly to applicable ones when server BI metadata is available
+  const rawZones = catalog.zones || [];
+  const rawReaders = catalog.readers || [];
+  const filteredZones = applicableFilters?.zones?.length
+    ? rawZones.filter((z) => applicableFilters.zones.some((az) => Number(az.id) === Number(z.id)))
+    : rawZones;
+  const filteredReaders = applicableFilters?.readers?.length
+    ? rawReaders.filter((r) => applicableFilters.readers.some((ar) => Number(ar.id) === Number(r.id)))
+    : rawReaders;
+
+  const baseCategories = applicableFilters?.categories?.length
+    ? (catalog.categories || []).filter((c) => applicableFilters.categories.some((ac) => Number(ac.id) === Number(c.id)))
     : (catalog.categories || []);
 
+  const activeDepts = filters.departments?.length
+    ? filters.departments
+    : (filters.department ? [filters.department] : []);
+
+  const filteredCategories = activeDepts.length
+    ? baseCategories.filter((c) => {
+        if (activeDepts.includes('kids') && ['boys', 'girls', 'baby', 'kids'].includes(c.department)) {
+          return filters.demographic ? c.department === filters.demographic : true;
+        }
+        return activeDepts.includes(c.department);
+      })
+    : baseCategories;
+
+  const filteredSizes = applicableFilters?.sizes?.length
+    ? (catalog.dressSizes || []).filter((sz) => applicableFilters.sizes.includes(sz))
+    : (catalog.dressSizes || []);
+
+  const filteredColors = applicableFilters?.colors?.length
+    ? (catalog.dressColors || []).filter((col) => applicableFilters.colors.includes(col))
+    : (catalog.dressColors || []);
+
   const selectCls =
-    'h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] hover:bg-[#EFF6FF] hover:text-[#2563EB] border border-[#E2E8F0] rounded-lg text-[#172033] focus:outline-none focus:border-[#2563EB] transition-colors cursor-pointer';
+    'h-9 sm:h-8 max-w-full min-w-0 px-2.5 text-[12px] font-medium bg-[#F6F8FC] hover:bg-[#EAF1FF] hover:text-[#2864DC] border border-[#E5EAF1] rounded-lg text-[#172B4D] focus:outline-none focus:border-[#2864DC] transition-colors cursor-pointer';
 
   const chips = [];
   if (filters.datePreset !== '30d') {
@@ -53,64 +204,75 @@ export function FilterBar({
       onRemove: () => updateFilter({ datePreset: '30d', startDate: '', endDate: '' }),
     });
   }
-  if (filters.department) {
+  if (activeDepts.length > 0) {
     chips.push({
-      key: 'department',
-      label: `Department: ${filters.department === 'men' ? "Men's Wear" : "Women's Wear"}`,
-      onRemove: () => updateFilter({ department: '' }),
+      key: 'departments',
+      label: `Department: ${activeDepts.map((d) => DEPT_LABELS[d] || d).join(', ')}`,
+      onRemove: () => updateFilter({ departments: [], department: '' }),
     });
   }
-  if (filters.categoryId) {
-    const catName = (catalog.categories || []).find((c) => String(c.id) === String(filters.categoryId))?.name || `Category #${filters.categoryId}`;
+  if (filters.categoryIds?.length > 0 || filters.categoryId) {
+    const ids = filters.categoryIds?.length ? filters.categoryIds : [filters.categoryId];
+    const names = ids.map((id) => baseCategories.find((c) => String(c.id) === String(id))?.name || `#${id}`);
     chips.push({
       key: 'categoryId',
-      label: `Category: ${catName}`,
-      onRemove: () => updateFilter({ categoryId: '' }),
+      label: `Category: ${names.join(', ')}`,
+      onRemove: () => updateFilter({ categoryIds: [], categoryId: '' }),
     });
   }
-  if (filters.storeId) {
-    const storeName = catalog.stores.find((s) => String(s.id) === String(filters.storeId))?.name || `Store #${filters.storeId}`;
-    chips.push({
-      key: 'storeId',
-      label: `Boutique: ${storeName}`,
-      onRemove: () => updateFilter({ storeId: '' }),
-    });
-  }
-  if (filters.zoneId) {
-    const zoneName = catalog.zones.find((z) => String(z.id) === String(filters.zoneId))?.name || `Zone #${filters.zoneId}`;
+  if (filters.zoneIds?.length > 0 || filters.zoneId) {
+    const ids = filters.zoneIds?.length ? filters.zoneIds : [filters.zoneId];
+    const names = ids.map((id) => rawZones.find((z) => String(z.id) === String(id))?.name || `#${id}`);
     chips.push({
       key: 'zoneId',
-      label: `Zone: ${zoneName}`,
-      onRemove: () => updateFilter({ zoneId: '' }),
+      label: `Zone: ${names.join(', ')}`,
+      onRemove: () => updateFilter({ zoneIds: [], zoneId: '' }),
     });
   }
   if (filters.dressType) {
     chips.push({
       key: 'dressType',
       label: `Subcategory: ${filters.dressType}`,
-      onRemove: () => updateFilter({ dressType: '' }),
+      onRemove: () => updateFilter({ subcategories: [], dressType: '' }),
     });
   }
-  if (filters.dressSize) {
+  if (filters.sizes?.length > 0 || filters.dressSize) {
+    const list = filters.sizes?.length ? filters.sizes : [filters.dressSize];
     chips.push({
       key: 'dressSize',
-      label: `Size: ${filters.dressSize}`,
-      onRemove: () => updateFilter({ dressSize: '' }),
+      label: `Size: ${list.join(', ')}`,
+      onRemove: () => updateFilter({ sizes: [], dressSize: '' }),
     });
   }
-  if (filters.dressColor) {
+  if (filters.colors?.length > 0 || filters.dressColor) {
+    const list = filters.colors?.length ? filters.colors : [filters.dressColor];
     chips.push({
       key: 'dressColor',
-      label: `Colour: ${filters.dressColor}`,
-      onRemove: () => updateFilter({ dressColor: '' }),
+      label: `Colour: ${list.join(', ')}`,
+      onRemove: () => updateFilter({ colors: [], dressColor: '' }),
     });
   }
-  if (filters.readerId) {
-    const readerCode = catalog.readers.find((r) => String(r.id) === String(filters.readerId))?.reader_code || `Reader #${filters.readerId}`;
+  if (filters.readerIds?.length > 0 || filters.readerId) {
+    const ids = filters.readerIds?.length ? filters.readerIds : [filters.readerId];
+    const names = ids.map((id) => rawReaders.find((r) => String(r.id) === String(id))?.reader_code || `#${id}`);
     chips.push({
       key: 'readerId',
-      label: `Reader: ${readerCode}`,
-      onRemove: () => updateFilter({ readerId: '' }),
+      label: `Reader: ${names.join(', ')}`,
+      onRemove: () => updateFilter({ readerIds: [], readerId: '' }),
+    });
+  }
+  if (filters.deviceType && filters.deviceType !== 'all') {
+    chips.push({
+      key: 'deviceType',
+      label: `Device: ${filters.deviceType === 'smart_mirror' ? 'Smart Mirror' : 'RFID Readers'}`,
+      onRemove: () => updateFilter({ deviceType: 'all' }),
+    });
+  }
+  if (filters.eventType && filters.eventType !== 'all') {
+    chips.push({
+      key: 'eventType',
+      label: `Event: ${filters.eventType}`,
+      onRemove: () => updateFilter({ eventType: 'all' }),
     });
   }
   if (filters.dataSource !== 'all') {
@@ -122,19 +284,41 @@ export function FilterBar({
   }
 
   const advancedCount = [
-    filters.categoryId,
-    filters.zoneId,
+    filters.categoryIds?.length || filters.categoryId,
+    filters.zoneIds?.length || filters.zoneId,
     filters.dressType,
-    filters.dressSize,
-    filters.dressColor,
-    filters.readerId,
-    filters.dataSource !== 'all' ? filters.dataSource : '',
+    filters.sizes?.length || filters.dressSize,
+    filters.colors?.length || filters.dressColor,
+    filters.readerIds?.length || filters.readerId,
+    filters.deviceType !== 'all' ? filters.deviceType : '',
+    filters.eventType !== 'all' ? filters.eventType : '',
+    !showDataSourceInPrimary && filters.dataSource !== 'all' ? filters.dataSource : '',
   ].filter(Boolean).length;
 
+  const totalActiveCount = chips.length;
+
+  const invalidCustomDates =
+    filters.datePreset === 'custom' &&
+    Boolean(filters.startDate) &&
+    Boolean(filters.endDate) &&
+    filters.startDate > filters.endDate;
+
   return (
-    <div className="space-y-2.5 mb-6">
+    <div className="space-y-2 mb-4">
+      {invalidCustomDates && (
+        <div role="alert" className="px-3.5 py-2 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[12px] text-[#DC4C4C] flex items-center justify-between gap-2">
+          <span>Invalid custom date range: start date ({filters.startDate}) is after end date ({filters.endDate}).</span>
+          <button
+            type="button"
+            onClick={() => updateFilter({ datePreset: '30d', startDate: '', endDate: '' })}
+            className="font-semibold underline cursor-pointer shrink-0"
+          >
+            Reset to Last 30 Days
+          </button>
+        </div>
+      )}
       <div
-        className={`bg-white border border-[#E2E8F0] rounded-xl px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] ${
+        className={`bg-white border border-[#E5EAF1] rounded-xl px-4 py-2.5 shadow-[0_1px_2px_rgba(23,43,77,0.04)] ${
           compact ? 'py-2' : ''
         }`}
       >
@@ -147,22 +331,22 @@ export function FilterBar({
                 aria-expanded={advancedOpen}
                 className={`h-8 px-3 rounded-lg text-[12px] font-medium border inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                   advancedOpen || advancedCount > 0
-                    ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
-                    : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#334155] hover:bg-[#EFF6FF] hover:text-[#2563EB]'
+                    ? 'bg-[#EAF1FF] border-[#C7DAFC] text-[#2864DC]'
+                    : 'bg-[#F6F8FC] border-[#E5EAF1] text-[#172B4D] hover:bg-[#EAF1FF] hover:text-[#2864DC]'
                 }`}
               >
-                <SlidersHorizontal className="w-3.5 h-3.5 text-[#2563EB]" aria-hidden="true" />
-                <span>Advanced Filters</span>
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#2864DC]" aria-hidden="true" />
+                <span>Filters</span>
                 {advancedCount > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-[#2563EB] text-white text-[10px] font-semibold">
+                  <span className="px-1.5 py-0.2 rounded-full bg-[#2864DC] text-white text-[10px] font-semibold">
                     {advancedCount}
                   </span>
                 )}
                 <ChevronDown className={`w-3.5 h-3.5 transition-transform ${advancedOpen ? 'rotate-180' : ''}`} />
               </button>
             ) : (
-              <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#64748B] mr-1">
-                <Filter className="w-3.5 h-3.5 text-[#2563EB]" aria-hidden="true" />
+              <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#718096] mr-1">
+                <Filter className="w-3.5 h-3.5 text-[#2864DC]" aria-hidden="true" />
                 <span className="hidden sm:inline">Filters:</span>
               </div>
             )}
@@ -170,7 +354,7 @@ export function FilterBar({
             {showPrimaryDateStore && (
               <>
                 <div className="inline-flex items-center gap-1.5">
-                  <Calendar className="w-3.5 h-3.5 text-[#64748B] hidden sm:block" aria-hidden="true" />
+                  <Calendar className="w-3.5 h-3.5 text-[#718096] hidden sm:block" aria-hidden="true" />
                   <select
                     aria-label="Date range preset"
                     value={filters.datePreset}
@@ -189,7 +373,7 @@ export function FilterBar({
                 </div>
 
                 {filters.datePreset === 'custom' && (
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <input
                       type="date"
                       aria-label="Start date"
@@ -197,7 +381,7 @@ export function FilterBar({
                       onChange={(e) => updateFilter({ startDate: e.target.value })}
                       className={selectCls}
                     />
-                    <span className="text-[12px] text-[#94A3B8]">to</span>
+                    <span className="text-[12px] text-[#718096]">to</span>
                     <input
                       type="date"
                       aria-label="End date"
@@ -208,123 +392,147 @@ export function FilterBar({
                   </div>
                 )}
 
-                <select
-                  aria-label="Filter by department"
-                  value={filters.department}
-                  onChange={(e) => updateFilter({ department: e.target.value })}
-                  className={selectCls}
-                >
-                  <option value="">All Fashion</option>
-                  <option value="men">Men&apos;s Wear</option>
-                  <option value="women">Women&apos;s Wear</option>
-                </select>
+                {showBiControls ? (
+                  <MultiSelectPopover
+                    label="Departments"
+                    options={[
+                      { value: 'men', label: "Men's Wear" },
+                      { value: 'women', label: "Women's Wear" },
+                      { value: 'kids', label: "Kids' Wear" },
+                    ]}
+                    selectedValues={activeDepts}
+                    onApply={(vals) => updateFilter({ departments: vals, demographic: '' })}
+                  />
+                ) : (
+                  <select
+                    aria-label="Filter by department"
+                    value={['boys', 'girls', 'baby'].includes(filters.department) ? 'kids' : filters.department}
+                    onChange={(e) => updateFilter({ department: e.target.value, demographic: '' })}
+                    className={selectCls}
+                  >
+                    <option value="">All Fashion</option>
+                    <option value="men">Men&apos;s Wear</option>
+                    <option value="women">Women&apos;s Wear</option>
+                    <option value="kids">Kids&apos; Wear</option>
+                  </select>
+                )}
 
-                <select
-                  aria-label="Filter by store"
-                  value={filters.storeId}
-                  onChange={(e) => updateFilter({ storeId: e.target.value })}
-                  className={selectCls}
-                >
-                  <option value="">All Boutiques</option>
-                  {catalog.stores.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </select>
+                {activeDepts.includes('kids') && (
+                  <select
+                    aria-label="Filter Kids demographic"
+                    value={filters.demographic || ''}
+                    onChange={(e) => updateFilter({ demographic: e.target.value })}
+                    className={selectCls}
+                  >
+                    <option value="">All Kids</option>
+                    <option value="boys">Boys</option>
+                    <option value="girls">Girls</option>
+                    <option value="baby">Baby</option>
+                  </select>
+                )}
               </>
-            )}
-
-            {collapsibleAdvanced && filters.datePreset === 'custom' && !showPrimaryDateStore && (
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="date"
-                  aria-label="Start date"
-                  value={filters.startDate}
-                  onChange={(e) => updateFilter({ startDate: e.target.value })}
-                  className={selectCls}
-                />
-                <span className="text-[12px] text-[#94A3B8]">to</span>
-                <input
-                  type="date"
-                  aria-label="End date"
-                  value={filters.endDate}
-                  onChange={(e) => updateFilter({ endDate: e.target.value })}
-                  className={selectCls}
-                />
-              </div>
             )}
 
             {!collapsibleAdvanced && (
               <>
                 {showDressAttributes && filteredCategories.length > 0 && (
-                  <select aria-label="Filter by category" value={filters.categoryId} onChange={(e) => updateFilter({ categoryId: e.target.value })} className={selectCls}>
-                    <option value="">All Categories</option>
-                    {filteredCategories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {filters.department ? c.name : `${c.department === 'men' ? "Men's" : "Women's"} • ${c.name}`}
-                      </option>
-                    ))}
-                  </select>
+                  showBiControls ? (
+                    <MultiSelectPopover
+                      label="Categories"
+                      options={filteredCategories.map((c) => ({
+                        value: c.id,
+                        label: activeDepts.length ? c.name : `${DEPT_SHORT[c.department] || c.department} · ${c.name}`,
+                      }))}
+                      selectedValues={filters.categoryIds || []}
+                      onApply={(vals) => updateFilter({ categoryIds: vals })}
+                    />
+                  ) : (
+                    <select aria-label="Filter by category" value={filters.categoryId} onChange={(e) => updateFilter({ categoryId: e.target.value })} className={selectCls}>
+                      <option value="">All Categories</option>
+                      {filteredCategories.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {filters.department ? c.name : `${DEPT_SHORT[c.department] || c.department} • ${c.name}`}
+                        </option>
+                      ))}
+                    </select>
+                  )
                 )}
-                {showZone && (
-                  <select aria-label="Filter by store zone" value={filters.zoneId} onChange={(e) => updateFilter({ zoneId: e.target.value })} className={selectCls}>
-                    <option value="">All Zones</option>
-                    {filteredZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                  </select>
+                {showZone && filteredZones.length > 0 && (
+                  showBiControls ? (
+                    <MultiSelectPopover
+                      label="Zones"
+                      options={filteredZones.map((z) => ({ value: z.id, label: z.name }))}
+                      selectedValues={filters.zoneIds || []}
+                      onApply={(vals) => updateFilter({ zoneIds: vals })}
+                    />
+                  ) : (
+                    <select aria-label="Filter by store zone" value={filters.zoneId} onChange={(e) => updateFilter({ zoneId: e.target.value })} className={selectCls}>
+                      <option value="">All Zones</option>
+                      {filteredZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                    </select>
+                  )
                 )}
-                {showDressAttributes && catalog.dressTypes.length > 0 && (
-                  <select aria-label="Filter by subcategory" value={filters.dressType} onChange={(e) => updateFilter({ dressType: e.target.value })} className={selectCls}>
-                    <option value="">All Subcategories</option>
-                    {catalog.dressTypes.map((t) => <option key={t} value={t}>{t}</option>)}
-                  </select>
+                {showDressAttributes && filteredColors.length > 0 && (
+                  showBiControls ? (
+                    <MultiSelectPopover
+                      label="Colours"
+                      options={filteredColors.map((c) => ({ value: c, label: c }))}
+                      selectedValues={filters.colors || []}
+                      onApply={(vals) => updateFilter({ colors: vals })}
+                    />
+                  ) : (
+                    <select aria-label="Filter by colour" value={filters.dressColor} onChange={(e) => updateFilter({ dressColor: e.target.value })} className={selectCls}>
+                      <option value="">All Colours</option>
+                      {filteredColors.map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  )
                 )}
-                {showDressAttributes && catalog.dressSizes.length > 0 && (
-                  <select aria-label="Filter by size" value={filters.dressSize} onChange={(e) => updateFilter({ dressSize: e.target.value })} className={selectCls}>
-                    <option value="">All Sizes</option>
-                    {catalog.dressSizes.map((sz) => <option key={sz} value={sz}>Size {sz}</option>)}
-                  </select>
+                {showDressAttributes && filteredSizes.length > 0 && (
+                  showBiControls ? (
+                    <MultiSelectPopover
+                      label="Sizes"
+                      options={filteredSizes.map((sz) => ({ value: sz, label: sz }))}
+                      selectedValues={filters.sizes || []}
+                      onApply={(vals) => updateFilter({ sizes: vals })}
+                    />
+                  ) : (
+                    <select aria-label="Filter by size" value={filters.dressSize} onChange={(e) => updateFilter({ dressSize: e.target.value })} className={selectCls}>
+                      <option value="">All Sizes</option>
+                      {filteredSizes.map((sz) => <option key={sz} value={sz}>Size {sz}</option>)}
+                    </select>
+                  )
                 )}
-                {showDressAttributes && catalog.dressColors.length > 0 && (
-                  <select aria-label="Filter by colour" value={filters.dressColor} onChange={(e) => updateFilter({ dressColor: e.target.value })} className={selectCls}>
-                    <option value="">All Colours</option>
-                    {catalog.dressColors.map((c) => <option key={c} value={c}>{c}</option>)}
-                  </select>
-                )}
-                {showReader && (
+                {showReader && filteredReaders.length > 0 && (
                   <select aria-label="Filter by RFID reader" value={filters.readerId} onChange={(e) => updateFilter({ readerId: e.target.value })} className={selectCls}>
                     <option value="">All Readers</option>
                     {filteredReaders.map((r) => <option key={r.id} value={r.id}>{r.reader_code} — {r.name}</option>)}
                   </select>
                 )}
-                {showDataSource && (
+                {showBiControls && (
+                  <>
+                    <select aria-label="Filter by device type" value={filters.deviceType || 'all'} onChange={(e) => updateFilter({ deviceType: e.target.value })} className={selectCls}>
+                      <option value="all">All Devices</option>
+                      <option value="reader">RFID Readers</option>
+                      <option value="smart_mirror">Smart Mirror</option>
+                    </select>
+                    <select aria-label="Filter by event type" value={filters.eventType || 'all'} onChange={(e) => updateFilter({ eventType: e.target.value })} className={selectCls}>
+                      <option value="all">All Events</option>
+                      <option value="detection">RFID Detections</option>
+                      <option value="try_on">Fitting Try-on</option>
+                      <option value="mirror">Mirror Session</option>
+                      <option value="pos">POS Purchase</option>
+                    </select>
+                  </>
+                )}
+                {showDataSource && !showDataSourceInPrimary && (
                   <select aria-label="Filter by data source" value={filters.dataSource} onChange={(e) => updateFilter({ dataSource: e.target.value })} className={selectCls}>
                     <option value="all">Source: All Events</option>
                     <option value="live">Live Hardware Only</option>
                     <option value="simulated">Simulated Only</option>
+                    <option value="imported">Imported Historical (Synthetic)</option>
                   </select>
                 )}
               </>
-            )}
-
-            {/* Quick removable chips shown inline when collapsible bar is compact */}
-            {collapsibleAdvanced && !advancedOpen && chips.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {chips.map((c) => (
-                  <span
-                    key={c.key}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#EFF6FF] border border-[#BFDBFE] text-[11px] font-medium text-[#1D4ED8]"
-                  >
-                    <span>{c.label}</span>
-                    <button
-                      type="button"
-                      onClick={c.onRemove}
-                      className="hover:text-[#172033] rounded-full p-0.5"
-                      aria-label={`Remove ${c.label}`}
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
             )}
           </div>
 
@@ -332,9 +540,13 @@ export function FilterBar({
             <button
               type="button"
               onClick={resetFilters}
-              className="h-8 px-2.5 rounded-lg text-[12px] font-medium text-[#64748B] hover:text-[#2563EB] hover:bg-[#EFF6FF] inline-flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
+              className="h-8 px-2.5 rounded-lg text-[12px] font-medium text-[#718096] hover:text-[#2864DC] hover:bg-[#EAF1FF] inline-flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
             >
-              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" /> Reset Filters
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{clearLabel}</span>
+              <span className="px-1.5 py-0.2 rounded-full bg-[#EAF1FF] border border-[#C7DAFC] text-[#2864DC] text-[10px] font-semibold">
+                {totalActiveCount}
+              </span>
             </button>
           )}
         </div>
@@ -347,54 +559,74 @@ export function FilterBar({
               animate={{ height: 'auto', opacity: 1 }}
               exit={{ height: 0, opacity: 0 }}
               transition={{ duration: 0.18, ease: 'easeOut' }}
-              className="overflow-hidden"
+              className="overflow-visible"
             >
-              <div className="pt-3 mt-2.5 border-t border-[#F1F5F9] flex flex-wrap items-center gap-2">
+              <div className="pt-3 mt-2.5 border-t border-[#EEF2F7] flex flex-wrap items-center gap-2">
                 {showDressAttributes && filteredCategories.length > 0 && (
-                  <select aria-label="Filter by category" value={filters.categoryId} onChange={(e) => updateFilter({ categoryId: e.target.value })} className={selectCls}>
-                    <option value="">All Categories</option>
-                    {filteredCategories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {filters.department ? c.name : `${c.department === 'men' ? "Men's" : "Women's"} • ${c.name}`}
-                      </option>
-                    ))}
-                  </select>
+                  <MultiSelectPopover
+                    label="Categories"
+                    options={filteredCategories.map((c) => ({
+                      value: c.id,
+                      label: activeDepts.length ? c.name : `${DEPT_SHORT[c.department] || c.department} · ${c.name}`,
+                    }))}
+                    selectedValues={filters.categoryIds || []}
+                    onApply={(vals) => updateFilter({ categoryIds: vals })}
+                  />
                 )}
-                {showZone && (
-                  <select aria-label="Filter by store zone" value={filters.zoneId} onChange={(e) => updateFilter({ zoneId: e.target.value })} className={selectCls}>
-                    <option value="">All Zones</option>
-                    {filteredZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                  </select>
+                {showZone && filteredZones.length > 0 && (
+                  <MultiSelectPopover
+                    label="Store Zones"
+                    options={filteredZones.map((z) => ({ value: z.id, label: z.name }))}
+                    selectedValues={filters.zoneIds || []}
+                    onApply={(vals) => updateFilter({ zoneIds: vals })}
+                  />
                 )}
-                {showDressAttributes && catalog.dressTypes.length > 0 && (
-                  <select aria-label="Filter by subcategory" value={filters.dressType} onChange={(e) => updateFilter({ dressType: e.target.value })} className={selectCls}>
-                    <option value="">All Subcategories</option>
-                    {catalog.dressTypes.map((t) => <option key={t} value={t}>{t}</option>)}
-                  </select>
+                {showDressAttributes && filteredColors.length > 0 && (
+                  <MultiSelectPopover
+                    label="Colours"
+                    options={filteredColors.map((c) => ({ value: c, label: c }))}
+                    selectedValues={filters.colors || []}
+                    onApply={(vals) => updateFilter({ colors: vals })}
+                  />
                 )}
-                {showDressAttributes && catalog.dressSizes.length > 0 && (
-                  <select aria-label="Filter by dress size" value={filters.dressSize} onChange={(e) => updateFilter({ dressSize: e.target.value })} className={selectCls}>
-                    <option value="">All Sizes</option>
-                    {catalog.dressSizes.map((sz) => <option key={sz} value={sz}>Size {sz}</option>)}
-                  </select>
+                {showDressAttributes && filteredSizes.length > 0 && (
+                  <MultiSelectPopover
+                    label="Sizes"
+                    options={filteredSizes.map((sz) => ({ value: sz, label: sz }))}
+                    selectedValues={filters.sizes || []}
+                    onApply={(vals) => updateFilter({ sizes: vals })}
+                  />
                 )}
-                {showDressAttributes && catalog.dressColors.length > 0 && (
-                  <select aria-label="Filter by dress colour" value={filters.dressColor} onChange={(e) => updateFilter({ dressColor: e.target.value })} className={selectCls}>
-                    <option value="">All Colours</option>
-                    {catalog.dressColors.map((c) => <option key={c} value={c}>{c}</option>)}
-                  </select>
+                {showReader && filteredReaders.length > 0 && (
+                  <MultiSelectPopover
+                    label="Readers"
+                    options={filteredReaders.map((r) => ({ value: r.id, label: `${r.reader_code} — ${r.name}` }))}
+                    selectedValues={filters.readerIds || []}
+                    onApply={(vals) => updateFilter({ readerIds: vals })}
+                  />
                 )}
-                {showReader && (
-                  <select aria-label="Filter by RFID reader" value={filters.readerId} onChange={(e) => updateFilter({ readerId: e.target.value })} className={selectCls}>
-                    <option value="">All Readers</option>
-                    {filteredReaders.map((r) => <option key={r.id} value={r.id}>{r.reader_code} — {r.name}</option>)}
-                  </select>
+                {showBiControls && (
+                  <>
+                    <select aria-label="Filter by device type" value={filters.deviceType || 'all'} onChange={(e) => updateFilter({ deviceType: e.target.value })} className={selectCls}>
+                      <option value="all">All Devices</option>
+                      <option value="reader">RFID Readers</option>
+                      <option value="smart_mirror">Smart Mirror</option>
+                    </select>
+                    <select aria-label="Filter by event type" value={filters.eventType || 'all'} onChange={(e) => updateFilter({ eventType: e.target.value })} className={selectCls}>
+                      <option value="all">All Events</option>
+                      <option value="detection">RFID Detections</option>
+                      <option value="try_on">Fitting Try-on</option>
+                      <option value="mirror">Mirror Session</option>
+                      <option value="pos">POS Purchase</option>
+                    </select>
+                  </>
                 )}
                 {showDataSource && (
                   <select aria-label="Filter by data source" value={filters.dataSource} onChange={(e) => updateFilter({ dataSource: e.target.value })} className={selectCls}>
                     <option value="all">Source: All Events</option>
                     <option value="live">Live Hardware Only</option>
                     <option value="simulated">Simulated Only</option>
+                    <option value="imported">Imported Historical (Synthetic)</option>
                   </select>
                 )}
               </div>
@@ -403,20 +635,20 @@ export function FilterBar({
         </AnimatePresence>
       </div>
 
-      {/* Removable Chips Strip when expanded or standard FilterBar */}
-      {(!collapsibleAdvanced || advancedOpen) && chips.length > 0 && (
+      {/* Active Filter Chips Strip */}
+      {chips.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 px-1">
-          <span className="text-[11px] font-medium text-[#64748B] mr-0.5">Active:</span>
+          <span className="text-[11px] font-medium text-[#718096] mr-0.5">Active:</span>
           {chips.map((c) => (
             <span
               key={c.key}
-              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EFF6FF] border border-[#BFDBFE] text-[11px] font-medium text-[#1D4ED8]"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EAF1FF] border border-[#C7DAFC] text-[11px] font-medium text-[#2864DC]"
             >
               <span>{c.label}</span>
               <button
                 type="button"
                 onClick={c.onRemove}
-                className="hover:text-[#172033] rounded-full p-0.5 cursor-pointer"
+                className="hover:text-[#172B4D] rounded-full p-0.5 cursor-pointer"
                 aria-label={`Remove ${c.label}`}
               >
                 <X className="w-3 h-3" />

@@ -3,6 +3,7 @@ import { RefreshCw, Save, Trash2 } from 'lucide-react';
 import { apiRequest } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
+import PosIntegrationPanel from '../components/PosIntegrationPanel.jsx';
 import {
   Button,
   Card,
@@ -43,7 +44,7 @@ export default function SettingsPage({ mode = 'general' }) {
   const [newPassword, setNewPassword] = useState('');
 
   const loadSettings = useCallback(async () => {
-    if (mode === 'profile') {
+    if (mode === 'profile' || mode === 'pos') {
       setLoading(false);
       return;
     }
@@ -130,6 +131,19 @@ export default function SettingsPage({ mode = 'general' }) {
     }
   }
 
+  if (mode === 'pos') {
+    return (
+      <div className="space-y-6">
+        <SectionTabs section="settings" />
+        <PageHeader
+          title="POS Integration"
+          subtitle="Connect your Point-of-Sale system for verified sales, returns, conversion, and sell-through."
+        />
+        <PosIntegrationPanel />
+      </div>
+    );
+  }
+
   if (mode === 'profile') {
     return (
       <div className="space-y-6">
@@ -172,7 +186,7 @@ export default function SettingsPage({ mode = 'general' }) {
   const visibleSettings = settings.filter((s) => allowedCats.includes(s.category));
 
   const titleMap = {
-    general: 'General & Boutique Settings',
+    general: 'General & Store Settings',
     notifications: 'Notification Settings',
     analytics: 'Analytics & Sessionization Rules',
     rfid: 'RFID & Alert Thresholds',

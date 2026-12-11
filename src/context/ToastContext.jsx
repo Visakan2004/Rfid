@@ -42,28 +42,28 @@ export function ToastProvider({ children }) {
           {toasts.map((t) => {
             const styles = {
               success: {
-                wrap: 'bg-white border-[#16A34A]/25 text-[#172033]',
-                iconBg: 'bg-emerald-50 text-[#16A34A]',
+                wrap: 'bg-[#ECFDF5] border-[#A7F3D0] text-[#172B4D]',
+                iconBg: 'bg-[#15966A] text-white',
                 Icon: CheckCircle2,
               },
               error: {
-                wrap: 'bg-white border-[#DC2626]/25 text-[#172033]',
-                iconBg: 'bg-red-50 text-[#DC2626]',
+                wrap: 'bg-[#FEF2F2] border-[#FECACA] text-[#172B4D]',
+                iconBg: 'bg-[#DC4C4C] text-white',
                 Icon: AlertCircle,
               },
               warning: {
-                wrap: 'bg-white border-[#D97706]/25 text-[#172033]',
-                iconBg: 'bg-amber-50 text-[#D97706]',
+                wrap: 'bg-[#FFFBEB] border-[#FDE68A] text-[#172B4D]',
+                iconBg: 'bg-[#D99020] text-white',
                 Icon: AlertTriangle,
               },
               info: {
-                wrap: 'bg-white border-[#2563EB]/25 text-[#172033]',
-                iconBg: 'bg-[#EFF6FF] text-[#2563EB]',
+                wrap: 'bg-[#EAF1FF] border-[#C7DAFC] text-[#172B4D]',
+                iconBg: 'bg-[#2864DC] text-white',
                 Icon: Info,
               },
             }[t.type] || {
-              wrap: 'bg-white border-[#E2E8F0]',
-              iconBg: 'bg-[#EFF6FF] text-[#2563EB]',
+              wrap: 'bg-white border-[#E5EAF1] text-[#172B4D]',
+              iconBg: 'bg-[#2864DC] text-white',
               Icon: Info,
             };
 
@@ -76,20 +76,20 @@ export function ToastProvider({ children }) {
                 initial={{ opacity: 0, y: 12, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 8, scale: 0.97 }}
-                transition={{ duration: 0.18, ease: 'easeOut' }}
-                className={`pointer-events-auto rounded-xl border shadow-lg p-3.5 flex items-start gap-3 ${styles.wrap}`}
+                transition={{ duration: 0.16, ease: 'easeOut' }}
+                className={`pointer-events-auto rounded-xl border shadow-md px-3.5 py-3 flex items-start gap-3 ${styles.wrap}`}
               >
-                <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${styles.iconBg}`}>
-                  <Icon className="w-4 h-4" />
+                <div className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${styles.iconBg}`}>
+                  <Icon className="w-3.5 h-3.5" />
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-[13px] font-semibold text-[#172033] leading-snug">{t.title}</p>
-                  {t.message && <p className="text-[12px] text-[#64748B] mt-0.5 leading-snug">{t.message}</p>}
+                  {t.message && <p className="text-[12px] text-[#475569] mt-0.5 leading-snug">{t.message}</p>}
                 </div>
                 <button
                   type="button"
                   onClick={() => removeToast(t.id)}
-                  className="p-1 rounded-md text-[#94A3B8] hover:text-[#172033] hover:bg-[#F8FAFC] transition-colors"
+                  className="p-1 rounded-md text-[#64748B] hover:text-[#172033] hover:bg-black/5 transition-colors cursor-pointer"
                   aria-label="Dismiss notification"
                 >
                   <X className="w-3.5 h-3.5" />

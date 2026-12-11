@@ -4,6 +4,8 @@ import bcrypt from 'bcryptjs';
 import { openDatabase, withTransaction } from './connection.js';
 import { runMigrations } from './migrate.js';
 import { config } from '../config.js';
+import { createRfidService } from '../services/rfidService.js';
+import { createSimulationService } from '../services/simulationService.js';
 import { recalculateAllSessions } from '../services/sessionizationService.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -25,23 +27,27 @@ export const PERMISSIONS = [
   ['admin.audit', 'admin', 'audit', 'View immutable security and administrative audit logs'],
   ['settings.view', 'settings', 'view', 'View platform and analytics settings'],
   ['settings.manage', 'settings', 'manage', 'Modify system, RFID, analytics, and retention settings'],
+  ['datasets.view', 'datasets', 'view', 'View datasets, records, and import history'],
+  ['datasets.import', 'datasets', 'import', 'Upload, validate, and import Excel/CSV datasets'],
+  ['datasets.export', 'datasets', 'export', 'Export datasets to Excel and CSV'],
 ];
 
 export const ROLE_DEFS = [
   {
     name: 'Super Admin',
     slug: 'super_admin',
-    description: 'Full platform access across all boutiques, users, permissions, and system configurations.',
+    description: 'Full platform access across StyleHub Fashion Store, users, permissions, and system configurations.',
     permissions: PERMISSIONS.map((p) => p[0]),
   },
   {
     name: 'Store Manager',
     slug: 'store_manager',
-    description: 'Manage assigned boutique, dress catalog, zones, RFID devices, analytics, and reports.',
+    description: 'Manage StyleHub Fashion Store catalog, zones, RFID devices, analytics, and reports.',
     permissions: [
       'dashboard.view', 'rfid.view', 'rfid.manage', 'rfid.ingest',
       'analytics.view', 'products.view', 'products.manage',
       'stores.view', 'stores.manage', 'reports.view', 'reports.export', 'settings.view',
+      'datasets.view', 'datasets.import', 'datasets.export',
     ],
   },
   {
@@ -51,6 +57,7 @@ export const ROLE_DEFS = [
     permissions: [
       'dashboard.view', 'rfid.view', 'analytics.view',
       'products.view', 'stores.view', 'reports.view', 'reports.export', 'settings.view',
+      'datasets.view', 'datasets.export',
     ],
   },
   {
@@ -58,7 +65,7 @@ export const ROLE_DEFS = [
     slug: 'staff',
     description: 'Operational access to assigned RFID devices and limited dress interaction views.',
     permissions: [
-      'dashboard.view', 'rfid.view', 'products.view', 'stores.view',
+      'dashboard.view', 'rfid.view', 'products.view', 'stores.view', 'datasets.view',
     ],
   },
 ];
@@ -446,9 +453,14 @@ function ensureFashionZonesAndReaders(db, s1, s2) {
     insertReader.run(...spec);
     db.prepare(`
       UPDATE rfid_readers
-      SET status = ?, last_heartbeat_at = ?, last_event_at = ?
+      SET status = ?,
+          last_heartbeat_at = ?,
+          last_event_at = COALESCE(
+            (SELECT MAX(event_timestamp) FROM rfid_events WHERE rfid_reader_id = rfid_readers.id),
+            last_event_at
+          )
       WHERE reader_code = ? AND integration_mode = 'simulator' AND is_live_hardware = 0
-    `).run(spec[7], spec[8], spec[9], spec[0]);
+    `).run(spec[7], spec[8], spec[0]);
   }
 
   db.prepare(`
@@ -599,47 +611,18 @@ function upsertCatalogProductsAndTags(db, { s1, s2, zMap, includeEvents, zoneToR
   return addedTags.length;
 }
 
-export function seedDemoRetailData(db, { bcryptRounds = 10, includeEvents = true } = {}) {
+export function seedDemoRetailData(db, { bcryptRounds = 10, includeEvents = true, seed = 20261127 } = {}) {
   seedCoreAuthAndSettings(db, { bcryptRounds });
 
   const existingStores = db.prepare('SELECT id, code FROM stores WHERE deleted_at IS NULL ORDER BY id ASC').all();
-  const activeFashionCount = db.prepare('SELECT COUNT(*) AS cnt FROM products WHERE deleted_at IS NULL').get().cnt;
 
-  if (existingStores.length > 0 && activeFashionCount > 0) {
-    const s1 = existingStores[0].id;
-    const s2 = existingStores[1]?.id || s1;
-    let addedTagCount = 0;
-
+  if (existingStores.length === 0) {
     withTransaction(db, () => {
-      db.prepare(`UPDATE stores SET name = 'Fifth Avenue Fashion Flagship', city = 'New York' WHERE id = ?`).run(s1);
-      if (s2 !== s1) {
-        db.prepare(`UPDATE stores SET name = 'Beverly Hills Fashion Boutique', city = 'Beverly Hills' WHERE id = ?`).run(s2);
-      }
-      const { zMap, zoneToReader } = ensureFashionZonesAndReaders(db, s1, s2);
-      addedTagCount = upsertCatalogProductsAndTags(db, { s1, s2, zMap, includeEvents, zoneToReader });
-    });
-
-    const recalc = includeEvents && addedTagCount > 0 ? recalculateAllSessions(db) : null;
-    return {
-      seeded: addedTagCount > 0,
-      addedProducts: Math.round(addedTagCount / 2),
-      reason: addedTagCount > 0 ? 'added_fashion_expansion_catalog' : 'fashion_catalog_already_populated',
-      sessionSummary: recalc,
-    };
-  }
-
-  let s1;
-  let s2;
-  let addedTagCount = 0;
-
-  withTransaction(db, () => {
-    if (existingStores.length === 0) {
       const insertStore = db.prepare(`
         INSERT INTO stores (code, name, address, city, country, timezone, floor_area_sqm)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
-      s1 = Number(insertStore.run('BTQ-NYC-01', 'Fifth Avenue Fashion Flagship', '680 Fifth Avenue', 'New York', 'USA', 'America/New_York', 1280).lastInsertRowid);
-      s2 = Number(insertStore.run('BTQ-BH-02', 'Beverly Hills Fashion Boutique', '412 N Rodeo Drive', 'Beverly Hills', 'USA', 'America/Los_Angeles', 940).lastInsertRowid);
+      const s1 = Number(insertStore.run('SH-STR-01', 'StyleHub Fashion Store', 'Flagship Fashion Avenue', 'New York', 'USA', 'America/New_York', 1280).lastInsertRowid);
 
       const insertUser = db.prepare(`
         INSERT INTO users (username, email, full_name, password_hash, status, assigned_store_id)
@@ -661,29 +644,36 @@ export function seedDemoRetailData(db, { bcryptRounds = 10, includeEvents = true
 
       const uStaff = Number(insertUser.run('staff', 'staff@retailpulse.io', 'Jordan Brooks', bcrypt.hashSync('Staff@1234', bcryptRounds), s1).lastInsertRowid);
       assignRole.run(uStaff, 'staff');
-    } else {
-      s1 = existingStores[0].id;
-      s2 = existingStores[1]?.id || s1;
-      db.prepare(`UPDATE stores SET name = 'Fifth Avenue Fashion Flagship', city = 'New York' WHERE id = ?`).run(s1);
-      if (s2 !== s1) {
-        db.prepare(`UPDATE stores SET name = 'Beverly Hills Fashion Boutique', city = 'Beverly Hills' WHERE id = ?`).run(s2);
-      }
-      db.prepare(`UPDATE rfid_tags SET status = 'retired', product_id = NULL WHERE product_id IN (SELECT id FROM products WHERE deleted_at IS NOT NULL)`).run();
-      db.prepare(`DELETE FROM interaction_sessions WHERE is_simulated = 1`).run();
-      db.prepare(`DELETE FROM rfid_events WHERE is_simulated = 1`).run();
-    }
 
-    const { zMap, zoneToReader } = ensureFashionZonesAndReaders(db, s1, s2);
-    addedTagCount = upsertCatalogProductsAndTags(db, { s1, s2, zMap, includeEvents, zoneToReader });
+      db.prepare(`
+        INSERT INTO notifications (alert_type, severity, title, message, resource_type, is_read)
+        VALUES ('engagement_anomaly', 'info', 'StyleHub 500-Garment Baseline Ready', 'Deterministic 500-garment catalog, StyleHub store zones, and virtual readers are active on StyleHub Fashion Store.', 'system', 0)
+      `).run();
+    });
+  } else {
+    withTransaction(db, () => {
+      const primaryId = existingStores[0].id;
+      db.prepare(`UPDATE stores SET name = 'StyleHub Fashion Store', code = 'SH-STR-01', is_active = 1, deleted_at = NULL WHERE id = ?`).run(primaryId);
+      db.prepare(`UPDATE stores SET is_active = 0, deleted_at = COALESCE(deleted_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE id != ?`).run(primaryId);
+    });
+  }
 
-    db.prepare(`
-      INSERT INTO notifications (alert_type, severity, title, message, resource_type, is_read)
-      VALUES ('engagement_anomaly', 'info', 'Men''s & Women''s Fashion Analytics Ready', 'RetailPulse Fashion Intelligence is active across Men''s Wear and Women''s Wear collections with RFID zone telemetry.', 'system', 0)
-    `).run();
-  });
+  const rfidService = createRfidService(db);
+  const simService = createSimulationService(db, { rfidService });
+  simService.ensureLogicalZonesAndVirtualReaders();
+  const catalogResult = simService.ensure500GarmentCatalog(seed);
 
-  const recalc = includeEvents && addedTagCount > 0 ? recalculateAllSessions(db) : { sessionsCreated: 0 };
-  return { seeded: true, domain: 'fashion', addedProducts: Math.round(addedTagCount / 2), sessionSummary: recalc };
+  let baselineResult = { skipped: true };
+  if (includeEvents) {
+    baselineResult = simService.generateHistoricalBaseline({ seed, days: 30, force: false });
+  }
+
+  return {
+    seeded: true,
+    domain: 'fashion_500',
+    catalog: catalogResult,
+    baseline: baselineResult,
+  };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {

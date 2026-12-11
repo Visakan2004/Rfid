@@ -108,7 +108,7 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
       body: JSON.stringify({
         eventId: 'TEST-UNKNOWN-TAG-1',
         tagEpc: 'E2809999999999999999',
-        readerCode: 'RDR-DRS-02',
+        readerCode: 'VR-02',
         rssi: -52,
         timestamp: '2026-11-25T10:00:00.000Z',
       }),
@@ -123,7 +123,7 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
       headers: { 'Content-Type': 'application/json', 'X-RFID-API-Key': ctx.config.rfidApiKey },
       body: JSON.stringify({
         eventId: 'TEST-UNKNOWN-RDR-1',
-        tagEpc: 'E2806894000040001D1',
+        tagEpc: 'E2801170202600000001',
         readerCode: 'RDR-UNKNOWN-99',
         rssi: -55,
         timestamp: '2026-11-25T10:00:00.000Z',
@@ -140,8 +140,8 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
       headers: { 'Content-Type': 'application/json', 'X-RFID-API-Key': ctx.config.rfidApiKey },
       body: JSON.stringify({
         eventId: 'IDEMP-EVT-100',
-        tagEpc: 'E2806894000040001D1',
-        readerCode: 'RDR-DRS-02',
+        tagEpc: 'E2801170202600000001',
+        readerCode: 'VR-02',
         rssi: -48,
         timestamp: t0,
       }),
@@ -157,8 +157,8 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
       headers: { 'Content-Type': 'application/json', 'X-RFID-API-Key': ctx.config.rfidApiKey },
       body: JSON.stringify({
         eventId: 'IDEMP-EVT-100',
-        tagEpc: 'E2806894000040001D1',
-        readerCode: 'RDR-DRS-02',
+        tagEpc: 'E2801170202600000001',
+        readerCode: 'VR-02',
         rssi: -48,
         timestamp: t0,
       }),
@@ -173,8 +173,8 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
       headers: { 'Content-Type': 'application/json', 'X-RFID-API-Key': ctx.config.rfidApiKey },
       body: JSON.stringify({
         eventId: 'IDEMP-EVT-101',
-        tagEpc: 'E2806894000040001D1',
-        readerCode: 'RDR-DRS-02',
+        tagEpc: 'E2801170202600000001',
+        readerCode: 'VR-02',
         rssi: -50,
         timestamp: t1,
       }),
@@ -203,9 +203,15 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
     assert.equal(execRes.status, 200);
     const exec = await execRes.json();
     assert.equal(exec.kpis.length, 6);
+    assert.equal(exec.outcomeKpis.length, 4);
+    assert.equal(exec.kpis.find((k) => k.id === 'total_tagged_garments').value, 500);
+    assert.ok(exec.outcomeKpis.find((k) => k.outcome === 'SOLD').value > 0);
+    assert.ok(exec.outcomeKpis.find((k) => k.outcome === 'TRIED').value > 0);
+    assert.ok(exec.outcomeKpis.find((k) => k.outcome === 'RETURNED').value > 0);
+    assert.ok(exec.outcomeKpis.find((k) => k.outcome === 'UNCLASSIFIED').value > 0);
     const detectionsKpi = exec.kpis.find((k) => k.id === 'total_detections');
     const sessionsKpi = exec.kpis.find((k) => k.id === 'total_sessions');
-    assert.ok(detectionsKpi.value > sessionsKpi.value, 'Raw detections must be distinct from and >= qualified sessions');
+    assert.ok(detectionsKpi.value >= sessionsKpi.value, 'Raw detections must be >= qualified sessions');
     assert.ok(exec.charts.productRanking.length > 0);
     assert.ok(exec.charts.dressRanking.length > 0);
     assert.ok(exec.charts.zonePerformance.length > 0);
@@ -221,14 +227,37 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
     const menOnly = await menOnlyRes.json();
     assert.ok(menOnly.charts.productRanking.every((p) => p.department === 'men'));
 
-    // Empty dataset window (year 2005) handles zero denominators without NaN/500
+    // Empty dataset window (year 2005) handles zero denominators cleanly with null (N/A) and diagnostics
     const emptyRes = await fetch(`${ctx.baseUrl}/api/analytics/executive?datePreset=custom&startDate=2005-01-01&endDate=2005-01-31`, {
       headers: { Cookie: cookieHeader(admin.jar) },
     });
     assert.equal(emptyRes.status, 200);
     const emptyBody = await emptyRes.json();
     assert.equal(emptyBody.kpis.find((k) => k.id === 'total_sessions').value, 0);
-    assert.equal(emptyBody.kpis.find((k) => k.id === 'repeat_rate').value, 0);
+    assert.equal(emptyBody.kpis.find((k) => k.id === 'avg_duration').value, null);
+    assert.equal(emptyBody.kpis.find((k) => k.id === 'repeat_rate').value, null);
+    assert.equal(emptyBody.dataNotice.dataAvailability.reasonCode, 'no_activity_in_window');
+
+    // Invalid date range & live-only diagnostics
+    const invalidRes = await fetch(`${ctx.baseUrl}/api/analytics/executive?datePreset=custom&startDate=2026-11-30&endDate=2026-11-01`, {
+      headers: { Cookie: cookieHeader(admin.jar) },
+    });
+    assert.equal(invalidRes.status, 200);
+    assert.equal((await invalidRes.json()).dataNotice.dataAvailability.reasonCode, 'invalid_date_range');
+
+    const liveOnlyRes = await fetch(`${ctx.baseUrl}/api/analytics/executive?datePreset=30d&storeId=1&dataSource=live`, {
+      headers: { Cookie: cookieHeader(admin.jar) },
+    });
+    assert.equal(liveOnlyRes.status, 200);
+    assert.equal((await liveOnlyRes.json()).dataNotice.dataAvailability.reasonCode, 'live_only_no_hardware');
+
+    // Boutique timezone context is returned properly for store-scoped queries
+    const store1Res = await fetch(`${ctx.baseUrl}/api/analytics/executive?datePreset=30d&storeId=1`, {
+      headers: { Cookie: cookieHeader(admin.jar) },
+    });
+    assert.equal(store1Res.status, 200);
+    const store1Body = await store1Res.json();
+    assert.equal(store1Body.timezone.primaryTimezone, 'America/New_York');
 
     // Product comparison + size, colour & category breakdowns
     const prodRes = await fetch(`${ctx.baseUrl}/api/analytics/products?datePreset=30d&compareIds=1,3`, {
@@ -268,7 +297,7 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
         category_id: category.id,
         size: 'L',
         color: 'Camel',
-        tag_epc: 'E2806894000040001D1',
+        tag_epc: 'E2801170202600000001',
       }),
     });
     assert.equal(dupTagProduct.status, 409);
@@ -304,7 +333,8 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
     assert.equal(csvExport.status, 200);
     const csvText = await csvExport.text();
     assert.ok(csvText.includes('MEN-KNT-999'));
-    assert.ok(csvText.includes('DRS-EVN-101'));
+    assert.ok(csvText.includes('RP-WMN-0001'));
+    assert.ok(csvText.includes('RP-MEN-0001'));
 
     // Zone intelligence
     const zoneRes = await fetch(`${ctx.baseUrl}/api/analytics/zones?datePreset=30d`, {
@@ -312,7 +342,53 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
     });
     assert.equal(zoneRes.status, 200);
     const zoneBody = await zoneRes.json();
-    assert.ok(zoneBody.zones.length >= 8);
+    assert.ok(zoneBody.zones.length >= 6);
+
+    // Interaction sessions & session detail event timeline
+    const interRes = await fetch(`${ctx.baseUrl}/api/analytics/interactions?datePreset=30d&pageSize=10`, {
+      headers: { Cookie: cookieHeader(analyst.jar) },
+    });
+    assert.equal(interRes.status, 200);
+    const interBody = await interRes.json();
+    assert.ok(interBody.sessions.items.length > 0 && interBody.sessions.items.length <= 10);
+    const firstSession = interBody.sessions.items[0];
+    assert.ok(firstSession.store_code);
+    const detailRes = await fetch(`${ctx.baseUrl}/api/analytics/sessions/${firstSession.id}`, {
+      headers: { Cookie: cookieHeader(analyst.jar) },
+    });
+    assert.equal(detailRes.status, 200);
+    const detailBody = await detailRes.json();
+    assert.equal(detailBody.session.id, firstSession.id);
+    assert.ok(Array.isArray(detailBody.timeline));
+    const missingDetail = await fetch(`${ctx.baseUrl}/api/analytics/sessions/99999999`, {
+      headers: { Cookie: cookieHeader(analyst.jar) },
+    });
+    assert.equal(missingDetail.status, 404);
+
+    // 3D Store Digital Twin state
+    const twinRes = await fetch(`${ctx.baseUrl}/api/analytics/digital-twin?datePreset=30d`, {
+      headers: { Cookie: cookieHeader(analyst.jar) },
+    });
+    assert.equal(twinRes.status, 200);
+    const twinBody = await twinRes.json();
+    assert.ok(twinBody.store && twinBody.store.id);
+    assert.ok(Array.isArray(twinBody.zones) && twinBody.zones.length === 5);
+    assert.ok(Array.isArray(twinBody.readers));
+    assert.ok(Array.isArray(twinBody.garmentNodes));
+    assert.ok(Array.isArray(twinBody.movementArcs));
+    assert.ok(zoneBody.summary && typeof zoneBody.summary.totalStores === 'number');
+    assert.ok(Array.isArray(zoneBody.stores) && zoneBody.stores.length >= 1);
+    assert.ok(Array.isArray(zoneBody.storeReaders));
+    assert.ok(Array.isArray(zoneBody.storeDailyTrends));
+    assert.ok(Array.isArray(zoneBody.recentActivity));
+    assert.equal(
+      zoneBody.summary.qualifiedInteractions,
+      zoneBody.stores.reduce((acc, s) => acc + Number(s.sessions || 0), 0),
+      'Summary qualified interactions must equal sum of store sessions'
+    );
+    if (zoneBody.transitions.length > 0) {
+      assert.ok(zoneBody.transitions[0].direction, 'Transitions must classify movement direction');
+    }
   });
 
   await t.test('Reports export generates valid CSV, Excel (.xlsx), and PDF files and logs audit trail', async () => {

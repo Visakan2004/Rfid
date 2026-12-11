@@ -17,7 +17,7 @@ seedDemoRetailData(db);
 const server = http.createServer();
 const authService = createAuthService(db, config, logger);
 const wsService = createWsService(server, authService, logger);
-const { app, rfidService } = createApp({ db, config, logger, wsService });
+const { app, rfidService, simulationService } = createApp({ db, config, logger, wsService });
 
 server.on('request', app);
 
@@ -39,6 +39,7 @@ server.listen(config.port, () => {
 function shutdown(signal) {
   logger.info(`Received ${signal}, shutting down gracefully`);
   clearInterval(healthInterval);
+  simulationService.shutdown();
   wsService.close();
   server.close(() => {
     db.close();

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: retailpulse-rfid-analytics
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build && npm prune --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: RFID_API_KEY
+        generateValue: true
+      - key: LOG_LEVEL
+        value: info

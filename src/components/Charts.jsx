@@ -13,9 +13,43 @@ import {
   Title,
   Tooltip,
 } from 'chart.js';
-import { Bar, Doughnut, Line } from 'react-chartjs-2';
+import { Bar, Doughnut, Line, Scatter } from 'react-chartjs-2';
 import { Download, ExternalLink, Maximize2, MoreHorizontal } from 'lucide-react';
 import { EmptyState, Modal } from './ui/Primitives.jsx';
+import {
+  ANALYTICS_COLORS,
+  CATEGORY_BAR_PALETTE,
+  DEPARTMENT_COLORS,
+  DONUT_COLOR_MAP,
+  DONUT_ENGAGEMENT_PALETTE,
+  MULTI_COLOR_PALETTE,
+  getCategoryBarColors,
+  getCategoryColorHex,
+  getDistinctSeriesColors,
+  getDurationBandColors,
+  getEngagementColorArray,
+  getEngagementColorHex,
+  getHourDaypartColor,
+  getSizeBarColors,
+  getZoneBarColors,
+} from '../config/chartColors.js';
+
+export {
+  ANALYTICS_COLORS,
+  CATEGORY_BAR_PALETTE,
+  DEPARTMENT_COLORS,
+  DONUT_COLOR_MAP,
+  DONUT_ENGAGEMENT_PALETTE,
+  MULTI_COLOR_PALETTE,
+  getCategoryBarColors,
+  getCategoryColorHex,
+  getDistinctSeriesColors,
+  getDurationBandColors,
+  getEngagementColorArray,
+  getEngagementColorHex,
+  getSizeBarColors,
+  getZoneBarColors,
+};
 
 ChartJS.register(
   CategoryScale,
@@ -30,27 +64,13 @@ ChartJS.register(
   Filler
 );
 
-// Cohesive Enterprise Royal-Blue & Semantic Multi-Series Palette
-export const CHART_PALETTE = [
-  '#2563EB', // Primary Royal Blue
-  '#0D9488', // Complementary Teal (e.g. Men's Wear / Secondary series)
-  '#3B82F6', // Sky Blue
-  '#F59E0B', // Amber (Morning / Warning)
-  '#64748B', // Cool Slate (Neutral / Other)
-  '#16A34A', // Success Green
-  '#1D4ED8', // Deep Royal Blue
-  '#0284C7', // Cerulean Blue
-];
+// Centralized StyleHub Multi-Colour Analytics Palette (zero intra-chart duplicates)
+export const CHART_PALETTE = MULTI_COLOR_PALETTE;
 
-export const HOUR_DAYPART_COLOR = (hour) => {
-  if (hour >= 6 && hour < 12) return '#60A5FA'; // Morning: Soft Sky Blue
-  if (hour >= 12 && hour < 17) return '#2563EB'; // Afternoon: Royal Blue
-  if (hour >= 17 && hour < 23) return '#1D4ED8'; // Evening Peak: Deep Royal Blue
-  return '#CBD5E1'; // Off-hours: Soft Slate
-};
+export const HOUR_DAYPART_COLOR = getHourDaypartColor;
 
 function hexToRgba(hex, alpha = 0.1) {
-  if (!hex || typeof hex !== 'string' || !hex.startsWith('#')) return `rgba(37, 99, 235, ${alpha})`;
+  if (!hex || typeof hex !== 'string' || !hex.startsWith('#')) return `rgba(40, 100, 221, ${alpha})`;
   const clean = hex.slice(1);
   const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
   const num = parseInt(full, 16);
@@ -109,13 +129,13 @@ export function ChartCard({
 
   return (
     <>
-      <section className={`bg-white rounded-xl border border-[#E2E8F0] shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-[#CBD5E1] transition-colors flex flex-col ${className}`}>
-        <div className="px-5 py-4 border-b border-[#F1F5F9] flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h3 className="text-[14px] font-semibold text-[#172033] leading-snug">{title}</h3>
-            {subtitle && <p className="text-[12px] text-[#64748B] mt-0.5 leading-snug">{subtitle}</p>}
+      <section className={`bg-white rounded-xl border border-[#E5EAF1] shadow-[0_1px_2px_rgba(23,43,77,0.04)] hover:border-[#D0D9E6] transition-colors flex flex-col min-w-0 ${className}`}>
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[#EEF2F7] flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
+          <div className="min-w-0 flex-1">
+            <h3 className="text-[14px] font-semibold text-[#172B4D] leading-snug">{title}</h3>
+            {subtitle && <p className="text-[12px] text-[#718096] mt-0.5 leading-snug">{subtitle}</p>}
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 max-w-full flex-wrap">
             {action}
             <div className="relative" ref={menuRef}>
               <button
@@ -175,7 +195,7 @@ export function ChartCard({
             </div>
           </div>
         </div>
-        <div className="p-5 flex-1">{children}</div>
+        <div className="p-3.5 sm:p-5 flex-1 min-w-0">{children}</div>
       </section>
 
       <Modal open={expanded} onClose={() => setExpanded(false)} title={title} subtitle={subtitle} maxWidth="max-w-5xl">
@@ -185,9 +205,9 @@ export function ChartCard({
   );
 }
 
-export function TrendLineChart({ labels, datasets, yLabel = 'Dress Sessions', height = 270, onPointClick = null, priorLabels = [] }) {
+export function TrendLineChart({ labels, datasets, yLabel = 'Sessions', height = 250, onPointClick = null, priorLabels = [] }) {
   if (!labels?.length || !datasets?.some((d) => d.data?.length > 0)) {
-    return <EmptyState title="No trend data" description="No qualified dress sessions recorded in this date range." />;
+    return <EmptyState compact title="No trend activity" description="No qualified interaction sessions recorded in this date range." />;
   }
 
   return (
@@ -219,21 +239,21 @@ export function TrendLineChart({ labels, datasets, yLabel = 'Dress Sessions', he
           interaction: { mode: 'index', intersect: false },
           onClick: onPointClick
             ? (_, elements) => {
-                if (elements?.length > 0) {
-                  const idx = elements[0].index;
-                  onPointClick(idx, labels[idx]);
-                }
+              if (elements?.length > 0) {
+                const idx = elements[0].index;
+                onPointClick(idx, labels[idx]);
               }
+            }
             : undefined,
           onHover: onPointClick
             ? (e, elements) => {
-                if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
-              }
+              if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
+            }
             : undefined,
           plugins: {
-            legend: { position: 'top', align: 'end', labels: { font: BASE_FONT, color: '#64748B', boxWidth: 10, usePointStyle: true } },
+            legend: { position: 'top', align: 'end', labels: { font: BASE_FONT, color: '#718096', boxWidth: 10, usePointStyle: true } },
             tooltip: {
-              backgroundColor: '#172033',
+              backgroundColor: '#172B4D',
               padding: 10,
               cornerRadius: 8,
               titleFont: { ...BASE_FONT, weight: '600' },
@@ -252,15 +272,15 @@ export function TrendLineChart({ labels, datasets, yLabel = 'Dress Sessions', he
           scales: {
             x: {
               grid: { display: false },
-              border: { color: '#E2E8F0' },
-              ticks: { font: BASE_FONT, color: '#64748B', maxRotation: 0, autoSkip: true, maxTicksLimit: 9 },
+              border: { color: '#E5EAF1' },
+              ticks: { font: BASE_FONT, color: '#718096', maxRotation: 0, autoSkip: true, maxTicksLimit: 9 },
             },
             y: {
               beginAtZero: true,
               border: { display: false },
-              title: { display: true, text: yLabel, font: BASE_FONT, color: '#64748B' },
-              ticks: { font: BASE_FONT, color: '#64748B', precision: 0 },
-              grid: { color: '#F1F5F9' },
+              title: { display: true, text: yLabel, font: BASE_FONT, color: '#718096' },
+              ticks: { font: BASE_FONT, color: '#718096', precision: 0 },
+              grid: { color: '#EEF2F7' },
             },
           },
         }}
@@ -272,22 +292,28 @@ export function TrendLineChart({ labels, datasets, yLabel = 'Dress Sessions', he
 export function HorizontalBarChart({
   labels,
   values,
-  label = 'Sessions',
+  label = 'Qualified Sessions',
   color = null,
   colors = null,
   multiColor = false,
-  height = 270,
+  highlightedIndices = null,
+  height = 240,
   onBarClick = null,
+  tooltipMeta = null,
 }) {
   if (!labels?.length) {
-    return <EmptyState title="No ranking data" description="No dress interactions matched the selected filters." />;
+    return <EmptyState compact title="No ranking data" description="No product interactions matched the selected filters." />;
   }
 
-  const barBackgrounds = colors
+  const baseBackgrounds = colors
     ? labels.map((_, idx) => colors[idx % colors.length])
     : multiColor && !color
       ? labels.map((_, idx) => CHART_PALETTE[idx % CHART_PALETTE.length])
-      : color || CHART_PALETTE[0];
+      : labels.map(() => color || CHART_PALETTE[0]);
+
+  const barBackgrounds = highlightedIndices && highlightedIndices.size > 0
+    ? baseBackgrounds.map((c, idx) => (highlightedIndices.has(idx) ? c : hexToRgba(ANALYTICS_COLORS.neutral, 0.35)))
+    : baseBackgrounds;
 
   return (
     <div style={{ height }} role="img" aria-label={`Horizontal bar chart showing ${label}`}>
@@ -300,7 +326,7 @@ export function HorizontalBarChart({
               data: values,
               backgroundColor: barBackgrounds,
               borderRadius: 4,
-              barThickness: 16,
+              barThickness: labels.length > 6 ? 13 : 16,
             },
           ],
         }}
@@ -311,33 +337,46 @@ export function HorizontalBarChart({
           animation: { duration: 350 },
           onClick: onBarClick
             ? (_, elements) => {
-                if (elements?.length > 0) {
-                  const idx = elements[0].index;
-                  onBarClick(idx, labels[idx]);
-                }
+              if (elements?.length > 0) {
+                const idx = elements[0].index;
+                onBarClick(idx, labels[idx]);
               }
+            }
             : undefined,
           onHover: onBarClick
             ? (e, elements) => {
-                if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
-              }
+              if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
+            }
             : undefined,
           plugins: {
             legend: { display: false },
-            tooltip: { backgroundColor: '#172033', padding: 10, cornerRadius: 8 },
+            tooltip: {
+              backgroundColor: '#172B4D',
+              padding: 10,
+              cornerRadius: 8,
+              callbacks: tooltipMeta
+                ? {
+                  label: (ctx) => {
+                    const val = ctx.parsed?.x ?? 0;
+                    const meta = tooltipMeta[ctx.dataIndex];
+                    return meta ? ` ${label}: ${val} · ${meta}` : ` ${label}: ${val}`;
+                  },
+                }
+                : undefined,
+            },
           },
           scales: {
             x: {
               beginAtZero: true,
               border: { display: false },
-              title: { display: true, text: label, font: BASE_FONT, color: '#64748B' },
-              ticks: { font: BASE_FONT, color: '#64748B', precision: 0 },
-              grid: { color: '#F1F5F9' },
+              title: { display: true, text: label, font: BASE_FONT, color: '#718096' },
+              ticks: { font: BASE_FONT, color: '#718096', precision: 0 },
+              grid: { color: '#EEF2F7' },
             },
             y: {
               border: { display: false },
               grid: { display: false },
-              ticks: { font: BASE_FONT, color: '#172033' },
+              ticks: { font: BASE_FONT, color: '#172B4D', autoSkip: false },
             },
           },
         }}
@@ -349,13 +388,13 @@ export function HorizontalBarChart({
 export function VerticalBarChart({
   labels,
   datasets,
-  yLabel = 'Dress Sessions',
-  height = 260,
+  yLabel = 'Qualified Sessions',
+  height = 235,
   multiColor = false,
   onBarClick = null,
 }) {
   if (!labels?.length) {
-    return <EmptyState title="No comparison data" description="No dress engagement data recorded for this selection." />;
+    return <EmptyState compact title="No comparison data" description="No engagement data recorded for this selection." />;
   }
 
   return (
@@ -380,33 +419,33 @@ export function VerticalBarChart({
           animation: { duration: 350 },
           onClick: onBarClick
             ? (_, elements) => {
-                if (elements?.length > 0) {
-                  const idx = elements[0].index;
-                  onBarClick(idx, labels[idx]);
-                }
+              if (elements?.length > 0) {
+                const idx = elements[0].index;
+                onBarClick(idx, labels[idx]);
               }
+            }
             : undefined,
           onHover: onBarClick
             ? (e, elements) => {
-                if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
-              }
+              if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
+            }
             : undefined,
           plugins: {
-            legend: { display: datasets.length > 1, position: 'top', align: 'end', labels: { font: BASE_FONT, color: '#64748B', boxWidth: 10, usePointStyle: true } },
-            tooltip: { backgroundColor: '#172033', padding: 10, cornerRadius: 8 },
+            legend: { display: datasets.length > 1, position: 'top', align: 'end', labels: { font: BASE_FONT, color: '#718096', boxWidth: 10, usePointStyle: true } },
+            tooltip: { backgroundColor: '#172B4D', padding: 10, cornerRadius: 8 },
           },
           scales: {
             x: {
-              border: { color: '#E2E8F0' },
+              border: { color: '#E5EAF1' },
               grid: { display: false },
-              ticks: { font: BASE_FONT, color: '#64748B', maxRotation: 0, autoSkip: true, maxTicksLimit: 12 },
+              ticks: { font: BASE_FONT, color: '#718096', maxRotation: 0, autoSkip: true, maxTicksLimit: 12 },
             },
             y: {
               beginAtZero: true,
               border: { display: false },
-              title: { display: true, text: yLabel, font: BASE_FONT, color: '#64748B' },
-              ticks: { font: BASE_FONT, color: '#64748B', precision: 0 },
-              grid: { color: '#F1F5F9' },
+              title: { display: true, text: yLabel, font: BASE_FONT, color: '#718096' },
+              ticks: { font: BASE_FONT, color: '#718096', precision: 0 },
+              grid: { color: '#EEF2F7' },
             },
           },
         }}
@@ -415,14 +454,36 @@ export function VerticalBarChart({
   );
 }
 
-export function DonutChart({ labels, values, colors = CHART_PALETTE, height = 250, onSliceClick = null }) {
+export function DonutChart({ labels, values, colors = CHART_PALETTE, height = 230, onSliceClick = null }) {
+  const wrapRef = useRef(null);
+  const [compactLegend, setCompactLegend] = useState(
+    () => (typeof window !== 'undefined' ? window.innerWidth < 540 : false)
+  );
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width ?? 600;
+      setCompactLegend(w < 420);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const total = (values || []).reduce((a, b) => a + b, 0);
   if (!labels?.length || total === 0) {
-    return <EmptyState title="No distribution data" description="Zero dress sessions in the active period." />;
+    return <EmptyState compact title="No distribution data" description="Zero qualified sessions in the active window." />;
   }
 
+  const maxVal = Math.max(...values);
+  const topPct = total > 0 ? Math.round((maxVal / total) * 100) : 0;
+  const maxIdx = values.indexOf(maxVal);
+  const topLabel = labels[maxIdx] || '';
+  const effectiveHeight = compactLegend ? Math.max(height, 270) : height;
+
   return (
-    <div style={{ height }} role="img" aria-label="Dress engagement distribution chart">
+    <div ref={wrapRef} style={{ height: effectiveHeight }} className="relative w-full" role="img" aria-label="Engagement distribution chart">
       <Doughnut
         data={{
           labels,
@@ -439,24 +500,27 @@ export function DonutChart({ labels, values, colors = CHART_PALETTE, height = 25
           responsive: true,
           maintainAspectRatio: false,
           animation: { duration: 350 },
-          cutout: '64%',
+          cutout: '66%',
           onClick: onSliceClick
             ? (_, elements) => {
-                if (elements?.length > 0) {
-                  const idx = elements[0].index;
-                  onSliceClick(idx, labels[idx]);
-                }
+              if (elements?.length > 0) {
+                const idx = elements[0].index;
+                onSliceClick(idx, labels[idx]);
               }
+            }
             : undefined,
           onHover: onSliceClick
             ? (e, elements) => {
-                if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
-              }
+              if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
+            }
             : undefined,
           plugins: {
-            legend: { position: 'right', labels: { font: BASE_FONT, color: '#64748B', boxWidth: 10, usePointStyle: true, padding: 10 } },
+            legend: {
+              position: compactLegend ? 'bottom' : 'right',
+              labels: { font: BASE_FONT, color: '#718096', boxWidth: 10, usePointStyle: true, padding: compactLegend ? 8 : 10 },
+            },
             tooltip: {
-              backgroundColor: '#172033',
+              backgroundColor: '#172B4D',
               padding: 10,
               cornerRadius: 8,
               callbacks: {
@@ -466,6 +530,159 @@ export function DonutChart({ labels, values, colors = CHART_PALETTE, height = 25
                   return ` ${ctx.label}: ${val} sessions (${pct}%)`;
                 },
               },
+            },
+          },
+        }}
+      />
+      <div
+        className={`pointer-events-none absolute flex flex-col items-center justify-center text-center px-2 ${
+          compactLegend ? 'top-0 bottom-[26%] inset-x-0' : 'inset-y-0 left-0 right-[34%]'
+        }`}
+      >
+        <span className="text-[20px] font-bold text-[#172B4D] leading-none tabular-nums">{topPct}%</span>
+        <span className="text-[10px] font-medium text-[#718096] truncate max-w-[78px] mt-1">{topLabel}</span>
+      </div>
+    </div>
+  );
+}
+
+export function StackedBarChart({
+  labels,
+  datasets,
+  yLabel = 'Sessions',
+  height = 250,
+  onBarClick = null,
+}) {
+  if (!labels?.length || !datasets?.some((d) => d.data?.some((v) => v > 0))) {
+    return <EmptyState compact title="No composition data" description="No records match the current filters." />;
+  }
+
+  return (
+    <div style={{ height }} role="img" aria-label={`Stacked bar chart showing ${yLabel}`}>
+      <Bar
+        data={{
+          labels,
+          datasets: datasets.map((d, idx) => ({
+            label: d.label,
+            data: d.data,
+            backgroundColor: d.color || CHART_PALETTE[idx % CHART_PALETTE.length],
+            borderRadius: 3,
+          })),
+        }}
+        options={{
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: { duration: 300 },
+          onClick: onBarClick
+            ? (_, elements) => {
+                if (elements?.length > 0) {
+                  const idx = elements[0].index;
+                  const dsIdx = elements[0].datasetIndex;
+                  onBarClick(idx, labels[idx], datasets[dsIdx]?.label);
+                }
+              }
+            : undefined,
+          onHover: onBarClick
+            ? (e, elements) => {
+                if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
+              }
+            : undefined,
+          plugins: {
+            legend: { position: 'top', align: 'end', labels: { font: BASE_FONT, color: '#718096', boxWidth: 10, usePointStyle: true } },
+            tooltip: { backgroundColor: '#172B4D', padding: 10, cornerRadius: 8 },
+          },
+          scales: {
+            x: {
+              stacked: true,
+              border: { color: '#E5EAF1' },
+              grid: { display: false },
+              ticks: { font: BASE_FONT, color: '#718096', maxRotation: 20, autoSkip: false },
+            },
+            y: {
+              stacked: true,
+              beginAtZero: true,
+              border: { display: false },
+              title: { display: true, text: yLabel, font: BASE_FONT, color: '#718096' },
+              ticks: { font: BASE_FONT, color: '#718096', precision: 0 },
+              grid: { color: '#EEF2F7' },
+            },
+          },
+        }}
+      />
+    </div>
+  );
+}
+
+export function ScatterPlotChart({
+  points = [],
+  xLabel = 'Qualified Sessions',
+  yLabel = 'POS Units Sold',
+  height = 260,
+  onPointClick = null,
+}) {
+  if (!points?.length) {
+    return <EmptyState compact title="No correlation points" description="No matching product telemetry & sales points in this window." />;
+  }
+
+  return (
+    <div style={{ height }} role="img" aria-label={`Scatter plot comparing ${xLabel} vs ${yLabel}`}>
+      <Scatter
+        data={{
+          datasets: [
+            {
+              label: `${xLabel} vs ${yLabel}`,
+              data: points.map((p) => ({ x: p.x, y: p.y, meta: p })),
+              backgroundColor: points.map((p, idx) => hexToRgba(p.color || MULTI_COLOR_PALETTE[idx % MULTI_COLOR_PALETTE.length], 0.78)),
+              borderColor: points.map((p, idx) => p.color || MULTI_COLOR_PALETTE[idx % MULTI_COLOR_PALETTE.length]),
+              pointRadius: 5,
+              pointHoverRadius: 7,
+            },
+          ],
+        }}
+        options={{
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: { duration: 280 },
+          onClick: onPointClick
+            ? (_, elements) => {
+                if (elements?.length > 0) {
+                  const pt = points[elements[0].index];
+                  if (pt) onPointClick(pt);
+                }
+              }
+            : undefined,
+          onHover: onPointClick
+            ? (e, elements) => {
+                if (e.native?.target) e.native.target.style.cursor = elements?.length ? 'pointer' : 'default';
+              }
+            : undefined,
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: '#172B4D',
+              padding: 10,
+              cornerRadius: 8,
+              callbacks: {
+                label: (ctx) => {
+                  const m = ctx.raw?.meta;
+                  if (!m) return `${ctx.parsed.x}, ${ctx.parsed.y}`;
+                  return ` ${m.label}: ${ctx.parsed.x} sess · ${ctx.parsed.y} POS sold`;
+                },
+              },
+            },
+          },
+          scales: {
+            x: {
+              beginAtZero: true,
+              title: { display: true, text: xLabel, font: BASE_FONT, color: '#718096' },
+              ticks: { font: BASE_FONT, color: '#718096' },
+              grid: { color: '#EEF2F7' },
+            },
+            y: {
+              beginAtZero: true,
+              title: { display: true, text: yLabel, font: BASE_FONT, color: '#718096' },
+              ticks: { font: BASE_FONT, color: '#718096', precision: 0 },
+              grid: { color: '#EEF2F7' },
             },
           },
         }}

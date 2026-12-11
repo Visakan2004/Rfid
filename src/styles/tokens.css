@@ -1,0 +1,79 @@
+/* StyleHub — Design System 1.0 Tokens */
+:root {
+  /* Core Brand & Surfaces */
+  --sh-blue-primary: #2864DC;
+  --sh-blue-hover: #1E52BA;
+  --sh-blue-pale: #EAF1FF;
+  --sh-navy: #172B4D;
+  --sh-surface: #FFFFFF;
+  --sh-bg-page: #F6F8FC;
+  --sh-border: #E5EAF1;
+  --sh-border-subtle: #EEF2F7;
+
+  /* Semantic Colours (Restrained usage) */
+  --sh-success: #15966A;
+  --sh-success-bg: #ECFDF5;
+  --sh-success-border: #A7F3D0;
+  --sh-warning: #D99020;
+  --sh-warning-bg: #FFFBEB;
+  --sh-warning-border: #FDE68A;
+  --sh-error: #DC4C4C;
+  --sh-error-bg: #FEF2F2;
+  --sh-error-border: #FECACA;
+  --sh-info: #2864DC;
+  --sh-info-bg: #EAF1FF;
+  --sh-info-border: #C7DAFC;
+  --sh-neutral: #718096;
+
+  /* Legacy Aliases */
+  --blue-primary: #2864DC;
+  --blue-royal: #1E52BA;
+  --blue-accent: #3B76EC;
+  --blue-light: #EAF1FF;
+  --blue-hover: #DCE8FF;
+  --bg-main: #F6F8FC;
+  --bg-secondary: #F6F8FC;
+  --bg-nav: #FFFFFF;
+  --bg-card: #FFFFFF;
+  --bg-input: #FFFFFF;
+  --text-primary: #172B4D;
+  --text-secondary: #718096;
+  --text-muted: #94A3B8;
+  --border-default: #E5EAF1;
+  --border-light: #EEF2F7;
+  --border-focus: #2864DC;
+  --status-success: #15966A;
+  --status-warning: #D99020;
+  --status-error: #DC4C4C;
+  --status-info: #2864DC;
+
+  /* Typography */
+  --sh-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --sh-text-page-title: 24px;
+  --sh-text-section: 16px;
+  --sh-text-card: 14px;
+  --sh-text-body: 13px;
+  --sh-text-secondary: 12px;
+  --sh-text-kpi: 28px;
+  --sh-text-badge: 11px;
+
+  /* Spacing Scale (8px base) */
+  --sh-space-xs: 4px;
+  --sh-space-sm: 8px;
+  --sh-space-md: 12px;
+  --sh-space-lg: 16px;
+  --sh-space-xl: 24px;
+  --sh-space-2xl: 32px;
+  --sh-space-3xl: 40px;
+
+  /* Component Dimensions & Radii */
+  --sh-sidebar-width: 240px;
+  --sh-sidebar-collapsed: 72px;
+  --sh-topbar-height: 60px;
+  --sh-table-row-height: 46px;
+  --sh-radius-sm: 8px;
+  --sh-radius-md: 10px;
+  --sh-radius-card: 12px;
+  --sh-shadow-card: 0 1px 2px rgba(23, 43, 77, 0.04);
+  --sh-shadow-popover: 0 8px 24px rgba(23, 43, 77, 0.1);
+}

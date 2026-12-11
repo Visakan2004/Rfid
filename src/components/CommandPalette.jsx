@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
+import { DEPARTMENT_LABELS } from '../utils/catalogueTaxonomy.js';
 import {
   ArrowRight,
   Calendar,
@@ -133,11 +134,11 @@ export default function CommandPalette({ open, onClose }) {
       {
         id: 'reset-filters',
         label: 'Reset All Filters',
-        hint: 'Clear boutique, zone, dress, and reader filters',
+        hint: 'Clear collection, zone, product, and reader filters',
         icon: RotateCcw,
         run: () => {
           resetFilters();
-          toast.info('Filters reset', 'Restored default 30-day all-boutiques scope.');
+          toast.info('Filters reset', 'Restored default 30-day StyleHub Fashion Store scope.');
         },
       },
     ];
@@ -174,7 +175,7 @@ export default function CommandPalette({ open, onClose }) {
           key: `prod-${p.id}`,
           section: 'Fashion Products',
           title: p.name,
-          subtitle: `${p.sku} • ${p.department === 'men' ? "Men's Wear" : "Women's Wear"} • ${p.category_name || p.subcategory || 'Fashion'}`,
+          subtitle: `${p.sku} • ${DEPARTMENT_LABELS[p.department] || p.department} • ${p.category_name || p.subcategory || 'Fashion'}`,
           imageUrl: p.image_url,
           icon: Shirt,
           action: () => navigate(`/products/performance?productId=${p.id}`),
@@ -189,7 +190,7 @@ export default function CommandPalette({ open, onClose }) {
           title: r.name,
           subtitle: `${r.reader_code} • ${r.status}`,
           icon: Radio,
-          action: () => navigate('/rfid/readers'),
+          action: () => navigate('/rfid'),
         })
       );
     }
@@ -213,7 +214,7 @@ export default function CommandPalette({ open, onClose }) {
           title: t.epc,
           subtitle: `Status: ${t.status}`,
           icon: Tag,
-          action: () => navigate('/rfid/tags'),
+          action: () => navigate('/rfid/zx-oh'),
         })
       );
     }

@@ -5,17 +5,34 @@ import { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import { recordAudit } from '../services/auditService.js';
+import {
+  COLOUR_PALETTE,
+  DEPARTMENT_LABELS,
+  DEPARTMENT_SIZES,
+  getDepartmentSizes,
+  normalizeColourName,
+} from '../utils/catalogueTaxonomy.js';
 
 const productSchema = z.object({
+  product_code: z.string().trim().max(64).optional(),
   sku: z.string().trim().min(2).max(60),
   name: z.string().trim().min(2).max(160),
-  department: z.enum(['men', 'women']).optional(),
+  department: z.enum(['men', 'women', 'kids', 'boys', 'girls', 'baby']).optional(),
+  demographic_group: z.enum(['men', 'women', 'boys', 'girls', 'baby']).optional(),
+  age_group: z.string().trim().max(40).optional(),
   category_id: z.coerce.number().int().positive().nullable().optional(),
   store_id: z.coerce.number().int().positive().nullable().optional(),
   default_zone_id: z.coerce.number().int().positive().nullable().optional(),
   subcategory: z.string().trim().max(80).optional(),
+  garment_type: z.string().trim().max(80).optional(),
+  style: z.string().trim().max(80).optional(),
+  occasion: z.string().trim().max(80).optional(),
+  region: z.string().trim().max(80).optional(),
+  barcode: z.string().trim().max(64).nullable().optional(),
   brand: z.string().trim().max(80).optional(),
   material: z.string().trim().max(120).optional(),
+  fabric: z.string().trim().max(120).optional(),
+  pattern: z.string().trim().max(80).optional(),
   available_sizes: z.string().trim().max(120).optional(),
   size: z.string().trim().max(30).optional(),
   color: z.string().trim().max(60).optional(),
@@ -25,14 +42,17 @@ const productSchema = z.object({
   dress_size: z.string().trim().max(30).optional(),
   dress_color: z.string().trim().max(60).optional(),
   unit_price: z.coerce.number().min(0).default(0),
-  currency: z.string().trim().max(8).default('USD'),
+  price_inr: z.coerce.number().min(0).optional(),
+  mrp_inr: z.coerce.number().min(0).optional(),
+  selling_price_inr: z.coerce.number().min(0).optional(),
+  currency: z.string().trim().max(8).default('INR'),
   description: z.string().max(1000).default(''),
   is_active: z.boolean().default(true),
   tag_epc: z.string().trim().max(64).optional(),
 });
 
 const categorySchema = z.object({
-  department: z.enum(['men', 'women']),
+  department: z.enum(['men', 'women', 'boys', 'girls', 'baby']),
   name: z.string().trim().min(2).max(80),
   description: z.string().max(400).default(''),
   sort_order: z.coerce.number().int().min(0).max(999).default(100),
@@ -51,7 +71,7 @@ const storeSchema = z.object({
 });
 
 const zoneSchema = z.object({
-  store_id: z.coerce.number().int().positive(),
+  store_id: z.coerce.number().int().positive().optional(),
   code: z.string().trim().min(2).max(40),
   name: z.string().trim().min(2).max(120),
   zone_type: z.enum(['entrance', 'display', 'fitting_room', 'checkout', 'promotional', 'aisle', 'storage']).default('display'),
@@ -89,18 +109,30 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
   });
 
   function getDefaultCategory(department = 'women') {
-    const slug = department === 'men' ? 'men-shirts' : 'dresses';
-    let cat = db.prepare(`SELECT id, department FROM product_categories WHERE slug = ?`).get(slug);
-    if (!cat) {
-      cat = db.prepare(`SELECT id, department FROM product_categories WHERE department = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC LIMIT 1`).get(department);
+    const slugMap = {
+      men: 'men-casual-shirts',
+      women: 'dresses',
+      kids: 'boys-t-shirts',
+      boys: 'boys-t-shirts',
+      girls: 'girls-dresses',
+      baby: 'baby-rompers',
+    };
+    const lookupDept = department === 'kids' ? 'boys' : department;
+    const slug = slugMap[department] || `${lookupDept}-apparel`;
+    let cat = db.prepare(`SELECT id, department, name FROM product_categories WHERE slug = ? AND is_active = 1`).get(slug);
+    if (!cat && lookupDept === 'men') {
+      cat = db.prepare(`SELECT id, department, name FROM product_categories WHERE slug = 'men-shirts' AND is_active = 1`).get();
     }
     if (!cat) {
-      const name = department === 'men' ? 'Shirts' : 'Dresses';
+      cat = db.prepare(`SELECT id, department, name FROM product_categories WHERE department = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC LIMIT 1`).get(lookupDept);
+    }
+    if (!cat) {
+      const name = department === 'men' ? 'Casual shirts' : department === 'women' ? 'Dresses' : 'Apparel';
       const info = db.prepare(`
         INSERT INTO product_categories (department, name, slug, description, sort_order)
         VALUES (?, ?, ?, ?, 10)
       `).run(department, name, slug, `${name} fashion category`);
-      cat = { id: Number(info.lastInsertRowid), department };
+      cat = { id: Number(info.lastInsertRowid), department, name };
     }
     return cat;
   }
@@ -124,23 +156,37 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       }
     }
 
-    const subcategory = (data.subcategory ?? data.dress_type ?? existing?.subcategory ?? existing?.dress_type ?? categoryRow?.name ?? 'Fashion Item').trim();
-    const size = (data.size ?? data.dress_size ?? existing?.size ?? existing?.dress_size ?? 'M').trim();
-    const color = (data.color ?? data.dress_color ?? existing?.color ?? existing?.dress_color ?? 'Classic Navy').trim();
-    const availableSizes = (data.available_sizes ?? existing?.available_sizes ?? size ?? 'S, M, L, XL').trim();
-    const brand = (data.brand ?? existing?.brand ?? 'RetailPulse Atelier').trim();
-    const material = (data.material ?? existing?.material ?? '').trim();
+    const deptSizes = getDepartmentSizes(department);
+    const defaultDeptSize = deptSizes[Math.min(2, deptSizes.length - 1)] || 'M';
+    const subcategory = (data.garment_type ?? data.subcategory ?? data.dress_type ?? existing?.garment_type ?? existing?.subcategory ?? existing?.dress_type ?? categoryRow?.name ?? 'Fashion Item').trim();
+    const garmentType = subcategory;
+    const style = (data.style ?? existing?.style ?? 'Contemporary').trim();
+    const pattern = (data.pattern ?? existing?.pattern ?? 'Solid').trim();
+    const barcode = data.barcode !== undefined ? (data.barcode ? data.barcode.trim() : null) : (existing?.barcode ?? null);
+    const size = (data.size ?? data.dress_size ?? existing?.size ?? existing?.dress_size ?? defaultDeptSize).trim();
+    const color = String(data.color ?? data.dress_color ?? existing?.color ?? existing?.dress_color ?? 'Navy').trim();
+    const availableSizes = (data.available_sizes ?? existing?.available_sizes ?? deptSizes.join(', ')).trim();
+    const brand = (data.brand ?? existing?.brand ?? 'StyleHub Studio').trim();
+    const material = (data.fabric ?? data.material ?? existing?.fabric ?? existing?.material ?? 'Cotton Blend').trim();
 
     return {
       department: categoryRow?.department || department,
       categoryId: categoryRow.id,
       subcategory,
+      garmentType,
+      style,
+      pattern,
+      barcode,
       size,
       color,
       availableSizes,
       brand,
       material,
     };
+  }
+
+  function getDefaultStoreId() {
+    return db.prepare('SELECT id FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1').get()?.id ?? 1;
   }
 
   function getScopedStoreId(req) {
@@ -151,13 +197,69 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
     return req.query.storeId ? Number(req.query.storeId) : null;
   }
 
-  // Categories: Men's Wear & Women's Wear (extensible by admins/managers)
+  const VALID_DEPTS = new Set(['men', 'women', 'kids', 'boys', 'girls', 'baby']);
+  const VALID_DEMOGRAPHICS = new Set(['boys', 'girls', 'baby']);
+
+  function appendDeptFilter(clauses, params, department, demographic = '', alias = 'p') {
+    if (department === 'kids') {
+      if (VALID_DEMOGRAPHICS.has(demographic)) {
+        clauses.push(`COALESCE(${alias}.demographic_group, ${alias}.department) = ?`);
+        params.push(demographic);
+      } else {
+        clauses.push(`(COALESCE(${alias}.demographic_group, ${alias}.department) IN ('boys', 'girls', 'baby') OR ${alias}.department = 'kids')`);
+      }
+    } else if (VALID_DEPTS.has(department)) {
+      clauses.push(`${alias}.department = ?`);
+      params.push(department);
+    } else if (VALID_DEMOGRAPHICS.has(demographic)) {
+      clauses.push(`COALESCE(${alias}.demographic_group, ${alias}.department) = ?`);
+      params.push(demographic);
+    }
+  }
+
+  function parseCategoryIdList(categoryIdParam, categoryIdsParam) {
+    const out = [];
+    if (categoryIdsParam) {
+      for (const part of String(categoryIdsParam).split(',')) {
+        const n = Number(part.trim());
+        if (Number.isInteger(n) && n > 0) out.push(n);
+      }
+    } else if (categoryIdParam) {
+      const n = Number(categoryIdParam);
+      if (Number.isInteger(n) && n > 0) out.push(n);
+    }
+    return [...new Set(out)];
+  }
+
+  function getCuratedDeptBreakdown(includeNonCurated = false) {
+    const curatedClause = includeNonCurated ? '' : 'AND COALESCE(is_curated, 1) = 1';
+    return db.prepare(`
+      SELECT
+        COUNT(*) AS curatedTotal,
+        SUM(CASE WHEN department = 'men' THEN 1 ELSE 0 END) AS menCount,
+        SUM(CASE WHEN department = 'women' THEN 1 ELSE 0 END) AS womenCount,
+        SUM(CASE WHEN COALESCE(demographic_group, department) IN ('boys', 'girls', 'baby') OR department = 'kids' THEN 1 ELSE 0 END) AS kidsCount
+      FROM products
+      WHERE deleted_at IS NULL AND is_active = 1 ${curatedClause}
+    `).get();
+  }
+
+  // Categories: Men, Women & Kids (with internal Boys/Girls/Baby demographics preserved)
   router.get('/categories', authenticate, (req, res) => {
     const department = String(req.query.department || '').trim().toLowerCase();
+    const demographic = String(req.query.demographic || '').trim().toLowerCase();
     const includeInactive = req.query.includeInactive === 'true';
+    const includeNonCurated = req.query.includeNonCurated === 'true';
     const clauses = [];
     const params = [];
-    if (department === 'men' || department === 'women') {
+    if (department === 'kids') {
+      if (VALID_DEMOGRAPHICS.has(demographic)) {
+        clauses.push('c.department = ?');
+        params.push(demographic);
+      } else {
+        clauses.push("c.department IN ('boys', 'girls', 'baby', 'kids')");
+      }
+    } else if (VALID_DEPTS.has(department)) {
       clauses.push('c.department = ?');
       params.push(department);
     }
@@ -165,9 +267,10 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       clauses.push('c.is_active = 1');
     }
     const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const curatedSub = includeNonCurated ? '' : 'AND COALESCE(p.is_curated, 1) = 1';
     const items = db.prepare(`
       SELECT c.*,
-             (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.deleted_at IS NULL) AS product_count
+             (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.deleted_at IS NULL AND p.is_active = 1 ${curatedSub}) AS product_count
       FROM product_categories c
       ${whereSql}
       ORDER BY c.department ASC, c.sort_order ASC, c.name ASC
@@ -180,7 +283,7 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       const data = categorySchema.parse(req.body);
       const dup = db.prepare('SELECT id FROM product_categories WHERE department = ? AND LOWER(name) = LOWER(?)').get(data.department, data.name);
       if (dup) {
-        return res.status(409).json({ error: 'CONFLICT', message: `Category "${data.name}" already exists in ${data.department === 'men' ? "Men's Wear" : "Women's Wear"}.` });
+        return res.status(409).json({ error: 'CONFLICT', message: `Category "${data.name}" already exists in ${DEPARTMENT_LABELS[data.department] || data.department}.` });
       }
       let slug = slugifyCategory(data.department, data.name);
       if (db.prepare('SELECT id FROM product_categories WHERE slug = ?').get(slug)) {
@@ -242,16 +345,19 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
 
   function sendFashionAttributes(req, res) {
     const department = String(req.query.department || '').trim().toLowerCase();
-    const categoryId = req.query.categoryId ? Number(req.query.categoryId) : null;
-    const clauses = ['p.deleted_at IS NULL'];
+    const demographic = String(req.query.demographic || '').trim().toLowerCase();
+    const categoryIdList = parseCategoryIdList(req.query.categoryId, req.query.categoryIds);
+    const includeNonCurated = req.query.includeNonCurated === 'true';
+    const clauses = ['p.deleted_at IS NULL', 'p.is_active = 1'];
+    if (!includeNonCurated) clauses.push('COALESCE(p.is_curated, 1) = 1');
     const params = [];
-    if (department === 'men' || department === 'women') {
-      clauses.push('p.department = ?');
-      params.push(department);
-    }
-    if (categoryId) {
+    appendDeptFilter(clauses, params, department, demographic, 'p');
+    if (categoryIdList.length === 1) {
       clauses.push('p.category_id = ?');
-      params.push(categoryId);
+      params.push(categoryIdList[0]);
+    } else if (categoryIdList.length > 1) {
+      clauses.push(`p.category_id IN (${categoryIdList.map(() => '?').join(',')})`);
+      params.push(...categoryIdList);
     }
     const whereSql = clauses.join(' AND ');
 
@@ -284,31 +390,81 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
     `).all(...params).map((r) => r.value);
 
     const materials = db.prepare(`
-      SELECT DISTINCT TRIM(p.material) AS value
+      SELECT DISTINCT COALESCE(NULLIF(TRIM(p.fabric), ''), NULLIF(TRIM(p.material), '')) AS value
       FROM products p
-      WHERE ${whereSql} AND p.material IS NOT NULL AND TRIM(p.material) != ''
+      WHERE ${whereSql} AND COALESCE(NULLIF(TRIM(p.fabric), ''), NULLIF(TRIM(p.material), '')) IS NOT NULL
       ORDER BY value ASC
     `).all(...params).map((r) => r.value);
 
+    const catDeptWhere = [];
+    const catDeptParams = [];
+    if (department === 'kids') {
+      if (VALID_DEMOGRAPHICS.has(demographic)) {
+        catDeptWhere.push('c.department = ?');
+        catDeptParams.push(demographic);
+      } else {
+        catDeptWhere.push("c.department IN ('boys', 'girls', 'baby', 'kids')");
+      }
+    } else if (VALID_DEPTS.has(department)) {
+      catDeptWhere.push('c.department = ?');
+      catDeptParams.push(department);
+    }
+    const curatedSub = includeNonCurated ? '' : 'AND COALESCE(p.is_curated, 1) = 1';
     const categories = db.prepare(`
-      SELECT id, department, name, slug
-      FROM product_categories
-      WHERE is_active = 1 ${department === 'men' || department === 'women' ? 'AND department = ?' : ''}
-      ORDER BY department ASC, sort_order ASC, name ASC
-    `).all(...(department === 'men' || department === 'women' ? [department] : []));
+      SELECT c.id, c.department, c.name, c.slug,
+             (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.deleted_at IS NULL AND p.is_active = 1 ${curatedSub}) AS product_count
+      FROM product_categories c
+      WHERE c.is_active = 1 ${catDeptWhere.length ? `AND ${catDeptWhere.join(' AND ')}` : ''}
+      ORDER BY c.department ASC, c.sort_order ASC, c.name ASC
+    `).all(...catDeptParams);
+
+    const summaryWhere = clauses.join(' AND ');
+    const summaryRow = db.prepare(`
+      SELECT
+        COUNT(*) AS totalStyles,
+        COUNT(DISTINCT p.category_id) AS activeCategories,
+        (SELECT COUNT(*) FROM product_variants pv JOIN products p ON p.id = pv.product_id WHERE ${summaryWhere}) AS totalVariants,
+        (SELECT COUNT(DISTINCT t.product_id) FROM rfid_tags t JOIN products p ON p.id = t.product_id WHERE ${summaryWhere} AND t.status != 'retired') AS taggedProducts,
+        (SELECT COUNT(*) FROM rfid_tags t JOIN products p ON p.id = t.product_id WHERE ${summaryWhere} AND t.status != 'retired') AS rfidTaggedGarments
+      FROM products p
+      WHERE ${summaryWhere}
+    `).get(...params, ...params, ...params, ...params);
+
+    const curatedDepts = getCuratedDeptBreakdown(includeNonCurated);
 
     res.json({
       departments: [
         { value: 'men', label: "Men's Wear" },
         { value: 'women', label: "Women's Wear" },
+        { value: 'kids', label: "Kids' Wear" },
+      ],
+      kidsDemographics: [
+        { value: 'boys', label: 'Boys' },
+        { value: 'girls', label: 'Girls' },
+        { value: 'baby', label: 'Baby' },
       ],
       categories,
       subcategories,
       types: subcategories,
-      sizes,
+      sizes: VALID_DEPTS.has(department) ? getDepartmentSizes(VALID_DEMOGRAPHICS.has(demographic) ? demographic : department) : sizes,
+      departmentSizes: DEPARTMENT_SIZES,
       colors,
+      colorPalette: COLOUR_PALETTE,
       brands,
       materials,
+      fabrics: materials,
+      summary: {
+        totalStyles: Number(summaryRow?.totalStyles || 0),
+        curatedTotal: Number(curatedDepts?.curatedTotal || 0),
+        menCount: Number(curatedDepts?.menCount || 0),
+        womenCount: Number(curatedDepts?.womenCount || 0),
+        kidsCount: Number(curatedDepts?.kidsCount || 0),
+        totalVariants: Number(summaryRow?.totalVariants || 0),
+        taggedProducts: Number(summaryRow?.taggedProducts || 0),
+        rfidTaggedGarments: Number(summaryRow?.rfidTaggedGarments || 0),
+        totalCategories: Number(summaryRow?.activeCategories || categories.length),
+        availableColors: colors.length,
+      },
     });
   }
 
@@ -316,32 +472,42 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
   router.get('/attributes', authenticate, sendFashionAttributes);
   router.get('/dress-attributes', authenticate, sendFashionAttributes);
 
-  // Fashion Product Catalog CRUD (Men's Wear & Women's Wear)
+  // Curated Fashion Product Catalogue (3 Main Departments: Men's, Women's, Kids')
   router.get('/products', authenticate, requirePermission('products.view'), (req, res) => {
     const storeId = getScopedStoreId(req);
     const search = String(req.query.search || '').trim();
     const department = String(req.query.department || '').trim().toLowerCase();
-    const categoryId = req.query.categoryId ? Number(req.query.categoryId) : null;
+    const demographic = String(req.query.demographic || '').trim().toLowerCase();
+    const categoryIdList = parseCategoryIdList(req.query.categoryId, req.query.categoryIds);
+    const includeNonCurated = req.query.includeNonCurated === 'true';
     const subcategory = String(req.query.subcategory || req.query.dressType || '').trim();
     const size = String(req.query.size || req.query.dressSize || '').trim();
     const color = String(req.query.color || req.query.dressColor || '').trim();
     const brand = String(req.query.brand || '').trim();
+    const fabric = String(req.query.fabric || req.query.material || '').trim();
+    const minPrice = req.query.minPrice !== undefined && req.query.minPrice !== '' ? Number(req.query.minPrice) : null;
+    const maxPrice = req.query.maxPrice !== undefined && req.query.maxPrice !== '' ? Number(req.query.maxPrice) : null;
+    const rfidStatus = String(req.query.rfidStatus || '').trim().toLowerCase();
     const stockStatus = String(req.query.stockStatus || '').trim();
+    const hasPagination = req.query.page !== undefined || req.query.pageSize !== undefined;
+    const page = Math.max(1, Number(req.query.page || 1));
+    const pageSize = Math.min(200, Math.max(1, Number(req.query.pageSize || 24)));
 
-    const clauses = ['p.deleted_at IS NULL'];
+    const clauses = ['p.deleted_at IS NULL', 'p.is_active = 1'];
+    if (!includeNonCurated) clauses.push('COALESCE(p.is_curated, 1) = 1');
     const params = [];
 
     if (storeId) {
       clauses.push('p.store_id = ?');
       params.push(storeId);
     }
-    if (department === 'men' || department === 'women') {
-      clauses.push('p.department = ?');
-      params.push(department);
-    }
-    if (categoryId) {
+    appendDeptFilter(clauses, params, department, demographic, 'p');
+    if (categoryIdList.length === 1) {
       clauses.push('p.category_id = ?');
-      params.push(categoryId);
+      params.push(categoryIdList[0]);
+    } else if (categoryIdList.length > 1) {
+      clauses.push(`p.category_id IN (${categoryIdList.map(() => '?').join(',')})`);
+      params.push(...categoryIdList);
     }
     if (subcategory) {
       clauses.push("COALESCE(NULLIF(p.subcategory, ''), p.dress_type) = ?");
@@ -352,12 +518,29 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       params.push(size);
     }
     if (color) {
-      clauses.push('COALESCE(p.color, p.dress_color) = ?');
+      clauses.push('LOWER(COALESCE(p.color, p.dress_color)) = LOWER(?)');
       params.push(color);
     }
     if (brand) {
       clauses.push('p.brand = ?');
       params.push(brand);
+    }
+    if (fabric) {
+      clauses.push("COALESCE(NULLIF(TRIM(p.fabric), ''), TRIM(p.material)) = ?");
+      params.push(fabric);
+    }
+    if (Number.isFinite(minPrice)) {
+      clauses.push("COALESCE(NULLIF(p.selling_price_inr, 0), NULLIF(p.price_inr, 0), ROUND(p.unit_price * 84)) >= ?");
+      params.push(minPrice);
+    }
+    if (Number.isFinite(maxPrice)) {
+      clauses.push("COALESCE(NULLIF(p.selling_price_inr, 0), NULLIF(p.price_inr, 0), ROUND(p.unit_price * 84)) <= ?");
+      params.push(maxPrice);
+    }
+    if (rfidStatus === 'assigned') {
+      clauses.push("EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired')");
+    } else if (rfidStatus === 'unassigned') {
+      clauses.push("NOT EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired')");
     }
     if (stockStatus) {
       clauses.push('p.stock_status = ?');
@@ -366,35 +549,101 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
     if (search) {
       const q = `%${search}%`;
       clauses.push(`(
-        p.sku LIKE ? OR p.name LIKE ? OR p.subcategory LIKE ? OR p.dress_type LIKE ?
-        OR p.color LIKE ? OR p.dress_color LIKE ? OR p.brand LIKE ? OR p.material LIKE ?
-        OR p.description LIKE ? OR c.name LIKE ?
+        p.sku LIKE ? OR p.product_code LIKE ? OR p.name LIKE ? OR p.subcategory LIKE ? OR p.garment_type LIKE ? OR p.style LIKE ?
+        OR p.barcode LIKE ? OR p.dress_type LIKE ? OR p.color LIKE ? OR p.dress_color LIKE ?
+        OR p.brand LIKE ? OR p.fabric LIKE ? OR p.material LIKE ? OR p.description LIKE ? OR c.name LIKE ?
         OR EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.epc LIKE ?)
+        OR EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id AND (pv.sku LIKE ? OR pv.variant_id LIKE ?))
       )`);
-      params.push(q, q, q, q, q, q, q, q, q, q, q);
+      params.push(q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q);
     }
 
-    const items = db.prepare(`
+    const whereSql = clauses.join(' AND ');
+    const baseSelect = `
       SELECT p.*,
              COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
              COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name) AS subcategory,
              COALESCE(p.size, p.dress_size) AS size,
              COALESCE(p.color, p.dress_color) AS color,
+             COALESCE(NULLIF(TRIM(p.fabric), ''), NULLIF(TRIM(p.material), ''), 'Cotton Blend') AS fabric_display,
+             COALESCE(NULLIF(p.selling_price_inr, 0), NULLIF(p.price_inr, 0), ROUND(p.unit_price * 84)) AS effective_price_inr,
              c.name AS category_name, c.slug AS category_slug,
              s.name AS store_name, z.name AS default_zone_name,
-             (SELECT GROUP_CONCAT(t.epc, ', ') FROM rfid_tags t WHERE t.product_id = p.id) AS tag_epcs,
-             (SELECT COUNT(*) FROM rfid_tags t WHERE t.product_id = p.id) AS tag_count,
+             (SELECT GROUP_CONCAT(t.epc, ', ') FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') AS tag_epcs,
+             (SELECT COUNT(*) FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') AS tag_count,
+             (SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id) AS variant_count,
+             (SELECT COALESCE(SUM(pv.store_stock_qty), 0) FROM product_variants pv WHERE pv.product_id = p.id) AS variant_stock_qty,
+             CASE
+               WHEN COALESCE((SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id), 0) > 0
+                 THEN (SELECT COALESCE(SUM(pv.store_stock_qty), 0) FROM product_variants pv WHERE pv.product_id = p.id)
+               ELSE COALESCE(
+                 (SELECT SUM(ir.quantity_on_hand) FROM inventory_records ir WHERE ir.product_id = p.id),
+                 CASE WHEN p.stock_status = 'out_of_stock' THEN 0 WHEN p.stock_status = 'low_stock' THEN 3 ELSE 12 END
+               )
+             END AS stock_qty,
              (SELECT COUNT(*) FROM interaction_sessions sess WHERE sess.product_id = p.id) AS total_sessions,
              ROUND(COALESCE((SELECT AVG(sess.duration_sec) FROM interaction_sessions sess WHERE sess.product_id = p.id), 0), 1) AS avg_duration_sec
       FROM products p
       JOIN product_categories c ON c.id = p.category_id
       LEFT JOIN stores s ON s.id = p.store_id
       LEFT JOIN store_zones z ON z.id = p.default_zone_id
-      WHERE ${clauses.join(' AND ')}
+      WHERE ${whereSql}
       ORDER BY p.id DESC
+    `;
+
+    const summaryStats = db.prepare(`
+      SELECT
+        COUNT(*) AS totalStyles,
+        COUNT(DISTINCT c.id) AS totalCategories,
+        COUNT(DISTINCT COALESCE(p.color, p.dress_color)) AS availableColors,
+        COALESCE(SUM((SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id)), 0) AS totalVariants,
+        COALESCE(SUM((SELECT COUNT(*) FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired')), 0) AS rfidTaggedGarments,
+        COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') THEN 1 ELSE 0 END), 0) AS taggedProducts
+      FROM products p
+      JOIN product_categories c ON c.id = p.category_id
+      WHERE ${whereSql}
+    `).get(...params);
+
+    const categoryCounts = db.prepare(`
+      SELECT c.id AS category_id, c.name AS category_name, c.slug AS category_slug, c.department, COUNT(*) AS count
+      FROM products p
+      JOIN product_categories c ON c.id = p.category_id
+      WHERE ${whereSql}
+      GROUP BY c.id
+      ORDER BY c.sort_order ASC, count DESC, c.name ASC
     `).all(...params);
 
-    res.json({ items });
+    const curatedDepts = getCuratedDeptBreakdown(includeNonCurated);
+    const total = Number(summaryStats?.totalStyles || 0);
+    const items = (hasPagination
+      ? db.prepare(`${baseSelect} LIMIT ? OFFSET ?`).all(...params, pageSize, (page - 1) * pageSize)
+      : db.prepare(baseSelect).all(...params)
+    ).map((row) => ({
+      ...row,
+      main_department: ['boys', 'girls', 'baby', 'kids'].includes(row.department) ? 'kids' : row.department,
+      demographic: row.demographic_group || row.department,
+    }));
+
+    res.json({
+      items,
+      total,
+      page: hasPagination ? page : 1,
+      pageSize: hasPagination ? pageSize : total,
+      totalPages: hasPagination ? Math.max(1, Math.ceil(total / pageSize)) : 1,
+      summary: {
+        totalStyles: Number(summaryStats?.totalStyles || 0),
+        curatedTotal: Number(curatedDepts?.curatedTotal || 0),
+        menCount: Number(curatedDepts?.menCount || 0),
+        womenCount: Number(curatedDepts?.womenCount || 0),
+        kidsCount: Number(curatedDepts?.kidsCount || 0),
+        totalVariants: Number(summaryStats?.totalVariants || 0),
+        rfidTaggedGarments: Number(summaryStats?.rfidTaggedGarments || 0),
+        taggedProducts: Number(summaryStats?.taggedProducts || 0),
+        totalCategories: Number(summaryStats?.totalCategories || 0),
+        availableColors: Number(summaryStats?.availableColors || 0),
+      },
+      categoryCounts,
+    });
   });
 
   // Bulk export fashion catalog CSV
@@ -407,7 +656,7 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       clauses.push('p.store_id = ?');
       params.push(storeId);
     }
-    if (department === 'men' || department === 'women') {
+    if (VALID_DEPTS.has(department)) {
       clauses.push('p.department = ?');
       params.push(department);
     }
@@ -465,7 +714,10 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
 
       rows.forEach((raw, idx) => {
         try {
-          const dept = String(raw.department || 'women').toLowerCase().startsWith('men') ? 'men' : 'women';
+          const rawDept = String(raw.department || 'women').trim().toLowerCase();
+          const dept = VALID_DEPTS.has(rawDept)
+            ? rawDept
+            : (rawDept.startsWith('men') ? 'men' : rawDept.startsWith('boy') ? 'boys' : rawDept.startsWith('girl') ? 'girls' : (rawDept.startsWith('baby') || rawDept.includes('infant')) ? 'baby' : 'women');
           const catMatch = cats.find((c) =>
             (c.id === Number(raw.category_id)) ||
             (c.department === dept && (c.name.toLowerCase() === String(raw.category || '').toLowerCase() || c.slug === String(raw.category_slug || '').toLowerCase()))
@@ -476,30 +728,33 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
           if (!sku || !name) throw new Error('SKU and product name are required');
 
           const existing = db.prepare('SELECT id FROM products WHERE sku = ?').get(sku);
+          const deptSizes = getDepartmentSizes(dept);
           const sub = String(raw.subcategory || raw.dress_type || catMatch.name).trim();
-          const sizeVal = String(raw.size || raw.dress_size || 'M').trim();
-          const colorVal = String(raw.color || raw.dress_color || 'Classic').trim();
+          const sizeVal = String(raw.size || raw.dress_size || deptSizes[2] || 'M').trim();
+          const colorVal = normalizeColourName(raw.color || raw.dress_color || 'Navy');
           const priceVal = Number(raw.unit_price || 0) || 0;
+          const fabricVal = String(raw.fabric || raw.material || '').trim();
           const stockVal = ['in_stock', 'low_stock', 'out_of_stock', 'discontinued'].includes(raw.stock_status) ? raw.stock_status : 'in_stock';
 
           if (existing) {
             db.prepare(`
               UPDATE products
               SET name = ?, department = ?, category_id = ?, subcategory = ?, brand = COALESCE(NULLIF(?, ''), brand),
-                  material = COALESCE(NULLIF(?, ''), material), size = ?, color = ?, dress_type = ?, dress_size = ?, dress_color = ?,
+                  material = COALESCE(NULLIF(?, ''), material), fabric = COALESCE(NULLIF(?, ''), fabric),
+                  size = ?, color = ?, dress_type = ?, dress_size = ?, dress_color = ?,
                   unit_price = ?, stock_status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
               WHERE id = ?
-            `).run(name, dept, catMatch.id, sub, raw.brand || '', raw.material || '', sizeVal, colorVal, sub, sizeVal, colorVal, priceVal, stockVal, existing.id);
+            `).run(name, dept, catMatch.id, sub, raw.brand || '', fabricVal, fabricVal, sizeVal, colorVal, sub, sizeVal, colorVal, priceVal, stockVal, existing.id);
             updated += 1;
           } else {
             db.prepare(`
               INSERT INTO products (
-                sku, name, department, category_id, store_id, subcategory, brand, material, available_sizes,
+                sku, name, department, category_id, store_id, subcategory, brand, material, fabric, available_sizes,
                 size, color, dress_type, dress_size, dress_color, unit_price, stock_status, description, is_active
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             `).run(
               sku, name, dept, catMatch.id, storeMatch?.id ?? null, sub,
-              raw.brand || 'RetailPulse Atelier', raw.material || '', raw.available_sizes || sizeVal,
+              raw.brand || 'StyleHub Studio', fabricVal, fabricVal, raw.available_sizes || deptSizes.join(', '),
               sizeVal, colorVal, sub, sizeVal, colorVal, priceVal, stockVal, raw.description || ''
             );
             created += 1;
@@ -523,8 +778,18 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
              COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name) AS subcategory,
              COALESCE(p.size, p.dress_size) AS size,
              COALESCE(p.color, p.dress_color) AS color,
+             COALESCE(NULLIF(TRIM(p.fabric), ''), NULLIF(TRIM(p.material), ''), 'Cotton Blend') AS fabric_display,
+             COALESCE(NULLIF(p.selling_price_inr, 0), NULLIF(p.price_inr, 0), ROUND(p.unit_price * 84)) AS effective_price_inr,
              c.name AS category_name, c.slug AS category_slug,
-             s.name AS store_name, z.name AS default_zone_name
+             s.name AS store_name, z.name AS default_zone_name,
+             CASE
+               WHEN COALESCE((SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id), 0) > 0
+                 THEN (SELECT COALESCE(SUM(pv.store_stock_qty), 0) FROM product_variants pv WHERE pv.product_id = p.id)
+               ELSE COALESCE(
+                 (SELECT SUM(ir.quantity_on_hand) FROM inventory_records ir WHERE ir.product_id = p.id),
+                 CASE WHEN p.stock_status = 'out_of_stock' THEN 0 WHEN p.stock_status = 'low_stock' THEN 3 ELSE 12 END
+               )
+             END AS stock_qty
       FROM products p
       JOIN product_categories c ON c.id = p.category_id
       LEFT JOIN stores s ON s.id = p.store_id
@@ -533,7 +798,30 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
     `).get(id);
     if (!product) return res.status(404).json({ error: 'NOT_FOUND', message: 'Product not found.' });
 
-    const tags = db.prepare('SELECT * FROM rfid_tags WHERE product_id = ?').all(id);
+    const tags = db.prepare(`
+      SELECT t.*, z.name AS zone_name
+      FROM rfid_tags t
+      LEFT JOIN store_zones z ON z.id = t.zone_id
+      WHERE t.product_id = ? AND t.status != 'retired'
+      ORDER BY t.id ASC
+    `).all(id);
+    const variants = db.prepare(`
+      SELECT pv.*,
+             (SELECT GROUP_CONCAT(t.epc, ', ') FROM rfid_tags t WHERE t.variant_id = pv.id AND t.status != 'retired') AS tag_epcs,
+             (SELECT COUNT(*) FROM rfid_tags t WHERE t.variant_id = pv.id AND t.status != 'retired') AS tag_count
+      FROM product_variants pv
+      WHERE pv.product_id = ?
+      ORDER BY pv.id ASC
+    `).all(id);
+    const recentSessions = db.prepare(`
+      SELECT s.id, s.session_code, s.classification, s.duration_sec, s.detection_count,
+             s.first_detected_at, s.last_detected_at, s.data_source, z.name AS zone_name
+      FROM interaction_sessions s
+      LEFT JOIN store_zones z ON z.id = s.store_zone_id
+      WHERE s.product_id = ?
+      ORDER BY s.first_detected_at DESC
+      LIMIT 10
+    `).all(id);
     const history = db.prepare(`
       SELECT substr(first_detected_at, 1, 10) AS date, COUNT(*) AS sessions, ROUND(AVG(duration_sec), 1) AS avg_duration_sec
       FROM interaction_sessions
@@ -574,7 +862,7 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       WHERE product_id = ?
     `).get(id);
 
-    return res.json({ product, tags, history, byZone, hourly, summary });
+    return res.json({ product, variants, tags, recentSessions, history, byZone, hourly, summary });
   });
 
   router.post('/products', authenticate, verifyCsrf, requirePermission('products.manage'), (req, res, next) => {
@@ -600,23 +888,32 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
         }
       }
 
+      const targetStoreId = data.store_id ?? getDefaultStoreId();
+      const sellingInr = data.selling_price_inr ?? data.price_inr ?? (data.currency === 'USD' ? Math.round(Number(data.unit_price || 0) * 84) : Number(data.unit_price || 0));
+      const mrpInr = data.mrp_inr ?? (sellingInr > 0 ? Math.ceil((sellingInr * 1.15) / 10) * 10 : 0);
       const info = db.prepare(`
         INSERT INTO products (
-          sku, name, department, category_id, store_id, default_zone_id,
-          subcategory, brand, material, available_sizes, size, color,
+          sku, name, department, demographic_group, is_curated, category_id, store_id, default_zone_id,
+          subcategory, garment_type, style, pattern, barcode, brand, material, fabric, available_sizes, size, color,
           dress_type, dress_size, dress_color,
-          unit_price, currency, stock_status, image_url, description, is_active
+          unit_price, price_inr, mrp_inr, selling_price_inr, currency, stock_status, image_url, description, is_active
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         data.sku,
         data.name,
         resolved.department,
+        data.demographic_group || resolved.department,
         resolved.categoryId,
-        data.store_id ?? null,
+        targetStoreId,
         data.default_zone_id ?? null,
         resolved.subcategory,
+        resolved.garmentType,
+        resolved.style,
+        resolved.pattern,
+        resolved.barcode || `890${Date.now().toString().slice(-10)}`,
         resolved.brand,
+        resolved.material,
         resolved.material,
         resolved.availableSizes,
         resolved.size,
@@ -625,6 +922,9 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
         resolved.size,
         resolved.color,
         data.unit_price,
+        sellingInr,
+        mrpInr,
+        sellingInr,
         data.currency,
         data.stock_status,
         data.image_url || null,
@@ -636,9 +936,9 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       if (epc) {
         const existingTag = db.prepare('SELECT id FROM rfid_tags WHERE epc = ?').get(epc);
         if (existingTag) {
-          db.prepare(`UPDATE rfid_tags SET product_id = ?, store_id = ?, status = 'assigned' WHERE id = ?`).run(id, data.store_id ?? null, existingTag.id);
+          db.prepare(`UPDATE rfid_tags SET product_id = ?, store_id = ?, status = 'assigned' WHERE id = ?`).run(id, targetStoreId, existingTag.id);
         } else {
-          db.prepare(`INSERT INTO rfid_tags (epc, product_id, store_id, status, notes) VALUES (?, ?, ?, 'assigned', ?)`).run(epc, id, data.store_id ?? null, `${data.name} (${resolved.size})`);
+          db.prepare(`INSERT INTO rfid_tags (epc, product_id, store_id, status, notes) VALUES (?, ?, ?, 'assigned', ?)`).run(epc, id, targetStoreId, `${data.name} (${resolved.size})`);
         }
       }
 
@@ -697,8 +997,13 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
             store_id = ?,
             default_zone_id = ?,
             subcategory = ?,
+            garment_type = ?,
+            style = ?,
+            pattern = ?,
+            barcode = COALESCE(?, barcode),
             brand = ?,
             material = ?,
+            fabric = ?,
             available_sizes = ?,
             size = ?,
             color = ?,
@@ -706,6 +1011,9 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
             dress_size = ?,
             dress_color = ?,
             unit_price = COALESCE(?, unit_price),
+            selling_price_inr = COALESCE(?, selling_price_inr),
+            price_inr = COALESCE(?, price_inr),
+            mrp_inr = COALESCE(?, mrp_inr),
             stock_status = COALESCE(?, stock_status),
             image_url = ?,
             description = COALESCE(?, description),
@@ -719,7 +1027,12 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
         data.store_id !== undefined ? data.store_id : existing.store_id,
         data.default_zone_id !== undefined ? data.default_zone_id : existing.default_zone_id,
         resolved.subcategory,
+        resolved.garmentType,
+        resolved.style,
+        resolved.pattern,
+        resolved.barcode,
         resolved.brand,
+        resolved.material,
         resolved.material,
         resolved.availableSizes,
         resolved.size,
@@ -728,6 +1041,9 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
         resolved.size,
         resolved.color,
         data.unit_price ?? null,
+        data.selling_price_inr ?? data.price_inr ?? (data.unit_price !== undefined ? Number(data.unit_price) : null),
+        data.selling_price_inr ?? data.price_inr ?? (data.unit_price !== undefined ? Number(data.unit_price) : null),
+        data.mrp_inr ?? null,
         data.stock_status ?? null,
         data.image_url !== undefined ? data.image_url : existing.image_url,
         data.description ?? null,
@@ -760,9 +1076,32 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
     }
   });
 
+  function isSupportedImageSignature(filePath) {
+    try {
+      const fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.alloc(12);
+      const bytesRead = fs.readSync(fd, buf, 0, 12, 0);
+      fs.closeSync(fd);
+      if (bytesRead < 4) return false;
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+      const isWebp =
+        bytesRead >= 12 &&
+        buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buf.subarray(8, 12).toString('ascii') === 'WEBP';
+      return isPng || isJpeg || isWebp;
+    } catch {
+      return false;
+    }
+  }
+
   router.post('/products/:id/image', authenticate, verifyCsrf, requirePermission('products.manage'), upload.single('image'), (req, res) => {
     const id = Number(req.params.id);
     if (!req.file) return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Image file is required.' });
+    if (!isSupportedImageSignature(req.file.path)) {
+      try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Uploaded file signature is not a valid PNG, JPEG, or WEBP image.' });
+    }
     const imageUrl = `/uploads/${req.file.filename}`;
     db.prepare(`UPDATE products SET image_url = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(imageUrl, id);
     return res.json({ imageUrl });
@@ -874,11 +1213,12 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
   router.post('/zones', authenticate, verifyCsrf, requirePermission('stores.manage'), (req, res, next) => {
     try {
       const data = zoneSchema.parse(req.body);
+      const targetStoreId = data.store_id ?? getDefaultStoreId();
       const info = db.prepare(`
         INSERT INTO store_zones (store_id, code, name, zone_type, floor_level, layout_x, layout_y, layout_w, layout_h, is_illustrative_layout, description)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        data.store_id, data.code, data.name, data.zone_type, data.floor_level,
+        targetStoreId, data.code, data.name, data.zone_type, data.floor_level,
         data.layout_x, data.layout_y, data.layout_w, data.layout_h,
         data.is_illustrative_layout ? 1 : 0, data.description
       );
@@ -890,7 +1230,7 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
         resourceType: 'store_zone',
         resourceId: id,
         ipAddress: req.ip,
-        metadata: { code: data.code, store_id: data.store_id },
+        metadata: { code: data.code, store_id: targetStoreId },
       });
       return res.status(201).json({ zone: db.prepare('SELECT * FROM store_zones WHERE id = ?').get(id) });
     } catch (err) {

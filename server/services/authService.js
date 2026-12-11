@@ -49,12 +49,22 @@ export function createAuthService(db, config, logger) {
       ORDER BY p.code ASC
     `).all(userId);
 
+    const ROLE_LABELS = {
+      super_admin: 'Owner',
+      owner: 'Owner',
+      store_manager: 'Administrator',
+      administrator: 'Administrator',
+      analyst: 'Analyst',
+      staff: 'Operator',
+      operator: 'Operator',
+    };
+
     return {
       ...user,
       preferences: safeParseJson(user.preferences_json, {}),
       roles,
       roleSlugs: roles.map((r) => r.slug),
-      primaryRole: roles[0]?.name ?? 'User',
+      primaryRole: ROLE_LABELS[roles[0]?.slug] ?? roles[0]?.name ?? 'User',
       permissions: permissionsRows.map((p) => p.code),
     };
   }

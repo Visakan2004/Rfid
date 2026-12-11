@@ -3,22 +3,26 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { FilterProvider } from './context/FilterContext.jsx';
 import { ToastProvider } from './context/ToastContext.jsx';
+import { WebSocketProvider } from './context/WebSocketContext.jsx';
 import Layout from './components/Layout.jsx';
 import { NoPermissionState, SkeletonDashboard } from './components/ui.jsx';
 import LoginPage from './pages/LoginPage.jsx';
 
 const ExecutiveDashboard = lazy(() => import('./pages/ExecutiveDashboard.jsx'));
-const LiveActivityPage = lazy(() => import('./pages/LiveActivityPage.jsx'));
-const KpisPage = lazy(() => import('./pages/KpisPage.jsx'));
-const RfidManagementPage = lazy(() => import('./pages/RfidManagementPage.jsx'));
+const RfidDevicesPage = lazy(() => import('./pages/RfidDevicesPage.jsx'));
+const SkanixaZxOhPage = lazy(() => import('./pages/SkanixaZxOhPage.jsx'));
+const SmartMirrorPage = lazy(() => import('./pages/SmartMirrorPage.jsx'));
 const InteractionAnalyticsPage = lazy(() => import('./pages/InteractionAnalyticsPage.jsx'));
 const ProductIntelligencePage = lazy(() => import('./pages/ProductIntelligencePage.jsx'));
 const StoreIntelligencePage = lazy(() => import('./pages/StoreIntelligencePage.jsx'));
-const BusinessIntelligencePage = lazy(() => import('./pages/BusinessIntelligencePage.jsx'));
+const StoreDigitalTwinPage = lazy(() => import('./pages/StoreDigitalTwinPage.jsx'));
+const AiStoreIntelligencePage = lazy(() => import('./pages/AiStoreIntelligencePage.jsx'));
 const DepartmentAnalyticsPage = lazy(() => import('./pages/DepartmentAnalyticsPage.jsx'));
-const OverheadRfidIntelligencePage = lazy(() => import('./pages/OverheadRfidIntelligencePage.jsx'));
+const SalesAnalyticsPage = lazy(() => import('./pages/SalesAnalyticsPage.jsx'));
+const BiDrillThroughPage = lazy(() => import('./pages/BiDrillThroughPage.jsx'));
 const ReportsPage = lazy(() => import('./pages/ReportsPage.jsx'));
 const AdminPage = lazy(() => import('./pages/AdminPage.jsx'));
+const DatasetManagementPage = lazy(() => import('./pages/DatasetManagementPage.jsx'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage.jsx'));
 
 function ProtectedShell({ perm = null, children }) {
@@ -67,24 +71,22 @@ export default function App() {
     <BrowserRouter>
       <ToastProvider>
         <AuthProvider>
+          <WebSocketProvider>
           <FilterProvider>
             <Routes>
               <Route path="/login" element={<PublicOnlyLogin />} />
 
               {/* 1. Overview */}
               <Route path="/dashboard" element={<ProtectedShell perm="dashboard.view"><ExecutiveDashboard /></ProtectedShell>} />
-              <Route path="/live" element={<ProtectedShell perm="rfid.view"><LiveActivityPage /></ProtectedShell>} />
-              <Route path="/kpis" element={<ProtectedShell perm="dashboard.view"><KpisPage /></ProtectedShell>} />
 
-              {/* 2. RFID Management */}
-              <Route path="/rfid/readers" element={<ProtectedShell perm="rfid.view"><RfidManagementPage mode="readers" /></ProtectedShell>} />
-              <Route path="/rfid/tags" element={<ProtectedShell perm="rfid.view"><RfidManagementPage mode="tags" /></ProtectedShell>} />
-              <Route path="/rfid/events" element={<ProtectedShell perm="rfid.view"><RfidManagementPage mode="events" /></ProtectedShell>} />
-              <Route path="/rfid/health" element={<ProtectedShell perm="rfid.view"><RfidManagementPage mode="health" /></ProtectedShell>} />
-              <Route path="/rfid/config" element={<ProtectedShell perm="rfid.manage"><RfidManagementPage mode="config" /></ProtectedShell>} />
-              <Route path="/rfid/status" element={<ProtectedShell perm="rfid.view"><RfidManagementPage mode="status" /></ProtectedShell>} />
+              {/* 2. RFID */}
+              <Route path="/rfid" element={<ProtectedShell perm="rfid.view"><RfidDevicesPage /></ProtectedShell>} />
+              <Route path="/rfid/zx-oh" element={<ProtectedShell perm="rfid.view"><SkanixaZxOhPage /></ProtectedShell>} />
+              <Route path="/rfid/smart-mirror" element={<ProtectedShell perm="rfid.view"><SmartMirrorPage /></ProtectedShell>} />
+              <Route path="/rfid/*" element={<Navigate to="/rfid" replace />} />
 
-              {/* 3. Customer Analysis (7 focused analytical areas) */}
+              {/* 3. 3D Store (Independent Module) */}
+              <Route path="/3d-store" element={<ProtectedShell perm="stores.view"><StoreDigitalTwinPage /></ProtectedShell>} />
               <Route path="/analytics/overview" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="overview" /></ProtectedShell>} />
               <Route path="/analytics/preferences" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="preferences" /></ProtectedShell>} />
               <Route path="/analytics/sessions" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="sessions" /></ProtectedShell>} />
@@ -92,6 +94,7 @@ export default function App() {
               <Route path="/analytics/duration" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="duration" /></ProtectedShell>} />
               <Route path="/analytics/repeat" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="repeat" /></ProtectedShell>} />
               <Route path="/analytics/departments" element={<ProtectedShell perm="analytics.view"><DepartmentAnalyticsPage /></ProtectedShell>} />
+              <Route path="/analytics/sales" element={<ProtectedShell perm="analytics.view"><SalesAnalyticsPage /></ProtectedShell>} />
               <Route path="/analytics/visit-trends" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="visit-trends" /></ProtectedShell>} />
               <Route path="/analytics/funnel" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="funnel" /></ProtectedShell>} />
 
@@ -100,8 +103,7 @@ export default function App() {
               <Route path="/admin/products/men" element={<ProtectedShell perm="products.view"><AdminPage mode="products" defaultDepartment="men" /></ProtectedShell>} />
               <Route path="/admin/products/women" element={<ProtectedShell perm="products.view"><AdminPage mode="products" defaultDepartment="women" /></ProtectedShell>} />
               <Route path="/admin/categories" element={<ProtectedShell perm="products.view"><AdminPage mode="categories" /></ProtectedShell>} />
-              <Route path="/products/rfid-mapping" element={<ProtectedShell perm="rfid.view"><RfidManagementPage mode="tags" /></ProtectedShell>} />
-              <Route path="/overhead-rfid" element={<ProtectedShell perm="analytics.view"><OverheadRfidIntelligencePage /></ProtectedShell>} />
+              <Route path="/admin/datasets" element={<ProtectedShell perm="datasets.view"><DatasetManagementPage /></ProtectedShell>} />
               <Route path="/products/performance" element={<ProtectedShell perm="products.view"><ProductIntelligencePage mode="performance" /></ProtectedShell>} />
               <Route path="/products/sizes" element={<ProtectedShell perm="products.view"><ProductIntelligencePage mode="sizes" /></ProtectedShell>} />
               <Route path="/products/colours" element={<ProtectedShell perm="products.view"><ProductIntelligencePage mode="colours" /></ProtectedShell>} />
@@ -110,36 +112,20 @@ export default function App() {
               <Route path="/products/compare" element={<ProtectedShell perm="products.view"><ProductIntelligencePage mode="compare" /></ProtectedShell>} />
               <Route path="/products/ranking" element={<ProtectedShell perm="products.view"><ProductIntelligencePage mode="ranking" /></ProtectedShell>} />
 
-              {/* 5. Fashion Analytics & Boutique Zones */}
-              <Route path="/bi/daily" element={<ProtectedShell perm="analytics.view"><BusinessIntelligencePage mode="daily" /></ProtectedShell>} />
-              <Route path="/bi/weekly" element={<ProtectedShell perm="analytics.view"><BusinessIntelligencePage mode="weekly" /></ProtectedShell>} />
-              <Route path="/bi/monthly" element={<ProtectedShell perm="analytics.view"><BusinessIntelligencePage mode="monthly" /></ProtectedShell>} />
-              <Route path="/bi/peak-hours" element={<ProtectedShell perm="analytics.view"><BusinessIntelligencePage mode="peak-hours" /></ProtectedShell>} />
-              <Route path="/bi/conversion" element={<ProtectedShell perm="analytics.view"><InteractionAnalyticsPage mode="funnel" /></ProtectedShell>} />
-              <Route path="/bi/insights" element={<ProtectedShell perm="analytics.view"><BusinessIntelligencePage mode="insights" /></ProtectedShell>} />
-              <Route path="/bi/comparative" element={<ProtectedShell perm="analytics.view"><BusinessIntelligencePage mode="comparative" /></ProtectedShell>} />
-
-              <Route path="/stores/overview" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="overview" /></ProtectedShell>} />
-              <Route path="/stores/zones" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="zones" /></ProtectedShell>} />
-              <Route path="/stores/zone-performance" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="zone-performance" /></ProtectedShell>} />
-              <Route path="/stores/heatmap" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="heatmap" /></ProtectedShell>} />
-              <Route path="/stores/movement" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="movement" /></ProtectedShell>} />
-              <Route path="/stores/layout" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="layout" /></ProtectedShell>} />
-
-              {/* 6. Reports */}
-              <Route path="/reports/daily" element={<ProtectedShell perm="reports.view"><ReportsPage mode="daily" /></ProtectedShell>} />
-              <Route path="/reports/weekly" element={<ProtectedShell perm="reports.view"><ReportsPage mode="weekly" /></ProtectedShell>} />
-              <Route path="/reports/monthly" element={<ProtectedShell perm="reports.view"><ReportsPage mode="monthly" /></ProtectedShell>} />
-              <Route path="/reports/product" element={<ProtectedShell perm="reports.view"><ReportsPage mode="product" /></ProtectedShell>} />
-              <Route path="/reports/store" element={<ProtectedShell perm="reports.view"><ReportsPage mode="store" /></ProtectedShell>} />
-              <Route path="/reports/custom" element={<ProtectedShell perm="reports.view"><ReportsPage mode="custom" /></ProtectedShell>} />
-              <Route path="/reports/history" element={<ProtectedShell perm="reports.view"><ReportsPage mode="history" /></ProtectedShell>} />
+              {/* 5. AI Store Intelligence */}
+              <Route path="/ai-intelligence" element={<ProtectedShell perm="analytics.view"><AiStoreIntelligencePage /></ProtectedShell>} />
+              <Route path="/stores/digital-twin" element={<Navigate to="/3d-store" replace />} />
+              <Route path="/stores/zone-performance" element={<Navigate to="/ai-intelligence?tab=zones" replace />} />
+              <Route path="/stores/*" element={<Navigate to="/ai-intelligence?tab=zones" replace />} />
+              <Route path="/bi/drill/:entityType/:entityId" element={<ProtectedShell perm="analytics.view"><BiDrillThroughPage /></ProtectedShell>} />
+              <Route path="/bi/*" element={<Navigate to="/ai-intelligence" replace />} />
+              <Route path="/reports/*" element={<Navigate to="/ai-intelligence" replace />} />
 
               {/* 7. Administration */}
               <Route path="/admin/users" element={<ProtectedShell perm="admin.users"><AdminPage mode="users" /></ProtectedShell>} />
               <Route path="/admin/roles" element={<ProtectedShell perm="admin.roles"><AdminPage mode="roles" /></ProtectedShell>} />
               <Route path="/admin/stores" element={<ProtectedShell perm="stores.manage"><AdminPage mode="stores" /></ProtectedShell>} />
-              <Route path="/admin/devices" element={<ProtectedShell perm="rfid.manage"><RfidManagementPage mode="readers" /></ProtectedShell>} />
+              <Route path="/admin/devices" element={<Navigate to="/rfid" replace />} />
               <Route path="/admin/audit-logs" element={<ProtectedShell perm="admin.audit"><AdminPage mode="audit-logs" /></ProtectedShell>} />
               <Route path="/admin/data-quality" element={<ProtectedShell perm="rfid.view"><AdminPage mode="data-quality" /></ProtectedShell>} />
               <Route path="/admin/simulation" element={<ProtectedShell perm="rfid.ingest"><AdminPage mode="simulation" /></ProtectedShell>} />
@@ -150,12 +136,14 @@ export default function App() {
               <Route path="/settings/notifications" element={<ProtectedShell perm="settings.view"><SettingsPage mode="notifications" /></ProtectedShell>} />
               <Route path="/settings/analytics" element={<ProtectedShell perm="settings.view"><SettingsPage mode="analytics" /></ProtectedShell>} />
               <Route path="/settings/rfid" element={<ProtectedShell perm="settings.view"><SettingsPage mode="rfid" /></ProtectedShell>} />
+              <Route path="/settings/pos" element={<ProtectedShell perm="settings.view"><SettingsPage mode="pos" /></ProtectedShell>} />
               <Route path="/settings/retention" element={<ProtectedShell perm="settings.manage"><SettingsPage mode="retention" /></ProtectedShell>} />
               <Route path="/settings/security" element={<ProtectedShell perm="settings.manage"><SettingsPage mode="security" /></ProtectedShell>} />
 
               <Route path="*" element={<Navigate to="/dashboard" replace />} />
             </Routes>
           </FilterProvider>
+          </WebSocketProvider>
         </AuthProvider>
       </ToastProvider>
     </BrowserRouter>

@@ -1,6 +1,7 @@
 import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
 import { recordAudit } from './auditService.js';
+import { DEPARTMENT_LABELS } from '../utils/catalogueTaxonomy.js';
 
 export function createReportService(db, analyticsService, overheadRfidService = null) {
   function buildReportDataset({ reportType, filters, authUser }) {
@@ -26,15 +27,15 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       } else if (reportType === 'overhead_fitting_room') {
         columns = ['SKU', 'Product Name', 'Department', 'Category', 'Fitting Room Events', 'Traced Entries', 'Avg Dwell (s)'];
         rows = (oh.fittingRoom?.topItems || []).map((it) => [
-          it.sku, it.name, it.department === 'men' ? "Men's Wear" : "Women's Wear", it.category_name, it.trial_events, it.traced_entries, it.avg_dwell_sec,
+          it.sku, it.name, DEPARTMENT_LABELS[it.department] || it.department, it.category_name, it.trial_events, it.traced_entries, it.avg_dwell_sec,
         ]);
       } else if (reportType === 'overhead_detection_summary') {
-        columns = ['Reader Code', 'Reader Name', 'Model', 'Primary Zone', 'Boutique', 'Status', 'Detections', 'Unique Products', 'Avg Dwell (s)'];
+        columns = ['Reader Code', 'Reader Name', 'Model', 'Primary Zone', 'Store', 'Status', 'Detections', 'Unique Products', 'Avg Dwell (s)'];
         rows = (oh.zonePerformance?.readerPerformance || []).map((r) => [
           r.reader_code, r.name, r.model, r.primary_zone_name || '-', r.store_name, r.status, r.detections, r.unique_products, r.avg_dwell_sec,
         ]);
       } else {
-        columns = ['Zone Code', 'Zone Name', 'Boutique', 'Type', 'Detections', 'Unique Products', 'Avg Dwell (s)', 'Reader Status', 'Last Activity'];
+        columns = ['Zone Code', 'Zone Name', 'Store', 'Type', 'Detections', 'Unique Products', 'Avg Dwell (s)', 'Reader Status', 'Last Activity'];
         rows = (oh.zonesOverview || []).map((z) => [
           z.code, z.name, z.store_name, z.zone_type, z.detection_count, z.unique_products, z.avg_dwell_sec, z.reader_status, z.last_detected_at || '-',
         ]);
@@ -75,10 +76,13 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       monthly_interaction: 'Monthly Fashion Interaction Report',
       product_performance: 'Fashion Product & Category Performance Report',
       department_comparison: "Men's vs Women's Department Comparison Report",
-      zone_performance: 'Boutique Zone Fashion Engagement Report',
+      zone_performance: 'Logical Zone Engagement Report',
       reader_performance: 'RFID Reader Performance Report',
+      rfid_events: 'RFID Detection Events Report',
+      interaction_outcomes: 'Interaction Outcomes Report (SOLD / TRIED / RETURNED / UNCLASSIFIED)',
+      simulation_report: 'Simulation Runs & Pipeline Report',
       duration_report: 'Fashion Interaction Duration Report',
-      peak_hour: 'Peak Fashion Shopping Hour Report',
+      peak_hour: 'Peak Activity Hour Report',
       custom: 'Custom Fashion Analytics Report',
     };
 
@@ -93,7 +97,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
         p.rank,
         p.sku,
         p.name,
-        p.department === 'men' ? "Men's Wear" : "Women's Wear",
+        DEPARTMENT_LABELS[p.department] || p.department,
         p.category_name || '-',
         p.subcategory || p.dress_type || '-',
         p.size || p.dress_size || '-',
@@ -109,7 +113,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       columns = ['Department', 'Category', 'Sessions', 'Reads', 'Avg Duration (s)', 'Share (%)'];
       const tot = exec.kpis?.find((k) => k.id === 'total_sessions')?.value || 1;
       rows = catRows.map((c) => [
-        c.department === 'men' ? "Men's Wear" : "Women's Wear",
+        DEPARTMENT_LABELS[c.department] || c.department,
         c.category_name,
         c.sessions,
         c.detections,
@@ -135,6 +139,65 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       rows = readers.map((r) => [
         r.reader_code, r.name, r.model, r.store_name || '-', r.zone_name || '-', r.status,
         r.is_live_hardware ? 'Live Hardware' : 'Simulated', r.total_events, r.last_heartbeat_at || 'Never',
+      ]);
+    } else if (reportType === 'rfid_events') {
+      const scoped = analyticsService.applyUserStoreScope(filters, authUser);
+      const clauses = ['e.event_timestamp >= ?', 'e.event_timestamp <= ?'];
+      const params = [exec.range.startIso, exec.range.endIso];
+      if (scoped.storeId) {
+        clauses.push('e.store_id = ?');
+        params.push(scoped.storeId);
+      }
+      if (scoped.zoneId) {
+        clauses.push('e.store_zone_id = ?');
+        params.push(scoped.zoneId);
+      }
+      if (scoped.dataSource === 'simulated') {
+        clauses.push("e.pipeline = 'synthetic'");
+      } else if (scoped.dataSource === 'live' || scoped.dataSource === 'physical') {
+        clauses.push("e.pipeline = 'physical'");
+      }
+      const evRows = db.prepare(`
+        SELECT e.event_uid, e.tag_epc, e.reader_code, e.event_type, e.status, e.rssi,
+               e.event_timestamp, e.data_source_label,
+               COALESCE(p.sku, '-') AS sku, COALESCE(p.name, 'Unmapped') AS product_name,
+               COALESCE(z.code || ' ' || z.name, '-') AS zone_label
+        FROM rfid_events e
+        LEFT JOIN products p ON p.id = e.product_id
+        LEFT JOIN store_zones z ON z.id = e.store_zone_id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY e.event_timestamp DESC
+        LIMIT 500
+      `).all(...params);
+      columns = ['Event ID', 'Timestamp (UTC)', 'EPC', 'SKU', 'Product', 'Zone', 'Reader', 'Type', 'Status', 'RSSI', 'Source'];
+      rows = evRows.map((e) => [
+        e.event_uid, e.event_timestamp, e.tag_epc, e.sku, e.product_name, e.zone_label, e.reader_code,
+        e.event_type, e.status, e.rssi ?? '-', e.data_source_label || 'SIMULATED',
+      ]);
+    } else if (reportType === 'interaction_outcomes') {
+      const inter = analyticsService.getInteractionAnalytics({ ...filters, page: 1, pageSize: 100 }, authUser);
+      columns = ['Session Code', 'SKU', 'Garment', 'Department', 'Zone', 'Duration (s)', 'Reads', 'Outcome', 'Outcome Evidence', 'Source', 'Started (UTC)'];
+      rows = (inter.sessions?.items || []).map((s) => [
+        s.session_code, s.product_sku || '-', s.product_name,
+        DEPARTMENT_LABELS[s.department] || s.department,
+        s.zone_name || '-', s.duration_sec, s.detection_count,
+        s.outcome || 'UNCLASSIFIED', s.outcome_reason || '-',
+        s.pipeline === 'physical' ? 'PHYSICAL_SKANIXA' : 'SIMULATED',
+        s.first_detected_at,
+      ]);
+    } else if (reportType === 'simulation_report') {
+      const simRuns = db.prepare(`
+        SELECT run_code, CASE WHEN is_baseline = 1 THEN '30-Day Baseline' ELSE 'Studio Run' END AS kind,
+               status, scenario, seed, speed, signal_loss_threshold_sec, return_threshold_sec,
+               events_generated, events_processed, progress_pct, started_at, stopped_at
+        FROM simulation_runs
+        ORDER BY id DESC
+        LIMIT 100
+      `).all();
+      columns = ['Run Code', 'Type', 'Status', 'Scenario', 'Seed', 'Speed', 'Signal-Loss (s)', 'Return Rule (s)', 'Events Processed', 'Progress (%)', 'Started (UTC)'];
+      rows = simRuns.map((r) => [
+        r.run_code, r.kind, r.status, r.scenario, r.seed, `${r.speed}x`,
+        r.signal_loss_threshold_sec, r.return_threshold_sec, r.events_processed, r.progress_pct, r.started_at || '-',
       ]);
     } else if (reportType === 'peak_hour') {
       columns = ['Hour (UTC)', 'Qualified Fashion Sessions'];
@@ -237,9 +300,10 @@ export function createReportService(db, analyticsService, overheadRfidService = 
     summarySheet.addRow(['KPI', 'Current Value', 'Previous Value', 'Change %', 'Definition']);
     summarySheet.getRow(5).font = { bold: true };
     for (const kpi of dataset.kpis) {
+      const displayVal = kpi.value === null || kpi.value === undefined ? 'N/A' : kpi.value;
       summarySheet.addRow([
         kpi.title,
-        kpi.subValue ? `${kpi.value} (${kpi.subValue})` : kpi.value,
+        kpi.subValue ? `${displayVal} (${kpi.subValue})` : displayVal,
         kpi.previousValue ?? '-',
         kpi.changePct !== null && kpi.changePct !== undefined ? `${kpi.changePct}%` : '-',
         kpi.definition,
@@ -301,7 +365,8 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       doc.fillColor('#2563EB').fontSize(12).text('KPI Summary');
       doc.moveDown(0.4);
       for (const kpi of dataset.kpis) {
-        const val = kpi.subValue ? `${kpi.value} (${kpi.subValue})` : `${kpi.value} ${kpi.unit || ''}`.trim();
+        const rawVal = kpi.value === null || kpi.value === undefined ? 'N/A' : kpi.value;
+        const val = kpi.subValue ? `${rawVal} (${kpi.subValue})` : (kpi.value === null || kpi.value === undefined ? 'N/A' : `${kpi.value} ${kpi.unit || ''}`.trim());
         const chg = kpi.changePct !== null && kpi.changePct !== undefined ? ` | Change: ${kpi.changePct}%` : '';
         doc.fillColor('#172033').fontSize(9.5).text(`- ${kpi.title}: ${val}${chg}`);
       }

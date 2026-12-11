@@ -1,4 +1,18 @@
 const LEVELS = { error: 0, warn: 1, info: 2, debug: 3 };
+const SENSITIVE_KEY_RE = /(password|secret|token|apikey|api_key|authorization|cookie|hash)/i;
+
+function sanitizeMeta(value, depth = 0) {
+  if (value === null || value === undefined || depth > 5) return value;
+  if (Array.isArray(value)) return value.map((item) => sanitizeMeta(item, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = SENSITIVE_KEY_RE.test(k) ? '[REDACTED]' : sanitizeMeta(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 export function createLogger(level = 'info') {
   const threshold = LEVELS[level] ?? LEVELS.info;
@@ -9,7 +23,7 @@ export function createLogger(level = 'info') {
       timestamp: new Date().toISOString(),
       level: lvl,
       message,
-      ...(meta ? { meta } : {}),
+      ...(meta ? { meta: sanitizeMeta(meta) } : {}),
     };
     const line = JSON.stringify(entry);
     if (lvl === 'error') {

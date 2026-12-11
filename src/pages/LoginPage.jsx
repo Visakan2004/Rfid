@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { MotionConfig, motion } from 'framer-motion';
 import {
   AlertCircle,
   CheckCircle2,
@@ -16,6 +15,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { apiRequest } from '../api/client.js';
 import { Button, FormField, INPUT_CLASS, Modal } from '../components/ui.jsx';
+import { BrandLogo } from '../components/BrandLogo.jsx';
 
 export default function LoginPage() {
   const { login } = useAuth();
@@ -52,8 +52,8 @@ export default function LoginPage() {
     try {
       const loggedUser = await login({ identifier: identifier.trim(), password, rememberMe });
       toast.success('Signed in', `Welcome back, ${loggedUser.full_name}.`);
-      if (loggedUser.roleSlugs?.includes('staff')) {
-        navigate('/rfid/readers', { replace: true });
+      if (loggedUser.roleSlugs?.includes('staff') || loggedUser.roleSlugs?.includes('operator')) {
+        navigate('/rfid', { replace: true });
       } else {
         navigate('/dashboard', { replace: true });
       }
@@ -103,103 +103,57 @@ export default function LoginPage() {
     }
   }
 
-  function fillDemo(email, pass) {
-    setIdentifier(email);
-    setPassword(pass);
-    setError('');
-    setFieldErrors({});
-  }
-
   return (
-    <MotionConfig reducedMotion="user">
       <div className="min-h-screen flex flex-col lg:flex-row bg-[#F8FAFC]">
-        {/* Left White & Blue Brand Panel */}
-        <div className="lg:w-[48%] bg-white border-b lg:border-b-0 lg:border-r border-[#E2E8F0] p-8 sm:p-12 lg:p-16 flex flex-col justify-between relative overflow-hidden">
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 600 600"
-            className="absolute -right-24 -bottom-24 w-[460px] h-[460px] pointer-events-none"
-            fill="none"
-          >
-            <circle cx="300" cy="300" r="240" stroke="#EFF6FF" strokeWidth="2" />
-            <circle cx="300" cy="300" r="180" stroke="#DBEAFE" strokeWidth="1.5" strokeDasharray="6 6" />
-            <circle cx="300" cy="300" r="120" stroke="#BFDBFE" strokeWidth="1.5" />
-            <path d="M90 360 L190 290 L280 320 L390 210 L490 240" stroke="#2563EB" strokeOpacity="0.25" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-            <circle cx="190" cy="290" r="6" fill="#2563EB" fillOpacity="0.35" />
-            <circle cx="390" cy="210" r="6" fill="#1D4ED8" fillOpacity="0.45" />
-          </svg>
+        {/* Left Clean Enterprise Brand Panel */}
+        <div className="lg:w-[46%] bg-white border-b lg:border-b-0 lg:border-r border-[#E2E8F0] p-8 sm:p-12 lg:p-16 flex flex-col justify-between">
+          <div>
+            <BrandLogo size={40} showSubtitle />
 
-          <div className="relative z-10">
-            <div className="inline-flex items-center gap-3">
-              <svg width="38" height="38" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-                <rect width="36" height="36" rx="10" fill="#2563EB" />
-                <path
-                  d="M11 23C11 17.477 15.477 13 21 13M11 23V25M15 23C15 19.686 17.686 17 21 17M19 23C19 21.895 19.895 21 21 21"
-                  stroke="#FFFFFF"
-                  strokeWidth="2.2"
-                  strokeLinecap="round"
-                />
-                <circle cx="24" cy="24" r="2.2" fill="#93C5FD" />
-              </svg>
-              <div>
-                <span className="text-[17px] font-semibold tracking-tight text-[#172033] block leading-tight">
-                  RetailPulse
-                </span>
-                <span className="text-[11px] font-medium text-[#2563EB] tracking-wide uppercase">
-                  RFID Customer Intelligence
-                </span>
-              </div>
-            </div>
-
-            <div className="mt-14 max-w-md">
-              <h1 className="text-[28px] sm:text-[34px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#172033]">
-                Fashion Interaction &amp; Store Analytics
+            <div className="mt-12 max-w-md">
+              <h1 className="text-[28px] sm:text-[32px] font-bold tracking-[-0.025em] leading-[1.2] text-[#172033]">
+                RFID Garment Interaction &amp; Store Analytics
               </h1>
-              <p className="mt-4 text-[14px] text-[#64748B] leading-relaxed">
-                Convert real-time RFID tag detections into actionable Men&apos;s &amp; Women&apos;s product engagement sessions,
-                size and colour insights, and boutique zone intelligence.
+              <p className="mt-3.5 text-[14px] text-[#64748B] leading-relaxed">
+                Convert UHF RFID tag detections into structured garment interaction sessions,
+                zone movement flows, fitting-room activity, and evidence-based outcome analytics.
               </p>
 
               <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div className="p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0]">
                   <TrendingUp className="w-4 h-4 text-[#2563EB] mb-2" />
-                  <p className="text-[13px] font-semibold text-[#172033]">Sessionized Intelligence</p>
+                  <p className="text-[13px] font-semibold text-[#172033]">Product-Only Privacy</p>
                   <p className="text-[12px] text-[#64748B] mt-1">
-                    Filters burst reads and tracks true garment handling duration.
+                    Tracks garment EPC activity across zones with zero shopper profiling.
                   </p>
                 </div>
                 <div className="p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0]">
                   <ShieldCheck className="w-4 h-4 text-[#2563EB] mb-2" />
                   <p className="text-[13px] font-semibold text-[#172033]">Role-Scoped Security</p>
                   <p className="text-[12px] text-[#64748B] mt-1">
-                    HttpOnly sessions, CSRF validation, and granular permissions.
+                    HttpOnly sessions, CSRF validation, and granular RBAC permissions.
                   </p>
                 </div>
               </div>
             </div>
           </div>
 
-          <div className="relative z-10 mt-12 pt-6 border-t border-[#F1F5F9] flex items-center justify-between text-[12px] text-[#94A3B8]">
-            <span>Men&apos;s &amp; Women&apos;s RFID retail telemetry</span>
-            <span>Enterprise SaaS</span>
+          <div className="mt-12 pt-6 border-t border-[#F1F5F9] flex items-center justify-between text-[12px] text-[#94A3B8]">
+            <span>Men&apos;s &amp; Women&apos;s Fashion RFID Telemetry</span>
+            <span>Enterprise Platform</span>
           </div>
         </div>
 
         {/* Right Sign-in Card */}
         <div className="flex-1 flex items-center justify-center p-6 sm:p-10 lg:p-16">
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.22, ease: 'easeOut' }}
-            className="w-full max-w-[420px]"
-          >
-            <div className="bg-white rounded-2xl border border-[#E2E8F0] shadow-[0_4px_20px_rgba(15,23,42,0.04)] p-7 sm:p-8">
+          <div className="w-full max-w-[420px]">
+            <div className="bg-white rounded-xl border border-[#E2E8F0] shadow-[0_2px_12px_rgba(15,23,42,0.04)] p-7 sm:p-8">
               <div className="mb-6">
                 <h2 className="text-[22px] font-semibold tracking-[-0.01em] text-[#172033]">
-                  Sign in to RetailPulse
+                  Sign in to StyleHub
                 </h2>
                 <p className="text-[13px] text-[#64748B] mt-1">
-                  Enter your credentials to access boutique analytics.
+                  Enter your organizational credentials to access store analytics.
                 </p>
               </div>
 
@@ -281,31 +235,11 @@ export default function LoginPage() {
                 </Button>
               </form>
 
-              <div className="mt-6 pt-5 border-t border-[#F1F5F9]">
-                <p className="text-[11px] font-medium text-[#94A3B8] uppercase tracking-wider mb-2.5">
-                  Quick Sign-In (Demo Roles)
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {[
-                    { role: 'Super Admin', email: 'admin@retailpulse.io', pass: 'Admin@1234' },
-                    { role: 'Store Manager', email: 'manager@retailpulse.io', pass: 'Manager@1234' },
-                    { role: 'Analyst', email: 'analyst@retailpulse.io', pass: 'Analyst@1234' },
-                    { role: 'Staff', email: 'staff@retailpulse.io', pass: 'Staff@1234' },
-                  ].map((acc) => (
-                    <button
-                      key={acc.role}
-                      type="button"
-                      onClick={() => fillDemo(acc.email, acc.pass)}
-                      className="px-3 py-2 text-left rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#EFF6FF] hover:border-[#BFDBFE] transition-colors group"
-                    >
-                      <span className="block text-[12px] font-semibold text-[#172033] group-hover:text-[#2563EB]">{acc.role}</span>
-                      <span className="block text-[11px] text-[#64748B] truncate">{acc.email}</span>
-                    </button>
-                  ))}
-                </div>
+              <div className="mt-6 pt-4 border-t border-[#F1F5F9] text-[11.5px] text-[#64748B]">
+                Protected by session cookies, CSRF validation, and progressive account lockout. Contact your Administrator for access provisioning.
               </div>
             </div>
-          </motion.div>
+          </div>
         </div>
 
         <Modal
@@ -390,6 +324,5 @@ export default function LoginPage() {
           )}
         </Modal>
       </div>
-    </MotionConfig>
   );
 }

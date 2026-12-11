@@ -1,16 +1,25 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  ChevronLeft,
+  ChevronRight,
   Database,
   Download,
   Edit3,
   FolderPlus,
   KeyRound,
+  Layers,
   LayoutGrid,
   List,
+  Package,
+  Palette,
   Plus,
+  Radio,
+  RotateCcw,
+  Search,
   Shield,
   Shirt,
+  Tag,
   Trash2,
   Upload,
   Zap,
@@ -34,15 +43,38 @@ import {
   SectionTabs,
   StatusBadge,
 } from '../components/ui.jsx';
-import { TrendLineChart } from '../components/Charts.jsx';
+import DressDetailDrawer from '../components/DressDetailDrawer.jsx';
+import SimulationStudioPanel from '../components/SimulationStudioPanel.jsx';
+import {
+  COLOUR_PALETTE,
+  DEPARTMENT_LABELS,
+  DEPARTMENT_SHORT_LABELS,
+  KIDS_DEMOGRAPHICS,
+  MAIN_DEPARTMENTS,
+  formatInrPrice,
+  getColourSwatch,
+  getDepartmentSizes,
+  getMainDepartment,
+  groupCategoriesForDropdown,
+} from '../utils/catalogueTaxonomy.js';
 
-const FASHION_SIZES = ['XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '28', '30', '32', '34', '36', '38', '40', '42', '44', 'Free Size'];
 const STOCK_BADGE = {
   in_stock: { status: 'online', label: 'In Stock' },
   low_stock: { status: 'warning', label: 'Low Stock' },
   out_of_stock: { status: 'offline', label: 'Out of Stock' },
   discontinued: { status: 'inactive', label: 'Discontinued' },
 };
+
+const PRICE_RANGE_OPTIONS = [
+  { key: '', label: 'All Prices (₹)', min: '', max: '' },
+  { key: 'under_1000', label: 'Under ₹1,000', min: '', max: '999' },
+  { key: '1000_2500', label: '₹1,000 – ₹2,500', min: '1000', max: '2500' },
+  { key: '2500_5000', label: '₹2,500 – ₹5,000', min: '2500', max: '5000' },
+  { key: '5000_15000', label: '₹5,000 – ₹15,000', min: '5000', max: '15000' },
+  { key: 'above_15000', label: 'Above ₹15,000', min: '15001', max: '' },
+];
+
+const CATALOG_PAGE_SIZE = 24;
 
 function resolveSafeProductImage(item) {
   const url = item?.image_url;
@@ -71,15 +103,40 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
   const [page, setPage] = useState(1);
 
   // Product catalog filters & view mode
-  const [deptTab, setDeptTab] = useState(defaultDepartment || filters.department || '');
+  const [deptTab, setDeptTab] = useState(getMainDepartment(defaultDepartment || filters.department || '') || '');
+  const [demographicFilter, setDemographicFilter] = useState('');
   const [catFilter, setCatFilter] = useState('');
+  const [categorySearch, setCategorySearch] = useState('');
+  const [categoryMenuOpen, setCategoryMenuOpen] = useState(false);
+  const [subcatFilter, setSubcatFilter] = useState('');
+  const [colorFilter, setColorFilter] = useState('');
+  const [sizeFilter, setSizeFilter] = useState('');
+  const [fabricFilter, setFabricFilter] = useState('');
+  const [priceRange, setPriceRange] = useState('');
   const [stockFilter, setStockFilter] = useState('');
-  const [storeFilter, setStoreFilter] = useState(filters.storeId || '');
+  const [rfidFilter, setRfidFilter] = useState('');
   const [viewMode, setViewMode] = useState('table');
+  const [catalogSummary, setCatalogSummary] = useState({
+    totalStyles: 0,
+    curatedTotal: 0,
+    menCount: 0,
+    womenCount: 0,
+    kidsCount: 0,
+    totalVariants: 0,
+    rfidTaggedGarments: 0,
+    taggedProducts: 0,
+    totalCategories: 0,
+    availableColors: 0,
+  });
+  const [catalogMeta, setCatalogMeta] = useState({ total: 0, page: 1, totalPages: 1 });
+  const [attrOptions, setAttrOptions] = useState({ subcategories: [], colors: [], sizes: [], fabrics: [], categories: [] });
 
   useEffect(() => {
     setDeptTab(defaultDepartment || filters.department || '');
     setCatFilter('');
+    setSubcatFilter('');
+    setSizeFilter('');
+    setPage(1);
   }, [defaultDepartment, filters.department, mode]);
 
   // User modals
@@ -120,22 +177,27 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
   const [dressModal, setDressModal] = useState(false);
   const [editingDress, setEditingDress] = useState(null);
   const [confirmArchiveDress, setConfirmArchiveDress] = useState(null);
-  const [dressDetail, setDressDetail] = useState(null);
+  const [selectedProductId, setSelectedProductId] = useState(null);
   const [dressForm, setDressForm] = useState({
     sku: '',
     name: '',
     department: 'women',
     category_id: '',
     subcategory: '',
-    brand: 'RetailPulse Atelier',
+    garment_type: '',
+    style: 'Contemporary',
+    pattern: 'Solid',
+    barcode: '',
+    brand: 'StyleHub Studio',
     material: '',
-    available_sizes: 'XS, S, M, L, XL',
+    available_sizes: 'XS, S, M, L, XL, XXL, XXXL',
     size: 'M',
-    color: 'Midnight Navy',
+    color: 'Navy',
     stock_status: 'in_stock',
     store_id: '',
     default_zone_id: '',
-    unit_price: 250,
+    unit_price: 1499,
+    mrp_inr: 1790,
     tag_epc: '',
     is_active: true,
     description: '',
@@ -168,18 +230,54 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
         setStores(sRes.items || []);
         setZones(zRes.items || []);
       } else if (mode === 'products') {
-        const [pRes, cRes] = await Promise.all([
+        const pr = PRICE_RANGE_OPTIONS.find((p) => p.key === priceRange) || PRICE_RANGE_OPTIONS[0];
+        const activeDemographic = deptTab === 'kids' ? demographicFilter : '';
+        const [pRes, cRes, aRes] = await Promise.all([
           apiRequest(`/api/catalog/products${buildQuery({
             search,
             department: deptTab,
-            categoryId: catFilter,
+            demographic: activeDemographic,
+            categoryIds: catFilter,
+            subcategory: subcatFilter,
+            color: colorFilter,
+            size: sizeFilter,
+            fabric: fabricFilter,
+            minPrice: pr.min,
+            maxPrice: pr.max,
             stockStatus: stockFilter,
-            storeId: storeFilter,
+            rfidStatus: rfidFilter,
+            page,
+            pageSize: CATALOG_PAGE_SIZE,
           })}`),
           apiRequest('/api/catalog/categories').catch(() => ({ items: [] })),
+          apiRequest(`/api/catalog/attributes${buildQuery({ department: deptTab, demographic: activeDemographic, categoryIds: catFilter })}`).catch(() => ({})),
         ]);
         setDresses(pRes.items || []);
+        setCatalogSummary(pRes.summary || {
+          totalStyles: (pRes.items || []).length,
+          curatedTotal: 0,
+          menCount: 0,
+          womenCount: 0,
+          kidsCount: 0,
+          totalVariants: 0,
+          rfidTaggedGarments: 0,
+          taggedProducts: 0,
+          totalCategories: 0,
+          availableColors: 0,
+        });
+        setCatalogMeta({
+          total: Number(pRes.total || 0),
+          page: Number(pRes.page || 1),
+          totalPages: Number(pRes.totalPages || 1),
+        });
         setCategoriesList(cRes.items || []);
+        setAttrOptions({
+          subcategories: aRes.subcategories || [],
+          colors: aRes.colors || [],
+          sizes: aRes.sizes || [],
+          fabrics: aRes.fabrics || [],
+          categories: aRes.categories || [],
+        });
       } else if (mode === 'categories') {
         const cRes = await apiRequest(`/api/catalog/categories${buildQuery({ department: deptTab, includeInactive: 'true' })}`);
         setCategoriesList(cRes.items || []);
@@ -195,7 +293,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
     } finally {
       setLoading(false);
     }
-  }, [mode, search, page, deptTab, catFilter, stockFilter, storeFilter]);
+  }, [mode, search, page, deptTab, demographicFilter, catFilter, subcatFilter, colorFilter, sizeFilter, fabricFilter, priceRange, stockFilter, rfidFilter]);
 
   useEffect(() => {
     setPage(1);
@@ -267,7 +365,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
     try {
       await apiRequest('/api/catalog/stores', { method: 'POST', body: storeForm });
       setStoreModal(false);
-      toast.success('Boutique created', `${storeForm.name} added.`);
+      toast.success('Store updated', `${storeForm.name} saved.`);
       refreshCatalog();
       loadData();
     } catch (err) {
@@ -278,9 +376,10 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
   async function saveZone(e) {
     e.preventDefault();
     try {
+      const targetStoreId = Number(zoneForm.store_id || catalog.stores[0]?.id || stores[0]?.id || 1);
       await apiRequest('/api/catalog/zones', {
         method: 'POST',
-        body: { ...zoneForm, store_id: Number(zoneForm.store_id) },
+        body: { ...zoneForm, store_id: targetStoreId },
       });
       setZoneModal(false);
       toast.success('Zone created', `${zoneForm.name} added to store layout.`);
@@ -291,24 +390,66 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
     }
   }
 
+  function openEditProduct(d) {
+    const sellingInr = Math.round(Number(d.effective_price_inr || d.selling_price_inr || d.price_inr || d.unit_price || 0));
+    const mrpInr = Math.round(Number(d.mrp_inr && d.mrp_inr >= sellingInr ? d.mrp_inr : sellingInr));
+    setEditingDress(d);
+    setDressForm({
+      sku: d.sku,
+      name: d.name,
+      department: d.department || 'women',
+      category_id: d.category_id ? String(d.category_id) : '',
+      subcategory: d.subcategory || d.dress_type || '',
+      garment_type: d.garment_type || d.subcategory || d.dress_type || '',
+      style: d.style || 'Contemporary',
+      pattern: d.pattern || 'Solid',
+      barcode: d.barcode || '',
+      brand: d.brand || 'StyleHub Studio',
+      material: d.fabric_display || d.fabric || d.material || '',
+      available_sizes: d.available_sizes || d.size || d.dress_size || getDepartmentSizes(d.department || 'women').join(', '),
+      size: d.size || d.dress_size || getDepartmentSizes(d.department || 'women')[0] || 'M',
+      color: d.color || d.dress_color || 'Navy',
+      stock_status: d.stock_status || 'in_stock',
+      store_id: d.store_id ? String(d.store_id) : '',
+      default_zone_id: d.default_zone_id ? String(d.default_zone_id) : '',
+      unit_price: sellingInr,
+      mrp_inr: mrpInr,
+      tag_epc: '',
+      is_active: Boolean(d.is_active),
+      description: d.description || '',
+    });
+    setDressModal(true);
+  }
+
   async function saveDress(e) {
     e.preventDefault();
     try {
+      const priceVal = Number(dressForm.unit_price || 0);
+      const mrpVal = Number(dressForm.mrp_inr || 0) || Math.ceil((priceVal * 1.15) / 10) * 10;
       const payload = {
         sku: dressForm.sku,
         name: dressForm.name,
         department: dressForm.department,
         category_id: dressForm.category_id ? Number(dressForm.category_id) : null,
         subcategory: dressForm.subcategory,
+        garment_type: dressForm.garment_type || dressForm.subcategory,
+        style: dressForm.style || 'Contemporary',
+        pattern: dressForm.pattern || 'Solid',
+        barcode: dressForm.barcode || undefined,
         brand: dressForm.brand,
         material: dressForm.material,
+        fabric: dressForm.material,
         available_sizes: dressForm.available_sizes,
         size: dressForm.size,
         color: dressForm.color,
         stock_status: dressForm.stock_status,
-        store_id: dressForm.store_id ? Number(dressForm.store_id) : null,
+        store_id: dressForm.store_id ? Number(dressForm.store_id) : (catalog.stores[0]?.id || 1),
         default_zone_id: dressForm.default_zone_id ? Number(dressForm.default_zone_id) : null,
-        unit_price: Number(dressForm.unit_price || 0),
+        unit_price: priceVal,
+        selling_price_inr: priceVal,
+        price_inr: priceVal,
+        mrp_inr: mrpVal,
+        currency: 'INR',
         tag_epc: dressForm.tag_epc || undefined,
         is_active: Boolean(dressForm.is_active),
         description: dressForm.description,
@@ -318,7 +459,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
         toast.success('Product updated', `${dressForm.name} saved.`);
       } else {
         await apiRequest('/api/catalog/products', { method: 'POST', body: payload });
-        toast.success('Product added', `${dressForm.name} added to fashion catalog.`);
+        toast.success('Product added', `${dressForm.name} added to StyleHub catalogue.`);
       }
       setDressModal(false);
       refreshCatalog();
@@ -343,7 +484,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
         toast.success('Category updated', `${catForm.name} saved.`);
       } else {
         await apiRequest('/api/catalog/categories', { method: 'POST', body: payload });
-        toast.success('Category created', `${catForm.name} added to ${catForm.department === 'men' ? "Men's Wear" : "Women's Wear"}.`);
+        toast.success('Category created', `${catForm.name} added to ${DEPARTMENT_LABELS[catForm.department] || catForm.department}.`);
       }
       setCatModal(false);
       refreshCatalog();
@@ -413,13 +554,8 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
     }
   }
 
-  async function openDressHistory(id) {
-    try {
-      const res = await apiRequest(`/api/catalog/products/${id}`);
-      setDressDetail(res);
-    } catch (err) {
-      toast.error('Failed to load product history', err.message);
-    }
+  function openDressHistory(id) {
+    setSelectedProductId(id);
   }
 
   async function runSimulationBatch() {
@@ -449,20 +585,21 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
   const pageMeta = {
     users: { title: 'User Management', subtitle: 'Manage enterprise user accounts, store scoping, and account status.' },
     roles: { title: 'Roles and Permissions', subtitle: 'Configure granular capabilities across platform roles.' },
-    stores: { title: 'Store & Zone Setup', subtitle: 'Manage boutique locations and interior store zones.' },
+    stores: { title: 'Store & Zone Setup', subtitle: 'Manage StyleHub Fashion Store and interior store zones.' },
     products: {
-      title: deptTab === 'men' ? "Men's Wear Catalog" : deptTab === 'women' ? "Women's Wear Catalog" : 'All Fashion Products',
-      subtitle: "Manage Men's Wear & Women's Wear SKUs, categories, brands, sizes, stock status, RFID tags, and imagery.",
+      title: deptTab === 'men' ? "Men's Wear Catalog" : deptTab === 'women' ? "Women's Wear Catalog" : deptTab === 'kids' ? "Kids' Wear Catalog" : 'Curated Retail Catalogue',
+      subtitle: 'Curated 450-product retail assortment across Men’s Wear, Women’s Wear, and Kids’ Wear (preserving Boys, Girls & Baby demographics internally).',
     },
-    categories: { title: 'Product Categories', subtitle: "Configure Men's Wear & Women's Wear merchandising categories." },
+    categories: { title: 'Product Categories', subtitle: "Configure Men's Wear, Women's Wear, and Kids' Wear merchandising categories." },
     'audit-logs': { title: 'Audit Logs', subtitle: 'Immutable ledger of authentication, configuration, and report actions.' },
     'data-quality': { title: 'Data Quality', subtitle: 'Monitor unmapped RFID tags, unknown readers, burst deduplication, and ingestion integrity.' },
-    simulation: { title: 'Simulation Management', subtitle: "Generate or clear simulated Men's & Women's fashion telemetry separately from live hardware data." },
+    simulation: { title: 'Simulation Management', subtitle: "Generate or clear simulated fashion telemetry separately from live hardware data." },
   }[mode] || { title: 'Administration', subtitle: '' };
 
   const openCreateProduct = () => {
-    const targetDept = deptTab || 'women';
+    const targetDept = deptTab === 'kids' ? (demographicFilter || 'boys') : (deptTab || 'women');
     const defaultCat = (categoriesList.length ? categoriesList : catalog.categories || []).find((c) => c.department === targetDept);
+    const deptSizes = getDepartmentSizes(targetDept);
     setEditingDress(null);
     setDressForm({
       sku: '',
@@ -470,15 +607,20 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
       department: targetDept,
       category_id: defaultCat?.id ? String(defaultCat.id) : '',
       subcategory: defaultCat?.name || '',
-      brand: 'RetailPulse Atelier',
-      material: '',
-      available_sizes: 'XS, S, M, L, XL',
-      size: 'M',
-      color: 'Midnight Navy',
+      garment_type: defaultCat?.name || '',
+      style: 'Contemporary',
+      pattern: 'Solid',
+      barcode: '',
+      brand: 'StyleHub Studio',
+      material: 'Cotton Blend',
+      available_sizes: deptSizes.join(', '),
+      size: deptSizes[Math.min(2, deptSizes.length - 1)] || 'M',
+      color: 'Navy',
       stock_status: 'in_stock',
       store_id: catalog.stores[0]?.id ? String(catalog.stores[0].id) : '',
       default_zone_id: '',
-      unit_price: 220,
+      unit_price: 1499,
+      mrp_inr: 1790,
       tag_epc: '',
       is_active: true,
       description: '',
@@ -519,27 +661,15 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
               </Button>
             )}
             {mode === 'stores' && (
-              <>
-                <Button
-                  variant="secondary"
-                  icon={Plus}
-                  onClick={() => {
-                    setZoneForm({ store_id: stores[0]?.id || '', code: '', name: '', zone_type: 'display', description: '' });
-                    setZoneModal(true);
-                  }}
-                >
-                  Add Zone
-                </Button>
-                <Button
-                  icon={Plus}
-                  onClick={() => {
-                    setStoreForm({ code: '', name: '', address: '', city: '', country: 'USA', timezone: 'UTC' });
-                    setStoreModal(true);
-                  }}
-                >
-                  Add Boutique
-                </Button>
-              </>
+              <Button
+                icon={Plus}
+                onClick={() => {
+                  setZoneForm({ store_id: stores[0]?.id || catalog.stores[0]?.id || 1, code: '', name: '', zone_type: 'display', description: '' });
+                  setZoneModal(true);
+                }}
+              >
+                Add Zone
+              </Button>
             )}
             {mode === 'products' && (
               <>
@@ -589,7 +719,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                 )},
                 { key: 'username', label: 'Username', defaultHidden: true, render: (u) => <span className="font-mono text-[12px]">{u.username}</span> },
                 { key: 'role_name', label: 'Role', sortable: true, render: (u) => <StatusBadge status="info" label={u.role_name} /> },
-                { key: 'assigned_store_name', label: 'Boutique Scope', render: (u) => u.assigned_store_name || 'All Boutiques' },
+                { key: 'assigned_store_name', label: 'Store Scope', render: (u) => u.assigned_store_name || 'StyleHub Fashion Store' },
                 { key: 'status', label: 'Status', sortable: true, render: (u) => <StatusBadge status={u.status} /> },
                 { key: 'last_login_at', label: 'Last Login', render: (u) => <span className="text-[12px] text-[#64748B]">{u.last_login_at ? u.last_login_at.slice(0, 19).replace('T', ' ') : 'Never'}</span> },
                 {
@@ -689,14 +819,14 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
 
       {mode === 'stores' && (
         <div className="space-y-6">
-          <Card title="Boutiques">
+          <Card title="Store">
             {loading ? <LoadingState /> : (
               <DataTable
                 enableColumnToggle={false}
                 rows={stores}
                 columns={[
                   { key: 'code', label: 'Code', render: (s) => <span className="font-mono text-[12px]">{s.code}</span> },
-                  { key: 'name', label: 'Boutique Name', sortable: true, render: (s) => <span className="font-medium text-[#172033]">{s.name}</span> },
+                  { key: 'name', label: 'Store Name', sortable: true, render: (s) => <span className="font-medium text-[#172033]">{s.name}</span> },
                   { key: 'city', label: 'City' },
                   { key: 'timezone', label: 'Timezone' },
                   { key: 'zone_count', label: 'Zones', align: 'right' },
@@ -707,14 +837,14 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
             )}
           </Card>
 
-          <Card title="Boutique Zones">
+          <Card title="Store Zones">
             <DataTable
               enableColumnToggle={false}
               rows={zones}
               columns={[
                 { key: 'code', label: 'Code', render: (z) => <span className="font-mono text-[12px]">{z.code}</span> },
                 { key: 'name', label: 'Zone Name', sortable: true, render: (z) => <span className="font-medium text-[#172033]">{z.name}</span> },
-                { key: 'store_name', label: 'Boutique', sortable: true },
+                { key: 'store_name', label: 'Store', sortable: true },
                 { key: 'zone_type', label: 'Zone Type' },
               ]}
             />
@@ -725,13 +855,12 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
       {mode === 'categories' && (
         <Card
           title="Fashion Product Categories"
-          subtitle="Organize Men's Wear and Women's Wear collections into flexible departments and categories"
+          subtitle="Organize Men's, Women's, and Kids' collections into clean merchandising categories"
           action={
             <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 text-[12px]">
               {[
                 { key: '', label: 'All Departments' },
-                { key: 'men', label: "Men's Wear" },
-                { key: 'women', label: "Women's Wear" },
+                ...MAIN_DEPARTMENTS.map((d) => ({ key: d.value, label: d.label })),
               ].map((t) => (
                 <button
                   key={t.key || 'all'}
@@ -755,12 +884,16 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                   key: 'department',
                   label: 'Department',
                   sortable: true,
-                  render: (c) => (
-                    <StatusBadge
-                      status={c.department === 'men' ? 'info' : 'success'}
-                      label={c.department === 'men' ? "Men's Wear" : "Women's Wear"}
-                    />
-                  ),
+                  render: (c) => {
+                    const main = getMainDepartment(c.department);
+                    const sub = main === 'kids' && c.department !== 'kids' ? ` (${DEPARTMENT_SHORT_LABELS[c.department] || c.department})` : '';
+                    return (
+                      <StatusBadge
+                        status={main === 'men' ? 'info' : main === 'women' ? 'success' : 'warning'}
+                        label={`${DEPARTMENT_LABELS[main] || main}${sub}`}
+                      />
+                    );
+                  },
                 },
                 { key: 'name', label: 'Category Name', sortable: true, render: (c) => <span className="font-semibold text-[#172033]">{c.name}</span> },
                 { key: 'slug', label: 'Slug', render: (c) => <span className="font-mono text-[12px] text-[#64748B]">{c.slug}</span> },
@@ -797,300 +930,534 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
         </Card>
       )}
 
-      {mode === 'products' && (
-        <Card
-          title="Fashion Product Catalog"
-          subtitle="Click any item to inspect interaction history, edit metadata, manage stock & RFID tags, or upload imagery"
-          action={
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 text-[12px]">
-                {[
-                  { key: '', label: 'All' },
-                  { key: 'men', label: "Men's Wear" },
-                  { key: 'women', label: "Women's Wear" },
-                ].map((t) => (
-                  <button
-                    key={t.key || 'all'}
-                    type="button"
-                    onClick={() => {
-                      setDeptTab(t.key);
-                      setCatFilter('');
-                      if (!defaultDepartment) updateFilter({ department: t.key });
-                    }}
-                    className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
-                      deptTab === t.key ? 'bg-white text-[#2563EB] shadow-xs font-semibold' : 'text-[#64748B] hover:text-[#2563EB]'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-              <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('table')}
-                  aria-label="Table view"
-                  className={`p-1.5 rounded-md cursor-pointer ${viewMode === 'table' ? 'bg-white text-[#2563EB] shadow-xs' : 'text-[#64748B]'}`}
-                >
-                  <List className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('grid')}
-                  aria-label="Grid view"
-                  className={`p-1.5 rounded-md cursor-pointer ${viewMode === 'grid' ? 'bg-white text-[#2563EB] shadow-xs' : 'text-[#64748B]'}`}
-                >
-                  <LayoutGrid className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          }
-        >
-          <div className="flex flex-wrap items-center gap-2 mb-4 pb-3 border-b border-[#F1F5F9]">
-            <select
-              aria-label="Filter by category"
-              value={catFilter}
-              onChange={(e) => setCatFilter(e.target.value)}
-              className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
-            >
-              <option value="">All Categories</option>
-              {(categoriesList.length ? categoriesList : catalog.categories || [])
-                .filter((c) => !deptTab || c.department === deptTab)
-                .map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {deptTab ? c.name : `${c.department === 'men' ? "Men's" : "Women's"} • ${c.name}`}
-                  </option>
-                ))}
-            </select>
-            <select
-              aria-label="Filter by boutique"
-              value={storeFilter}
-              onChange={(e) => setStoreFilter(e.target.value)}
-              className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
-            >
-              <option value="">All Boutiques</option>
-              {catalog.stores.map((s) => (
-                <option key={s.id} value={s.id}>{s.name}</option>
-              ))}
-            </select>
-            <select
-              aria-label="Filter by stock status"
-              value={stockFilter}
-              onChange={(e) => setStockFilter(e.target.value)}
-              className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
-            >
-              <option value="">All Stock Statuses</option>
-              <option value="in_stock">In Stock</option>
-              <option value="low_stock">Low Stock</option>
-              <option value="out_of_stock">Out of Stock</option>
-              <option value="discontinued">Discontinued</option>
-            </select>
+      {mode === 'products' && (() => {
+        const groupedCats = groupCategoriesForDropdown(
+          categoriesList.length ? categoriesList : catalog.categories || [],
+          deptTab === 'kids' ? (demographicFilter || 'kids') : deptTab
+        );
+        const visibleGroupedCats = categorySearch.trim()
+          ? groupedCats.filter((g) => g.label.toLowerCase().includes(categorySearch.trim().toLowerCase()))
+          : groupedCats;
+        const selectedGroup = groupedCats.find((g) => g.ids.join(',') === catFilter);
+        const activeSizeDept = deptTab === 'kids' ? (demographicFilter || 'kids') : deptTab;
+
+        return (
+        <div className="space-y-4">
+          {/* Curated 450-Product Summary KPIs */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <KpiCard
+              title="Total Curated Products"
+              value={Number(catalogSummary.curatedTotal || catalogSummary.totalStyles || 0).toLocaleString()}
+              subValue={`${Number(catalogSummary.taggedProducts || 0)} styles RFID-linked · ${Number(catalogSummary.rfidTaggedGarments || 0).toLocaleString()} EPCs`}
+              icon={Shirt}
+              hideComparison
+            />
+            <KpiCard
+              title="Men's Products"
+              value={Number(catalogSummary.menCount || 0).toLocaleString()}
+              subValue="Men's Wear assortment"
+              icon={Tag}
+              hideComparison
+            />
+            <KpiCard
+              title="Women's Products"
+              value={Number(catalogSummary.womenCount || 0).toLocaleString()}
+              subValue="Women's Wear assortment"
+              icon={Layers}
+              hideComparison
+            />
+            <KpiCard
+              title="Kids' Products"
+              value={Number(catalogSummary.kidsCount || 0).toLocaleString()}
+              subValue="Boys, Girls & Baby combined"
+              icon={Radio}
+              hideComparison
+            />
           </div>
 
-          {loading ? <LoadingState message="Loading fashion catalog..." /> : viewMode === 'grid' ? (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                {dresses.map((d) => {
-                  const safeImg = resolveSafeProductImage(d);
-                  const stBadge = STOCK_BADGE[d.stock_status] || STOCK_BADGE.in_stock;
-                  return (
-                    <div
-                      key={d.id}
-                      onClick={() => openDressHistory(d.id)}
-                      className="rounded-xl border border-[#E2E8F0] bg-white hover:border-[#2563EB]/60 hover:shadow-sm transition-all overflow-hidden flex flex-col cursor-pointer"
+          <Card
+            title="StyleHub Curated Fashion Catalogue"
+            subtitle="Clean 3-department Indian fashion assortment with grouped categories, colour swatches, INR pricing, and RFID tracking"
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Strictly 3 Main Department Tabs + All */}
+                <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 text-[12px]">
+                  {[
+                    { key: '', label: 'All Departments' },
+                    ...MAIN_DEPARTMENTS.map((d) => ({ key: d.value, label: d.label })),
+                  ].map((t) => (
+                    <button
+                      key={t.key || 'all'}
+                      type="button"
+                      onClick={() => {
+                        setDeptTab(t.key);
+                        setDemographicFilter('');
+                        setCatFilter('');
+                        setCategorySearch('');
+                        setSubcatFilter('');
+                        setSizeFilter('');
+                        setPage(1);
+                        if (!defaultDepartment) updateFilter({ department: t.key });
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                        deptTab === t.key ? 'bg-[#2864DC] text-white shadow-xs font-semibold' : 'text-[#718096] hover:text-[#2864DC]'
+                      }`}
                     >
-                      <div className="relative aspect-[4/3] bg-white border-b border-[#F1F5F9] p-3 flex items-center justify-center">
-                        {safeImg ? (
-                          <img src={safeImg} alt={d.name} className="w-full h-full object-contain" />
-                        ) : (
-                          <Shirt className="w-10 h-10 text-[#94A3B8]" />
-                        )}
-                        <span
-                          className={`absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                            d.department === 'men'
-                              ? 'bg-teal-50 border-teal-200 text-teal-700'
-                              : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
-                          }`}
-                        >
-                          {d.department === 'men' ? "Men's Wear" : "Women's Wear"}
-                        </span>
-                      </div>
-                      <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
-                        <div>
-                          <div className="flex items-center justify-between gap-1 mb-1">
-                            <span className="font-mono text-[11px] text-[#64748B]">{d.sku}</span>
-                            <StatusBadge status={stBadge.status} label={stBadge.label} />
-                          </div>
-                          <div className="text-[13px] font-semibold text-[#172033] line-clamp-2">{d.name}</div>
-                          <div className="text-[11px] text-[#64748B] mt-0.5">
-                            {d.category_name || '-'} • {d.size || d.dress_size || '-'} • {d.color || d.dress_color || '-'}
-                          </div>
-                        </div>
-                        <div className="pt-2 border-t border-[#F1F5F9] flex items-center justify-between text-[12px]">
-                          <strong className="text-[#2563EB]">${Number(d.unit_price || 0).toFixed(2)}</strong>
-                          <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              aria-label="Edit product"
-                              onClick={() => {
-                                setEditingDress(d);
-                                setDressForm({
-                                  sku: d.sku,
-                                  name: d.name,
-                                  department: d.department || 'women',
-                                  category_id: d.category_id ? String(d.category_id) : '',
-                                  subcategory: d.subcategory || d.dress_type || '',
-                                  brand: d.brand || 'RetailPulse Atelier',
-                                  material: d.material || '',
-                                  available_sizes: d.available_sizes || d.size || d.dress_size || 'S, M, L',
-                                  size: d.size || d.dress_size || 'M',
-                                  color: d.color || d.dress_color || 'Midnight Navy',
-                                  stock_status: d.stock_status || 'in_stock',
-                                  store_id: d.store_id ? String(d.store_id) : '',
-                                  default_zone_id: d.default_zone_id ? String(d.default_zone_id) : '',
-                                  unit_price: d.unit_price,
-                                  tag_epc: '',
-                                  is_active: Boolean(d.is_active),
-                                  description: d.description || '',
-                                });
-                                setDressModal(true);
-                              }}
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </Button>
-                            <Button variant="ghost" size="icon" aria-label="Archive product" onClick={() => setConfirmArchiveDress(d)}>
-                              <Trash2 className="w-3.5 h-3.5 text-[#DC2626]" />
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('table')}
+                    aria-label="Table view"
+                    className={`p-1.5 rounded-md cursor-pointer ${viewMode === 'table' ? 'bg-white text-[#1E3A8A] shadow-xs' : 'text-[#64748B]'}`}
+                  >
+                    <List className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    aria-label="Grid view"
+                    className={`p-1.5 rounded-md cursor-pointer ${viewMode === 'grid' ? 'bg-white text-[#1E3A8A] shadow-xs' : 'text-[#64748B]'}`}
+                  >
+                    <LayoutGrid className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
+            }
+          >
+            {/* Optional Kids' Wear Internal Demographic Sub-Filter */}
+            {deptTab === 'kids' && (
+              <div className="mb-3 pb-3 border-b border-[#F1F5F9] flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Kids Sub-Filter:</span>
+                <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 text-[11.5px]">
+                  {KIDS_DEMOGRAPHICS.map((kd) => (
+                    <button
+                      key={kd.value || 'all-kids'}
+                      type="button"
+                      onClick={() => {
+                        setDemographicFilter(kd.value);
+                        setCatFilter('');
+                        setSizeFilter('');
+                        setPage(1);
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                        demographicFilter === kd.value ? 'bg-[#2864DC] text-white font-semibold' : 'text-[#718096] hover:text-[#2864DC]'
+                      }`}
+                    >
+                      {kd.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Clean Searchable Category + Attribute Filters (No 35-chip wall!) */}
+            <div className="flex flex-wrap items-center gap-2 mb-4 pb-3 border-b border-[#F1F5F9]">
+              {/* One Searchable Category Dropdown */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setCategoryMenuOpen((v) => !v)}
+                  className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] hover:bg-[#EFF6FF] border border-[#E2E8F0] rounded-lg text-[#172033] inline-flex items-center gap-2 cursor-pointer min-w-[180px] justify-between"
+                >
+                  <span className="truncate">{selectedGroup ? selectedGroup.label : 'All Categories'}</span>
+                  <span className="text-[10px] text-[#64748B]">▾</span>
+                </button>
+                {categoryMenuOpen && (
+                  <div className="absolute left-0 top-9 z-30 w-64 bg-white border border-[#E2E8F0] rounded-xl shadow-lg p-2 space-y-1.5">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        autoFocus
+                        value={categorySearch}
+                        onChange={(e) => setCategorySearch(e.target.value)}
+                        placeholder="Search categories..."
+                        className="w-full h-7 pl-7 pr-2 text-[11.5px] rounded-md border border-[#E2E8F0] bg-[#F8FAFC] focus:outline-none focus:border-[#2563EB]"
+                      />
+                    </div>
+                    <div className="max-h-52 overflow-y-auto divide-y divide-[#F8FAFC]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCatFilter('');
+                          setCategoryMenuOpen(false);
+                          setCategorySearch('');
+                          setPage(1);
+                        }}
+                        className={`w-full px-2.5 py-1.5 text-left text-[12px] rounded-md cursor-pointer ${
+                          !catFilter ? 'bg-[#EFF6FF] text-[#1E3A8A] font-semibold' : 'text-[#334155] hover:bg-[#F8FAFC]'
+                        }`}
+                      >
+                        All Categories
+                      </button>
+                      {visibleGroupedCats.map((g) => {
+                        const val = g.ids.join(',');
+                        const active = catFilter === val;
+                        return (
+                          <button
+                            key={g.key}
+                            type="button"
+                            onClick={() => {
+                              setCatFilter(val);
+                              setCategoryMenuOpen(false);
+                              setCategorySearch('');
+                              setPage(1);
+                            }}
+                            className={`w-full px-2.5 py-1.5 text-left text-[12px] rounded-md flex items-center justify-between gap-2 cursor-pointer ${
+                              active ? 'bg-[#EFF6FF] text-[#1E3A8A] font-semibold' : 'text-[#334155] hover:bg-[#F8FAFC]'
+                            }`}
+                          >
+                            <span className="truncate">{g.label}</span>
+                            <span className="text-[11px] font-mono text-[#64748B] shrink-0">({g.productCount})</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <select
+                aria-label="Filter by subcategory"
+                value={subcatFilter}
+                onChange={(e) => { setSubcatFilter(e.target.value); setPage(1); }}
+                className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
+              >
+                <option value="">All Subcategories</option>
+                {(attrOptions.subcategories || []).map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+
+              <div className="inline-flex items-center gap-1.5 h-8 px-2 bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg">
+                {colorFilter && (
+                  <span
+                    className="w-3 h-3 rounded-full border shrink-0"
+                    style={{
+                      backgroundColor: getColourSwatch(colorFilter).hex,
+                      borderColor: getColourSwatch(colorFilter).border || 'rgba(15,23,42,0.2)',
+                    }}
+                  />
+                )}
+                <select
+                  aria-label="Filter by colour"
+                  value={colorFilter}
+                  onChange={(e) => { setColorFilter(e.target.value); setPage(1); }}
+                  className="bg-transparent text-[12px] font-medium text-[#172033] focus:outline-none"
+                >
+                  <option value="">All Colours</option>
+                  {(attrOptions.colors || []).map((col) => (
+                    <option key={col} value={col}>{col}</option>
+                  ))}
+                </select>
+              </div>
+
+              <select
+                aria-label="Filter by size"
+                value={sizeFilter}
+                onChange={(e) => { setSizeFilter(e.target.value); setPage(1); }}
+                className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
+              >
+                <option value="">All Sizes</option>
+                {(activeSizeDept ? getDepartmentSizes(activeSizeDept) : (attrOptions.sizes || [])).map((sz) => (
+                  <option key={sz} value={sz}>{sz}</option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by fabric"
+                value={fabricFilter}
+                onChange={(e) => { setFabricFilter(e.target.value); setPage(1); }}
+                className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033] max-w-[175px]"
+              >
+                <option value="">All Fabrics</option>
+                {(attrOptions.fabrics || []).map((f) => (
+                  <option key={f} value={f}>{f}</option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by price range"
+                value={priceRange}
+                onChange={(e) => { setPriceRange(e.target.value); setPage(1); }}
+                className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
+              >
+                {PRICE_RANGE_OPTIONS.map((p) => (
+                  <option key={p.key || 'all'} value={p.key}>{p.label}</option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by RFID status"
+                value={rfidFilter}
+                onChange={(e) => { setRfidFilter(e.target.value); setPage(1); }}
+                className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
+              >
+                <option value="">All RFID Status</option>
+                <option value="assigned">RFID Assigned</option>
+                <option value="unassigned">RFID Unassigned</option>
+              </select>
+
+              {(catFilter || subcatFilter || colorFilter || sizeFilter || fabricFilter || priceRange || rfidFilter || demographicFilter || search) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDemographicFilter('');
+                    setCatFilter('');
+                    setCategorySearch('');
+                    setSubcatFilter('');
+                    setColorFilter('');
+                    setSizeFilter('');
+                    setFabricFilter('');
+                    setPriceRange('');
+                    setStockFilter('');
+                    setRfidFilter('');
+                    setSearch('');
+                    setPage(1);
+                  }}
+                  className="inline-flex items-center gap-1 h-8 px-2.5 text-[12px] font-medium text-[#2563EB] hover:bg-[#EFF6FF] rounded-lg cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Reset
+                </button>
+              )}
             </div>
-          ) : (
-            <DataTable
-              searchValue={search}
-              onSearchChange={setSearch}
-              searchPlaceholder="Search product name, SKU, RFID tag EPC, brand, or colour..."
-              rows={dresses}
-              onRowClick={(d) => openDressHistory(d.id)}
-              columns={[
-                { key: 'id', label: 'ID', defaultHidden: true, render: (d) => <span className="font-mono text-[12px]">#{d.id}</span> },
-                {
-                  key: 'name',
-                  label: 'Product',
-                  sortable: true,
-                  render: (d) => {
+
+            {loading ? <LoadingState message="Loading StyleHub catalogue..." /> : viewMode === 'grid' ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {dresses.map((d) => {
                     const safeImg = resolveSafeProductImage(d);
+                    const stBadge = STOCK_BADGE[d.stock_status] || STOCK_BADGE.in_stock;
+                    const swatch = getColourSwatch(d.color || d.dress_color);
+                    const mainDept = getMainDepartment(d.department);
+                    const demoLabel = mainDept === 'kids' && d.demographic ? ` · ${DEPARTMENT_SHORT_LABELS[d.demographic] || d.demographic}` : '';
                     return (
-                      <div className="flex items-center gap-3">
-                        {safeImg ? (
-                          <img src={safeImg} alt={d.name} className="w-11 h-11 rounded-lg object-contain border border-[#E2E8F0] bg-white p-0.5 shrink-0" />
-                        ) : (
-                          <div className="w-11 h-11 rounded-lg bg-[#EFF6FF] text-[#2563EB] flex items-center justify-center shrink-0">
-                            <Shirt className="w-5 h-5" />
+                      <div
+                        key={d.id}
+                        onClick={() => openDressHistory(d.id)}
+                        className="rounded-xl border border-[#E2E8F0] bg-white hover:border-[#2563EB]/60 hover:shadow-sm transition-all overflow-hidden flex flex-col cursor-pointer"
+                      >
+                        <div className="relative aspect-[4/3] bg-white border-b border-[#F1F5F9] p-3 flex items-center justify-center">
+                          {safeImg ? (
+                            <img src={safeImg} alt={d.name} className="w-full h-full object-contain" />
+                          ) : (
+                            <Shirt className="w-10 h-10 text-[#94A3B8]" />
+                          )}
+                          <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-[#EFF6FF] border-[#BFDBFE] text-[#1E3A8A]">
+                            {DEPARTMENT_LABELS[mainDept] || mainDept}{demoLabel}
+                          </span>
+                          <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full text-[10px] font-mono border bg-white/95 border-[#E2E8F0] text-[#475569]">
+                            {d.tag_count > 0 ? `${d.tag_count} EPC` : 'Unassigned'}
+                          </span>
+                        </div>
+                        <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
+                          <div>
+                            <div className="flex items-center justify-between gap-1 mb-1">
+                              <span className="font-mono text-[11px] text-[#64748B]">{d.sku}</span>
+                              <StatusBadge status={stBadge.status} label={stBadge.label} />
+                            </div>
+                            <div className="text-[13px] font-semibold text-[#172033] line-clamp-2">{d.name}</div>
+                            <div className="text-[11px] text-[#64748B] mt-1 flex flex-wrap items-center gap-1.5">
+                              <span>{d.category_name || '-'}</span>
+                              <span>·</span>
+                              <span className="font-medium text-[#334155]">{d.size || d.dress_size || '-'}</span>
+                              <span>·</span>
+                              <span className="inline-flex items-center gap-1">
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full border shrink-0"
+                                  style={{ backgroundColor: swatch.hex, borderColor: swatch.border || 'rgba(15,23,42,0.18)' }}
+                                />
+                                {d.color || d.dress_color || '-'}
+                              </span>
+                            </div>
                           </div>
-                        )}
-                        <div>
-                          <span className="font-medium text-[#172033] block">{d.name}</span>
-                          <span className="text-[11px] font-mono text-[#64748B]">{d.sku}</span>
+                          <div className="pt-2 border-t border-[#F1F5F9] flex items-center justify-between text-[12px]">
+                            <strong className="text-[#1E3A8A]">{formatInrPrice(d)}</strong>
+                            <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                aria-label="Edit product"
+                                onClick={() => openEditProduct(d)}
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button variant="ghost" size="icon" aria-label="Archive product" onClick={() => setConfirmArchiveDress(d)}>
+                                <Trash2 className="w-3.5 h-3.5 text-[#DC2626]" />
+                              </Button>
+                            </div>
+                          </div>
                         </div>
                       </div>
                     );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <DataTable
+                searchValue={search}
+                onSearchChange={(val) => { setSearch(val); setPage(1); }}
+                searchPlaceholder="Search product name, SKU, RFID tag EPC, brand, or colour..."
+                rows={dresses}
+                onRowClick={(d) => openDressHistory(d.id)}
+                columns={[
+                  { key: 'id', label: 'ID', defaultHidden: true, render: (d) => <span className="font-mono text-[12px]">#{d.id}</span> },
+                  {
+                    key: 'name',
+                    label: 'Product',
+                    sortable: true,
+                    render: (d) => {
+                      const safeImg = resolveSafeProductImage(d);
+                      return (
+                        <div className="flex items-center gap-3">
+                          {safeImg ? (
+                            <img src={safeImg} alt={d.name} className="w-10 h-10 rounded-lg object-contain border border-[#E2E8F0] bg-white p-0.5 shrink-0" />
+                          ) : (
+                            <div className="w-10 h-10 rounded-lg bg-[#EFF6FF] text-[#1E3A8A] flex items-center justify-center shrink-0">
+                              <Shirt className="w-5 h-5" />
+                            </div>
+                          )}
+                          <div>
+                            <span className="font-medium text-[#172033] block">{d.name}</span>
+                            <span className="text-[11px] font-mono text-[#64748B]">{d.sku}</span>
+                          </div>
+                        </div>
+                      );
+                    },
                   },
-                },
-                {
-                  key: 'department',
-                  label: 'Department',
-                  sortable: true,
-                  render: (d) => (
-                    <StatusBadge
-                      status={d.department === 'men' ? 'info' : 'success'}
-                      label={d.department === 'men' ? "Men's Wear" : "Women's Wear"}
-                    />
-                  ),
-                },
-                { key: 'category_name', label: 'Category', sortable: true, render: (d) => d.category_name || '-' },
-                { key: 'subcategory', label: 'Subcategory', defaultHidden: true, render: (d) => d.subcategory || d.dress_type || '-' },
-                { key: 'brand', label: 'Brand', defaultHidden: true, render: (d) => d.brand || '-' },
-                { key: 'size', label: 'Size', sortable: true, render: (d) => (d.size || d.dress_size) ? <StatusBadge status="info" label={d.size || d.dress_size} /> : '-' },
-                { key: 'color', label: 'Colour', sortable: true, render: (d) => d.color || d.dress_color || '-' },
-                { key: 'tag_epcs', label: 'RFID Tag ID', render: (d) => <span className="font-mono text-[11px]">{d.tag_epcs || 'Unassigned'}</span> },
-                { key: 'store_name', label: 'Store & Zone', render: (d) => <span className="text-[12px] text-[#64748B]">{d.store_name || '-'} / {d.default_zone_name || '-'}</span> },
-                { key: 'total_sessions', label: 'Interactions', align: 'right', sortable: true, render: (d) => <span className="font-semibold text-[#2563EB]">{d.total_sessions ?? 0}</span> },
-                { key: 'avg_duration_sec', label: 'Avg Duration', align: 'right', sortable: true, render: (d) => `${d.avg_duration_sec ?? 0}s` },
-                { key: 'unit_price', label: 'Price', align: 'right', sortable: true, defaultHidden: true, render: (d) => `$${Number(d.unit_price).toFixed(2)}` },
-                {
-                  key: 'stock_status',
-                  label: 'Stock',
-                  render: (d) => {
-                    const b = STOCK_BADGE[d.stock_status] || STOCK_BADGE.in_stock;
-                    return <StatusBadge status={b.status} label={b.label} />;
-                  },
-                },
-                {
-                  key: 'actions',
-                  label: 'Actions',
-                  render: (d) => (
-                    <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                      <label className="w-8 h-8 rounded-lg hover:bg-[#EFF6FF] text-[#64748B] hover:text-[#2563EB] cursor-pointer flex items-center justify-center transition-colors" title="Upload product image">
-                        <Upload className="w-4 h-4" />
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          className="hidden"
-                          onChange={(e) => uploadDressImage(d.id, e.target.files?.[0])}
+                  {
+                    key: 'department',
+                    label: 'Department',
+                    sortable: true,
+                    render: (d) => {
+                      const mainDept = getMainDepartment(d.department);
+                      const demoSub = mainDept === 'kids' && d.demographic ? ` · ${DEPARTMENT_SHORT_LABELS[d.demographic] || d.demographic}` : '';
+                      return (
+                        <StatusBadge
+                          status={mainDept === 'men' ? 'info' : mainDept === 'women' ? 'success' : 'warning'}
+                          label={`${DEPARTMENT_LABELS[mainDept] || mainDept}${demoSub}`}
                         />
-                      </label>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        aria-label="Edit product"
-                        onClick={() => {
-                          setEditingDress(d);
-                          setDressForm({
-                            sku: d.sku,
-                            name: d.name,
-                            department: d.department || 'women',
-                            category_id: d.category_id ? String(d.category_id) : '',
-                            subcategory: d.subcategory || d.dress_type || '',
-                            brand: d.brand || 'RetailPulse Atelier',
-                            material: d.material || '',
-                            available_sizes: d.available_sizes || d.size || d.dress_size || 'S, M, L',
-                            size: d.size || d.dress_size || 'M',
-                            color: d.color || d.dress_color || 'Midnight Navy',
-                            stock_status: d.stock_status || 'in_stock',
-                            store_id: d.store_id ? String(d.store_id) : '',
-                            default_zone_id: d.default_zone_id ? String(d.default_zone_id) : '',
-                            unit_price: d.unit_price,
-                            tag_epc: '',
-                            is_active: Boolean(d.is_active),
-                            description: d.description || '',
-                          });
-                          setDressModal(true);
-                        }}
-                      >
-                        <Edit3 className="w-4 h-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        aria-label="Archive product"
-                        onClick={() => setConfirmArchiveDress(d)}
-                      >
-                        <Trash2 className="w-4 h-4 text-[#DC2626]" />
-                      </Button>
-                    </div>
-                  ),
-                },
-              ]}
-            />
-          )}
-        </Card>
-      )}
+                      );
+                    },
+                  },
+                  { key: 'category_name', label: 'Category', sortable: true, render: (d) => d.category_name || '-' },
+                  { key: 'size', label: 'Size', sortable: true, render: (d) => (d.size || d.dress_size) ? <StatusBadge status="info" label={d.size || d.dress_size} /> : '-' },
+                  {
+                    key: 'color',
+                    label: 'Colour',
+                    sortable: true,
+                    render: (d) => {
+                      const col = d.color || d.dress_color;
+                      if (!col) return '-';
+                      const sw = getColourSwatch(col);
+                      return (
+                        <span className="inline-flex items-center gap-1.5 text-[12px] text-[#172033]">
+                          <span
+                            className="w-3 h-3 rounded-full border shrink-0"
+                            style={{ backgroundColor: sw.hex, borderColor: sw.border || 'rgba(15,23,42,0.18)' }}
+                          />
+                          <span>{col}</span>
+                        </span>
+                      );
+                    },
+                  },
+                  {
+                    key: 'effective_price_inr',
+                    label: 'Price',
+                    align: 'right',
+                    sortable: true,
+                    render: (d) => <span className="font-semibold text-[#1E3A8A] tabular-nums">{formatInrPrice(d)}</span>,
+                  },
+                  {
+                    key: 'tag_epcs',
+                    label: 'RFID Status',
+                    render: (d) => (
+                      <StatusBadge
+                        status={d.tag_count > 0 ? 'online' : 'neutral'}
+                        label={d.tag_count > 0 ? `${d.tag_count} EPC${d.tag_count > 1 ? 's' : ''}` : 'Unassigned'}
+                      />
+                    ),
+                  },
+                  {
+                    key: 'actions',
+                    label: 'Actions',
+                    render: (d) => (
+                      <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <label className="w-8 h-8 rounded-lg hover:bg-[#EFF6FF] text-[#64748B] hover:text-[#2563EB] cursor-pointer flex items-center justify-center transition-colors" title="Upload product image">
+                          <Upload className="w-4 h-4" />
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="hidden"
+                            onChange={(e) => uploadDressImage(d.id, e.target.files?.[0])}
+                          />
+                        </label>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label="Edit product"
+                          onClick={() => openEditProduct(d)}
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label="Archive product"
+                          onClick={() => setConfirmArchiveDress(d)}
+                        >
+                          <Trash2 className="w-4 h-4 text-[#DC2626]" />
+                        </Button>
+                      </div>
+                    ),
+                  },
+                ]}
+              />
+            )}
+
+            {/* Pagination Footer */}
+            {!loading && catalogMeta.total > 0 && (
+              <div className="mt-4 pt-3 border-t border-[#F1F5F9] flex flex-wrap items-center justify-between gap-3 text-[12px] text-[#64748B]">
+                <span>
+                  Showing <strong className="text-[#172033]">{(catalogMeta.page - 1) * CATALOG_PAGE_SIZE + 1}</strong>
+                  {' – '}
+                  <strong className="text-[#172033]">{Math.min(catalogMeta.page * CATALOG_PAGE_SIZE, catalogMeta.total)}</strong>
+                  {' of '}
+                  <strong className="text-[#172033]">{catalogMeta.total.toLocaleString()}</strong> styles
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={ChevronLeft}
+                    disabled={catalogMeta.page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    Previous
+                  </Button>
+                  <span className="px-2 font-medium text-[#172033] tabular-nums">
+                    Page {catalogMeta.page} of {catalogMeta.totalPages}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={ChevronRight}
+                    disabled={catalogMeta.page >= catalogMeta.totalPages}
+                    onClick={() => setPage((p) => Math.min(catalogMeta.totalPages, p + 1))}
+                  >
+                    Next
+                  </Button>
+                </div>
+              </div>
+            )}
+          </Card>
+        </div>
+        );
+      })()}
 
       {mode === 'audit-logs' && (
         <Card>
@@ -1157,122 +1524,22 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
         )
       )}
 
-      {mode === 'simulation' && (
-        loading ? <LoadingState message="Loading simulation telemetry..." /> : dqData && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <KpiCard title="Simulated Events" value={dqData.eventStats.simulated_events || 0} icon={Zap} />
-              <KpiCard title="Live Hardware Events" value={dqData.eventStats.live_events || 0} icon={Activity} />
-              <KpiCard title="Simulated Sessions" value={dqData.sessionStats.simulated_sessions || 0} icon={Shirt} />
-              <KpiCard title="Live Hardware Sessions" value={dqData.sessionStats.live_sessions || 0} icon={Database} />
-            </div>
+      {mode === 'simulation' && <SimulationStudioPanel />}
 
-            <Card title="Fashion Telemetry Simulation Controls" subtitle="Simulated events are tagged is_simulated=1 across Men's & Women's SKUs and kept separate from physical hardware reads">
-              <div className="flex flex-wrap items-end justify-between gap-4">
-                <div className="flex items-end gap-3">
-                  <FormField label="Events per Batch" htmlFor="sim-count">
-                    <select id="sim-count" value={simCount} onChange={(e) => setSimCount(e.target.value)} className={INPUT_CLASS}>
-                      <option value={5}>5 Fashion Events</option>
-                      <option value={10}>10 Fashion Events</option>
-                      <option value={25}>25 Fashion Events</option>
-                    </select>
-                  </FormField>
-                  <Button icon={Zap} loading={simBusy} onClick={runSimulationBatch}>
-                    Generate Fashion Telemetry
-                  </Button>
-                </div>
-
-                <Button variant="destructive" icon={Trash2} onClick={() => setConfirmClearSim(true)}>
-                  Clear All Simulated Data
-                </Button>
-              </div>
-            </Card>
-          </div>
-        )
-      )}
-
-      {/* Product Interaction History Drawer */}
-      <Drawer
-        open={Boolean(dressDetail)}
-        onClose={() => setDressDetail(null)}
-        title={dressDetail?.product?.name || 'Product Details'}
-        subtitle={dressDetail?.product ? `${dressDetail.product.sku} • ${dressDetail.product.department === 'men' ? "Men's Wear" : "Women's Wear"} • ${dressDetail.product.category_name || dressDetail.product.subcategory || 'Fashion'}` : ''}
-      >
-        {dressDetail && (
-          <div className="space-y-6 text-[13px]">
-            <div className="flex items-center gap-4 p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0]">
-              {resolveSafeProductImage(dressDetail.product) ? (
-                <img
-                  src={resolveSafeProductImage(dressDetail.product)}
-                  alt={dressDetail.product.name}
-                  className="w-24 h-24 rounded-xl object-contain border border-[#E2E8F0] bg-white p-1 shrink-0"
-                />
-              ) : (
-                <div className="w-24 h-24 rounded-xl bg-[#EFF6FF] text-[#2563EB] flex items-center justify-center shrink-0">
-                  <Shirt className="w-8 h-8" />
-                </div>
-              )}
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="text-[15px] font-semibold text-[#172033]">{dressDetail.product.name}</div>
-                <div className="text-[12px] text-[#64748B]">{dressDetail.product.description || 'Fashion SKU'}</div>
-                <label className="inline-flex items-center gap-1.5 mt-1.5 px-2.5 py-1 rounded-lg bg-white border border-[#E2E8F0] hover:border-[#2563EB] text-[12px] font-medium text-[#2563EB] cursor-pointer transition-colors">
-                  <Upload className="w-3.5 h-3.5" /> Replace Product Photo
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    className="hidden"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) return;
-                      await uploadDressImage(dressDetail.product.id, file);
-                      await openDressHistory(dressDetail.product.id);
-                    }}
-                  />
-                </label>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              {[
-                ['Department', dressDetail.product.department === 'men' ? "Men's Wear" : "Women's Wear"],
-                ['Category / Style', `${dressDetail.product.category_name || '-'} / ${dressDetail.product.subcategory || '-'}`],
-                ['Brand / Material', `${dressDetail.product.brand || '-'} / ${dressDetail.product.material || '-'}`],
-                ['Size / Colour', `${dressDetail.product.size || dressDetail.product.dress_size || '-'} / ${dressDetail.product.color || dressDetail.product.dress_color || '-'}`],
-                ['Available Sizes', dressDetail.product.available_sizes || '-'],
-                ['Price & Stock', `$${Number(dressDetail.product.unit_price || 0).toFixed(2)} (${(STOCK_BADGE[dressDetail.product.stock_status]?.label) || 'In Stock'})`],
-                ['Store & Zone', `${dressDetail.product.store_name || '-'} / ${dressDetail.product.default_zone_name || '-'}`],
-              ].map(([k, v]) => (
-                <div key={k} className="p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0]">
-                  <span className="text-[11px] text-[#64748B] block">{k}</span>
-                  <span className="font-medium text-[#172033]">{v}</span>
-                </div>
-              ))}
-            </div>
-            <div>
-              <h4 className="text-[13px] font-semibold text-[#172033] mb-2">Interaction History</h4>
-              <TrendLineChart
-                labels={dressDetail.history.map((h) => h.date)}
-                yLabel="Product Sessions"
-                height={200}
-                datasets={[{ label: 'Sessions', data: dressDetail.history.map((h) => h.sessions), color: '#16A34A', fill: true }]}
-              />
-            </div>
-            <div>
-              <h4 className="text-[13px] font-semibold text-[#172033] mb-2">Assigned RFID Tags ({dressDetail.tags.length})</h4>
-              <div className="flex flex-wrap gap-2">
-                {dressDetail.tags.map((t) => <StatusBadge key={t.id} status={t.status} label={t.epc} />)}
-              </div>
-            </div>
-          </div>
-        )}
-      </Drawer>
+      {/* Unified Product Details Drawer */}
+      <DressDetailDrawer
+        productId={selectedProductId}
+        onClose={() => setSelectedProductId(null)}
+        allowImageUpload
+        onImageUploaded={loadData}
+      />
 
       {/* Add/Edit Product Modal */}
       <Modal
         open={dressModal}
         onClose={() => setDressModal(false)}
         title={editingDress ? 'Edit Fashion Product' : 'Add Fashion Product'}
-        subtitle="Select Department (Men's Wear or Women's Wear), Category, Subcategory, Attributes, and Store Placement."
+        subtitle="Select Department (Men, Women, Boys, Girls, Baby), Category, Size Range, Colour Swatch, and INR Pricing."
         maxWidth="max-w-2xl"
       >
         <form onSubmit={saveDress} className="space-y-4">
@@ -1284,17 +1551,24 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                 onChange={(e) => {
                   const nextDept = e.target.value;
                   const firstCat = (categoriesList.length ? categoriesList : catalog.categories || []).find((c) => c.department === nextDept);
+                  const nextSizes = getDepartmentSizes(nextDept);
                   setDressForm({
                     ...dressForm,
                     department: nextDept,
                     category_id: firstCat?.id ? String(firstCat.id) : '',
                     subcategory: firstCat?.name || '',
+                    garment_type: firstCat?.name || '',
+                    size: nextSizes.includes(dressForm.size) ? dressForm.size : (nextSizes[Math.min(2, nextSizes.length - 1)] || nextSizes[0]),
+                    available_sizes: nextSizes.join(', '),
                   });
                 }}
                 className={INPUT_CLASS}
               >
                 <option value="men">Men&apos;s Wear</option>
                 <option value="women">Women&apos;s Wear</option>
+                <option value="boys">Boys&apos; Wear</option>
+                <option value="girls">Girls&apos; Wear</option>
+                <option value="baby">Baby Wear</option>
               </select>
             </FormField>
             <FormField label="Category" htmlFor="pr-cat" required>
@@ -1306,7 +1580,8 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                   setDressForm({
                     ...dressForm,
                     category_id: e.target.value,
-                    subcategory: dressForm.subcategory || chosen?.name || '',
+                    subcategory: chosen?.name || dressForm.subcategory || '',
+                    garment_type: chosen?.name || dressForm.garment_type || '',
                   });
                 }}
                 className={INPUT_CLASS}
@@ -1315,8 +1590,8 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                 {deptCatsForForm.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </FormField>
-            <FormField label="Subcategory / Style" htmlFor="pr-sub">
-              <input id="pr-sub" placeholder="e.g., Oxford Shirt / Midi Dress" value={dressForm.subcategory} onChange={(e) => setDressForm({ ...dressForm, subcategory: e.target.value })} className={INPUT_CLASS} />
+            <FormField label="Subcategory" htmlFor="pr-sub">
+              <input id="pr-sub" placeholder="e.g., Casual shirts / Kurtis" value={dressForm.garment_type || dressForm.subcategory} onChange={(e) => setDressForm({ ...dressForm, garment_type: e.target.value, subcategory: e.target.value })} className={INPUT_CLASS} />
             </FormField>
           </div>
 
@@ -1324,8 +1599,24 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
             <FormField label="SKU" htmlFor="pr-sku" required>
               <input id="pr-sku" required disabled={Boolean(editingDress)} placeholder="MEN-SHT-315" value={dressForm.sku} onChange={(e) => setDressForm({ ...dressForm, sku: e.target.value })} className={`${INPUT_CLASS} font-mono`} />
             </FormField>
-            <FormField label="Price ($)" htmlFor="pr-price" required>
-              <input id="pr-price" type="number" step="0.01" min="0" value={dressForm.unit_price} onChange={(e) => setDressForm({ ...dressForm, unit_price: e.target.value })} className={INPUT_CLASS} />
+            <FormField label="Selling Price (₹)" htmlFor="pr-price" required>
+              <input id="pr-price" type="number" step="1" min="0" value={dressForm.unit_price} onChange={(e) => setDressForm({ ...dressForm, unit_price: e.target.value })} className={INPUT_CLASS} />
+            </FormField>
+            <FormField label="MRP (₹)" htmlFor="pr-mrp">
+              <input id="pr-mrp" type="number" step="1" min="0" value={dressForm.mrp_inr ?? ''} onChange={(e) => setDressForm({ ...dressForm, mrp_inr: e.target.value })} className={INPUT_CLASS} />
+            </FormField>
+          </div>
+
+          <FormField label="Product Name" htmlFor="pr-name" required>
+            <input id="pr-name" required placeholder="e.g., Linen Mandarin Casual Shirt" value={dressForm.name} onChange={(e) => setDressForm({ ...dressForm, name: e.target.value })} className={INPUT_CLASS} />
+          </FormField>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <FormField label="Fabric" htmlFor="pr-mat">
+              <input id="pr-mat" value={dressForm.material} onChange={(e) => setDressForm({ ...dressForm, material: e.target.value })} placeholder="Combed Cotton / Silk" className={INPUT_CLASS} />
+            </FormField>
+            <FormField label="Pattern" htmlFor="pr-pat">
+              <input id="pr-pat" value={dressForm.pattern || ''} onChange={(e) => setDressForm({ ...dressForm, pattern: e.target.value })} placeholder="Solid / Checked / Printed" className={INPUT_CLASS} />
             </FormField>
             <FormField label="Stock Status" htmlFor="pr-stock">
               <select id="pr-stock" value={dressForm.stock_status} onChange={(e) => setDressForm({ ...dressForm, stock_status: e.target.value })} className={INPUT_CLASS}>
@@ -1337,46 +1628,43 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
             </FormField>
           </div>
 
-          <FormField label="Product Name" htmlFor="pr-name" required>
-            <input id="pr-name" required placeholder="e.g., Sky Oxford Tailored Dress Shirt" value={dressForm.name} onChange={(e) => setDressForm({ ...dressForm, name: e.target.value })} className={INPUT_CLASS} />
-          </FormField>
-
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <FormField label="Brand" htmlFor="pr-brand">
-              <input id="pr-brand" value={dressForm.brand} onChange={(e) => setDressForm({ ...dressForm, brand: e.target.value })} placeholder="RetailPulse Atelier" className={INPUT_CLASS} />
-            </FormField>
-            <FormField label="Material" htmlFor="pr-mat">
-              <input id="pr-mat" value={dressForm.material} onChange={(e) => setDressForm({ ...dressForm, material: e.target.value })} placeholder="Egyptian Cotton / Pure Silk" className={INPUT_CLASS} />
-            </FormField>
-            <FormField label="Available Sizes" htmlFor="pr-avail">
-              <input id="pr-avail" value={dressForm.available_sizes} onChange={(e) => setDressForm({ ...dressForm, available_sizes: e.target.value })} placeholder="S, M, L, XL" className={INPUT_CLASS} />
-            </FormField>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <FormField label="Primary Size" htmlFor="pr-size" required>
               <select id="pr-size" value={dressForm.size} onChange={(e) => setDressForm({ ...dressForm, size: e.target.value })} className={INPUT_CLASS}>
-                {FASHION_SIZES.map((s) => <option key={s} value={s}>{s}</option>)}
+                {getDepartmentSizes(dressForm.department).map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </FormField>
             <FormField label="Colour" htmlFor="pr-color" required>
-              <input id="pr-color" required value={dressForm.color} onChange={(e) => setDressForm({ ...dressForm, color: e.target.value })} placeholder="Midnight Navy" className={INPUT_CLASS} />
+              <div className="flex items-center gap-2">
+                <span
+                  className="w-5 h-5 rounded-full border shrink-0"
+                  style={{
+                    backgroundColor: getColourSwatch(dressForm.color).hex,
+                    borderColor: getColourSwatch(dressForm.color).border || 'rgba(15,23,42,0.2)',
+                  }}
+                />
+                <input id="pr-color" list="stylehub-colour-list" required value={dressForm.color} onChange={(e) => setDressForm({ ...dressForm, color: e.target.value })} placeholder="Navy" className={INPUT_CLASS} />
+                <datalist id="stylehub-colour-list">
+                  {COLOUR_PALETTE.map((c) => <option key={c.name} value={c.name} />)}
+                </datalist>
+              </div>
+            </FormField>
+            <FormField label="Available Sizes" htmlFor="pr-avail">
+              <input id="pr-avail" value={dressForm.available_sizes} onChange={(e) => setDressForm({ ...dressForm, available_sizes: e.target.value })} className={INPUT_CLASS} />
             </FormField>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <FormField label="Boutique Store" htmlFor="pr-store">
-              <select id="pr-store" value={dressForm.store_id} onChange={(e) => setDressForm({ ...dressForm, store_id: e.target.value, default_zone_id: '' })} className={INPUT_CLASS}>
-                <option value="">Select boutique...</option>
-                {catalog.stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-              </select>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <FormField label="Brand" htmlFor="pr-brand">
+              <input id="pr-brand" value={dressForm.brand} onChange={(e) => setDressForm({ ...dressForm, brand: e.target.value })} placeholder="StyleHub Studio" className={INPUT_CLASS} />
+            </FormField>
+            <FormField label="Barcode" htmlFor="pr-barcode">
+              <input id="pr-barcode" placeholder="8902026000501" value={dressForm.barcode} onChange={(e) => setDressForm({ ...dressForm, barcode: e.target.value })} className={`${INPUT_CLASS} font-mono`} />
             </FormField>
             <FormField label="Store Zone" htmlFor="pr-zone">
               <select id="pr-zone" value={dressForm.default_zone_id} onChange={(e) => setDressForm({ ...dressForm, default_zone_id: e.target.value })} className={INPUT_CLASS}>
                 <option value="">Select zone...</option>
-                {catalog.zones
-                  .filter((z) => !dressForm.store_id || String(z.store_id) === String(dressForm.store_id))
-                  .map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                {catalog.zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
               </select>
             </FormField>
           </div>
@@ -1403,6 +1691,9 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
             <select id="cat-dept" value={catForm.department} onChange={(e) => setCatForm({ ...catForm, department: e.target.value })} className={INPUT_CLASS}>
               <option value="men">Men&apos;s Wear</option>
               <option value="women">Women&apos;s Wear</option>
+              <option value="boys">Boys&apos; Wear</option>
+              <option value="girls">Girls&apos; Wear</option>
+              <option value="baby">Baby Wear</option>
             </select>
           </FormField>
           <FormField label="Category Name" htmlFor="cat-name" required>
@@ -1482,9 +1773,9 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
               </select>
             </FormField>
           </div>
-          <FormField label="Boutique Scope" htmlFor="u-store">
+          <FormField label="Store Access" htmlFor="u-store">
             <select id="u-store" value={userForm.assigned_store_id} onChange={(e) => setUserForm({ ...userForm, assigned_store_id: e.target.value })} className={INPUT_CLASS}>
-              <option value="">All Boutiques</option>
+              <option value="">StyleHub Fashion Store (Full Access)</option>
               {catalog.stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           </FormField>
@@ -1507,13 +1798,13 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
         </form>
       </Modal>
 
-      <Modal open={storeModal} onClose={() => setStoreModal(false)} title="Create Boutique">
+      <Modal open={storeModal} onClose={() => setStoreModal(false)} title="Store Settings">
         <form onSubmit={saveStore} className="space-y-4">
           <div className="grid grid-cols-2 gap-4">
             <FormField label="Code" htmlFor="st-code" required>
-              <input id="st-code" required placeholder="BTQ-03" value={storeForm.code} onChange={(e) => setStoreForm({ ...storeForm, code: e.target.value })} className={`${INPUT_CLASS} font-mono`} />
+              <input id="st-code" required placeholder="SH-STR-01" value={storeForm.code} onChange={(e) => setStoreForm({ ...storeForm, code: e.target.value })} className={`${INPUT_CLASS} font-mono`} />
             </FormField>
-            <FormField label="Boutique Name" htmlFor="st-name" required>
+            <FormField label="Store Name" htmlFor="st-name" required>
               <input id="st-name" required value={storeForm.name} onChange={(e) => setStoreForm({ ...storeForm, name: e.target.value })} className={INPUT_CLASS} />
             </FormField>
           </div>
@@ -1522,17 +1813,21 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
           </FormField>
           <div className="flex justify-end gap-2 pt-2 border-t border-[#F1F5F9]">
             <Button variant="secondary" onClick={() => setStoreModal(false)}>Cancel</Button>
-            <Button type="submit">Create Boutique</Button>
+            <Button type="submit">Save Store</Button>
           </div>
         </form>
       </Modal>
 
       <Modal open={zoneModal} onClose={() => setZoneModal(false)} title="Create Store Zone">
         <form onSubmit={saveZone} className="space-y-4">
-          <FormField label="Boutique" htmlFor="zn-store" required>
-            <select id="zn-store" required value={zoneForm.store_id} onChange={(e) => setZoneForm({ ...zoneForm, store_id: e.target.value })} className={INPUT_CLASS}>
-              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
+          <FormField label="Store" htmlFor="zn-store">
+            <input
+              id="zn-store"
+              type="text"
+              readOnly
+              value={stores[0]?.name || catalog.stores[0]?.name || 'StyleHub Fashion Store'}
+              className={`${INPUT_CLASS} bg-[#F8FAFC] text-[#475569]`}
+            />
           </FormField>
           <div className="grid grid-cols-2 gap-4">
             <FormField label="Zone Code" htmlFor="zn-code" required>

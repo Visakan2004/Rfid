@@ -11,6 +11,9 @@ export function getSessionizationRules(db) {
       'short_session_max_sec',
       'medium_session_max_sec',
       'zone_transition_window_sec',
+      'signal_loss_threshold_sec',
+      'return_rule_threshold_sec',
+      'min_qualified_duration_sec',
       'session_rule_version'
     )
   `).all();
@@ -22,7 +25,10 @@ export function getSessionizationRules(db) {
     shortMaxSec: Math.max(1, Number(map.short_session_max_sec || 15)),
     mediumMaxSec: Math.max(5, Number(map.medium_session_max_sec || 60)),
     zoneTransitionWindowSec: Math.max(10, Number(map.zone_transition_window_sec || 300)),
-    ruleVersion: String(map.session_rule_version || 'v1'),
+    signalLossThresholdSec: Math.max(15, Number(map.signal_loss_threshold_sec || 90)),
+    returnRuleThresholdSec: Math.max(15, Number(map.return_rule_threshold_sec || 120)),
+    minQualifiedDurationSec: Math.max(0, Number(map.min_qualified_duration_sec || 2)),
+    ruleVersion: String(map.session_rule_version || 'v2'),
   };
 }
 
@@ -30,6 +36,110 @@ export function classifyDuration(durationSec, rules) {
   if (durationSec <= rules.shortMaxSec) return 'short';
   if (durationSec <= rules.mediumMaxSec) return 'medium';
   return 'long';
+}
+
+/**
+ * Determine evidence-based outcome for a session:
+ * - SOLD: Only if confirmed by a POS transaction in the same pipeline.
+ * - RETURNED: If garment moved from fitting_room/checkout back to a display/promotional zone
+ *             within or after returnRuleThresholdSec, OR followed a prior fitting_room session.
+ * - TRIED: If session occurred in a fitting room zone (Z03/Z04 or zone_type = 'fitting_room').
+ * - UNCLASSIFIED: Insufficient evidence for SOLD, TRIED, or RETURNED.
+ */
+export function evaluateSessionOutcome(db, sessionRow, rules) {
+  const pipeline = sessionRow.pipeline || (sessionRow.is_simulated ? 'synthetic' : 'physical');
+  const firstMs = new Date(sessionRow.first_detected_at).getTime();
+  const lastMs = new Date(sessionRow.last_detected_at).getTime();
+
+  // 1. POS Sale Confirmation check (same tag, same pipeline, within billing window)
+  const windowStart = new Date(firstMs - 60 * 1000).toISOString();
+  const windowEnd = new Date(lastMs + 1800 * 1000).toISOString();
+  const posMatch = db.prepare(`
+    SELECT id, transaction_ref, purchased_at
+    FROM pos_transactions
+    WHERE rfid_tag_id = ?
+      AND pipeline = ?
+      AND purchased_at >= ?
+      AND purchased_at <= ?
+    ORDER BY purchased_at ASC
+    LIMIT 1
+  `).get(sessionRow.rfid_tag_id, pipeline, windowStart, windowEnd);
+
+  if (posMatch) {
+    return {
+      outcome: 'SOLD',
+      outcomeReason: `POS sale confirmation (${posMatch.transaction_ref})`,
+      posTransactionId: posMatch.id,
+    };
+  }
+
+  // Inspect zone types for current and previous zone
+  const zoneInfo = sessionRow.store_zone_id
+    ? db.prepare('SELECT id, code, name, zone_type FROM store_zones WHERE id = ?').get(sessionRow.store_zone_id)
+    : null;
+  const prevZoneInfo = sessionRow.previous_zone_id
+    ? db.prepare('SELECT id, code, name, zone_type FROM store_zones WHERE id = ?').get(sessionRow.previous_zone_id)
+    : null;
+
+  // 2. Return-to-rack rule: transition from fitting_room or checkout back to display/promotional
+  const isDisplayLike = zoneInfo && ['display', 'promotional', 'aisle'].includes(zoneInfo.zone_type);
+  const cameFromFittingOrBilling =
+    prevZoneInfo && ['fitting_room', 'checkout'].includes(prevZoneInfo.zone_type);
+
+  if (isDisplayLike && cameFromFittingOrBilling) {
+    return {
+      outcome: 'RETURNED',
+      outcomeReason: `Returned from ${prevZoneInfo.name} to ${zoneInfo.name}`,
+      posTransactionId: null,
+    };
+  }
+
+  // Also check recent prior session for same tag within return window (e.g. fitting room -> return to rack)
+  if (isDisplayLike) {
+    const returnLookbackIso = new Date(firstMs - Math.max(rules.returnRuleThresholdSec, 900) * 1000).toISOString();
+    const priorFitting = db.prepare(`
+      SELECT s.id, z.zone_type, z.name AS zone_name, s.last_detected_at
+      FROM interaction_sessions s
+      JOIN store_zones z ON z.id = s.store_zone_id
+      WHERE s.rfid_tag_id = ?
+        AND s.pipeline = ?
+        AND s.id != ?
+        AND s.last_detected_at >= ?
+        AND s.last_detected_at <= ?
+        AND z.zone_type IN ('fitting_room', 'checkout')
+      ORDER BY s.last_detected_at DESC
+      LIMIT 1
+    `).get(sessionRow.rfid_tag_id, pipeline, sessionRow.id || 0, returnLookbackIso, sessionRow.first_detected_at);
+
+    if (priorFitting) {
+      const gapSec = (firstMs - new Date(priorFitting.last_detected_at).getTime()) / 1000;
+      if (gapSec >= 0 && gapSec <= Math.max(rules.returnRuleThresholdSec * 4, 900)) {
+        return {
+          outcome: 'RETURNED',
+          outcomeReason: `Returned to ${zoneInfo.name} ${Math.round(gapSec)}s after ${priorFitting.zone_name}`,
+          posTransactionId: null,
+        };
+      }
+    }
+  }
+
+  // 3. Fitting-room detection evidence -> TRIED
+  if (zoneInfo?.zone_type === 'fitting_room') {
+    return {
+      outcome: 'TRIED',
+      outcomeReason: `Detected in fitting room zone (${zoneInfo.name})`,
+      posTransactionId: null,
+    };
+  }
+
+  // 4. Default when evidence does not confirm SOLD, TRIED, or RETURNED
+  return {
+    outcome: 'UNCLASSIFIED',
+    outcomeReason: zoneInfo
+      ? `Display/zone activity in ${zoneInfo.name} without fitting-room or POS confirmation`
+      : 'Insufficient zone or POS evidence',
+    posTransactionId: null,
+  };
 }
 
 export function processEventIntoSession(db, event, rulesOverride = null) {
@@ -43,13 +153,22 @@ export function processEventIntoSession(db, event, rulesOverride = null) {
     return { action: 'skipped', reason: 'invalid_timestamp' };
   }
 
+  const pipeline = event.pipeline || (event.is_simulated ? 'synthetic' : 'physical');
+
+  // Recover any open inferred/confirmed signal-loss record for this tag in the same pipeline
+  db.prepare(`
+    UPDATE signal_loss_events
+    SET status = 'recovered'
+    WHERE rfid_tag_id = ? AND pipeline = ? AND status IN ('inferred', 'confirmed')
+  `).run(event.rfid_tag_id, pipeline);
+
   const latest = db.prepare(`
     SELECT *
     FROM interaction_sessions
-    WHERE rfid_tag_id = ?
+    WHERE rfid_tag_id = ? AND pipeline = ?
     ORDER BY last_detected_at DESC, id DESC
     LIMIT 1
-  `).get(event.rfid_tag_id);
+  `).get(event.rfid_tag_id, pipeline);
 
   if (latest) {
     const latestLastMs = new Date(latest.last_detected_at).getTime();
@@ -63,7 +182,7 @@ export function processEventIntoSession(db, event, rulesOverride = null) {
       gapSec >= 0 &&
       gapSec <= rules.duplicateWindowSec
     ) {
-      db.prepare(`UPDATE rfid_events SET status = 'duplicate' WHERE id = ?`).run(event.id);
+      db.prepare(`UPDATE rfid_events SET status = 'duplicate', event_type = 'duplicate' WHERE id = ?`).run(event.id);
       return { action: 'deduplicated', sessionId: latest.id };
     }
 
@@ -79,31 +198,49 @@ export function processEventIntoSession(db, event, rulesOverride = null) {
             : Number(event.rssi)
           : latest.avg_rssi;
       const classification = classifyDuration(durationSec, rules);
+      const isQualified = nextCount >= 2 || durationSec >= rules.minQualifiedDurationSec ? 1 : 0;
+
+      const updatedRow = {
+        ...latest,
+        last_detected_at: event.event_timestamp,
+        duration_sec: durationSec,
+        detection_count: nextCount,
+      };
+      const outcomeEval = evaluateSessionOutcome(db, updatedRow, rules);
 
       db.prepare(`
         UPDATE interaction_sessions
         SET last_detected_at = ?,
+            last_successful_detection_at = ?,
             duration_sec = ?,
             detection_count = ?,
             avg_rssi = ?,
             classification = ?,
+            is_qualified = ?,
+            outcome = ?,
+            outcome_reason = ?,
+            pos_transaction_id = ?,
             product_id = COALESCE(?, product_id),
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ?
       `).run(
         event.event_timestamp,
+        event.event_timestamp,
         durationSec,
         nextCount,
         nextAvgRssi,
         classification,
+        isQualified,
+        outcomeEval.outcome,
+        outcomeEval.outcomeReason,
+        outcomeEval.posTransactionId,
         event.product_id,
         latest.id
       );
 
-      return { action: 'extended', sessionId: latest.id };
+      return { action: 'extended', sessionId: latest.id, outcome: outcomeEval.outcome };
     }
 
-    // Close previous session if moving to a new zone or exceeding inactivity timeout
     if (latest.status === 'active') {
       db.prepare(`UPDATE interaction_sessions SET status = 'closed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(latest.id);
     }
@@ -116,22 +253,30 @@ export function processEventIntoSession(db, event, rulesOverride = null) {
         ? latest.store_zone_id
         : null;
 
-    return insertNewSession(db, event, previousZoneId, rules);
+    return insertNewSession(db, event, previousZoneId, rules, pipeline);
   }
 
-  return insertNewSession(db, event, null, rules);
+  return insertNewSession(db, event, null, rules, pipeline);
 }
 
-function insertNewSession(db, event, previousZoneId, rules) {
+function insertNewSession(db, event, previousZoneId, rules, pipeline) {
   const sessionCode = `SES-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
   const classification = classifyDuration(0, rules);
+
+  // A zone transition or fitting room entry is qualified even on first detection; single isolated display ping awaits follow-up
+  const zoneRow = event.store_zone_id
+    ? db.prepare('SELECT zone_type FROM store_zones WHERE id = ?').get(event.store_zone_id)
+    : null;
+  const isQualified = previousZoneId || zoneRow?.zone_type === 'fitting_room' || zoneRow?.zone_type === 'checkout' || rules.minQualifiedDurationSec === 0 ? 1 : 0;
+
   const info = db.prepare(`
     INSERT INTO interaction_sessions (
       session_code, rfid_tag_id, product_id, store_id, store_zone_id, rfid_reader_id,
-      previous_zone_id, first_detected_at, last_detected_at, duration_sec,
-      detection_count, avg_rssi, classification, status, is_simulated, rule_version
+      previous_zone_id, first_detected_at, last_detected_at, last_successful_detection_at,
+      duration_sec, detection_count, avg_rssi, classification, status, is_simulated,
+      pipeline, simulation_run_id, is_baseline, is_qualified, rule_version
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, 'closed', ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, 'closed', ?, ?, ?, ?, ?, ?)
   `).run(
     sessionCode,
     event.rfid_tag_id,
@@ -142,28 +287,55 @@ function insertNewSession(db, event, previousZoneId, rules) {
     previousZoneId,
     event.event_timestamp,
     event.event_timestamp,
+    event.event_timestamp,
     event.rssi !== null && event.rssi !== undefined ? Number(event.rssi) : null,
     classification,
     event.is_simulated ? 1 : 0,
+    pipeline,
+    event.simulation_run_id ?? null,
+    event.is_baseline ? 1 : 0,
+    isQualified,
     rules.ruleVersion
   );
 
-  return { action: 'created', sessionId: Number(info.lastInsertRowid) };
+  const sessionId = Number(info.lastInsertRowid);
+  const createdRow = db.prepare('SELECT * FROM interaction_sessions WHERE id = ?').get(sessionId);
+  const outcomeEval = evaluateSessionOutcome(db, createdRow, rules);
+
+  db.prepare(`
+    UPDATE interaction_sessions
+    SET outcome = ?, outcome_reason = ?, pos_transaction_id = ?
+    WHERE id = ?
+  `).run(outcomeEval.outcome, outcomeEval.outcomeReason, outcomeEval.posTransactionId, sessionId);
+
+  return { action: 'created', sessionId, outcome: outcomeEval.outcome };
 }
 
-export function recalculateAllSessions(db) {
+export function recalculateAllSessions(db, { pipelineFilter = null } = {}) {
   const rules = getSessionizationRules(db);
   return withTransaction(db, () => {
-    db.exec('DELETE FROM interaction_sessions;');
-    // Restore burst-suppressed duplicates that have valid tag+store mapping so rules can be re-evaluated cleanly
-    db.exec(`
-      UPDATE rfid_events
-      SET status = 'processed'
-      WHERE status = 'duplicate'
-        AND rfid_tag_id IS NOT NULL
-        AND store_id IS NOT NULL
-        AND raw_payload NOT LIKE '%"idempotencyDuplicate":true%';
-    `);
+    if (pipelineFilter) {
+      db.prepare('DELETE FROM interaction_sessions WHERE pipeline = ?').run(pipelineFilter);
+      db.prepare(`
+        UPDATE rfid_events
+        SET status = 'processed', event_type = CASE WHEN event_type = 'duplicate' THEN 'detection' ELSE event_type END
+        WHERE status = 'duplicate'
+          AND pipeline = ?
+          AND rfid_tag_id IS NOT NULL
+          AND store_id IS NOT NULL
+          AND raw_payload NOT LIKE '%"idempotencyDuplicate":true%'
+      `).run(pipelineFilter);
+    } else {
+      db.exec('DELETE FROM interaction_sessions;');
+      db.exec(`
+        UPDATE rfid_events
+        SET status = 'processed', event_type = CASE WHEN event_type = 'duplicate' THEN 'detection' ELSE event_type END
+        WHERE status = 'duplicate'
+          AND rfid_tag_id IS NOT NULL
+          AND store_id IS NOT NULL
+          AND raw_payload NOT LIKE '%"idempotencyDuplicate":true%';
+      `);
+    }
 
     const events = db.prepare(`
       SELECT *
@@ -171,8 +343,9 @@ export function recalculateAllSessions(db) {
       WHERE status = 'processed'
         AND rfid_tag_id IS NOT NULL
         AND store_id IS NOT NULL
+        ${pipelineFilter ? 'AND pipeline = ?' : ''}
       ORDER BY event_timestamp ASC, id ASC
-    `).all();
+    `).all(...(pipelineFilter ? [pipelineFilter] : []));
 
     let created = 0;
     let extended = 0;

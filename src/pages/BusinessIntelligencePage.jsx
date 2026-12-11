@@ -10,7 +10,7 @@ import {
   PageHeader,
   SectionTabs,
 } from '../components/ui.jsx';
-import { ChartCard, HOUR_DAYPART_COLOR, TrendLineChart, VerticalBarChart } from '../components/Charts.jsx';
+import { ANALYTICS_COLORS, ChartCard, getDistinctSeriesColors, HOUR_DAYPART_COLOR, TrendLineChart, VerticalBarChart } from '../components/Charts.jsx';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -60,7 +60,7 @@ export default function BusinessIntelligencePage({ mode = 'peak-hours' }) {
     daily: { title: 'Fashion Engagement Trends', subtitle: "Analyze daily, weekly, and monthly Men's & Women's interaction trajectories." },
     weekly: { title: 'Weekly Fashion Trends', subtitle: 'ISO week aggregation of qualified product interaction sessions.' },
     monthly: { title: 'Monthly Fashion Trends', subtitle: 'Calendar month fashion engagement performance.' },
-    comparative: { title: 'Boutique Comparison', subtitle: 'Benchmark fashion engagement volume and duration across store locations.' },
+    comparative: { title: 'Store Analytics', subtitle: 'Fashion engagement volume and duration at StyleHub Fashion Store.' },
     insights: { title: 'Fashion Engagement Insights', subtitle: "Automated analytical takeaways calculated from Men's & Women's RFID telemetry." },
   }[mode] || { title: 'Fashion Analytics', subtitle: '' };
 
@@ -82,8 +82,8 @@ export default function BusinessIntelligencePage({ mode = 'peak-hours' }) {
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <ChartCard
                   className="lg:col-span-2"
-                  title="Hourly Fashion Interaction Distribution (UTC)"
-                  subtitle="Qualified product sessions across each hour of the day"
+                  title={`Hourly Fashion Interaction Distribution (${data.timezone?.shortLabel || 'Store Time'})`}
+                  subtitle={`Qualified product sessions by local store hour (${data.timezone?.label || 'Configured Store Timezone'})`}
                   exportLabels={data.peakHours.map((h) => h.label)}
                   exportDatasets={[{ label: 'Fashion Sessions', data: data.peakHours.map((h) => h.sessions) }]}
                 >
@@ -123,7 +123,7 @@ export default function BusinessIntelligencePage({ mode = 'peak-hours' }) {
                 </Card>
               </div>
 
-              <Card title="Time-of-Day Fashion Heatmap" subtitle="Day of week x Hour (UTC) — deeper royal blue indicates higher session density">
+              <Card title={`Time-of-Day Fashion Heatmap (${data.timezone?.shortLabel || 'Store Time'})`} subtitle="Day of week x Local Store Hour — deeper royal blue indicates higher session density">
                 <div className="overflow-x-auto">
                   <table className="w-full text-[11px] border-collapse">
                     <thead>
@@ -146,7 +146,7 @@ export default function BusinessIntelligencePage({ mode = 'peak-hours' }) {
                             return (
                               <td
                                 key={hr}
-                                title={`${dayName} ${String(hr).padStart(2, '0')}:00 UTC — ${val} dress sessions`}
+                                title={`${dayName} ${String(hr).padStart(2, '0')}:00 store time — ${val} product sessions`}
                                 className="p-1.5 text-center font-mono border border-white rounded"
                                 style={{
                                   backgroundColor: `rgba(37, 99, 235, ${alpha.toFixed(2)})`,
@@ -193,7 +193,7 @@ export default function BusinessIntelligencePage({ mode = 'peak-hours' }) {
                   labels={activeTrend.map((d) => d.period)}
                   yLabel="Sessions"
                   height={310}
-                  datasets={[{ label: 'Daily Sessions', data: activeTrend.map((d) => d.sessions), color: '#0D9488', fill: true }]}
+                  datasets={[{ label: 'Daily Sessions', data: activeTrend.map((d) => d.sessions), color: ANALYTICS_COLORS.primary, fill: true }]}
                 />
               ) : (
                 <VerticalBarChart
@@ -204,7 +204,7 @@ export default function BusinessIntelligencePage({ mode = 'peak-hours' }) {
                     {
                       label: `${granularity} Sessions`,
                       data: activeTrend.map((d) => d.sessions),
-                      color: granularity === 'weekly' ? '#4F46E5' : '#EA580C',
+                      colors: getDistinctSeriesColors(activeTrend.map((d) => d.period)),
                     },
                   ]}
                 />
@@ -212,23 +212,7 @@ export default function BusinessIntelligencePage({ mode = 'peak-hours' }) {
             </ChartCard>
           )}
 
-          {(mode === 'comparative' || mode === 'conversion') && (
-            <Card title="Boutique-to-Boutique Fashion Comparison" subtitle="Benchmark qualified product sessions, reads, and duration across stores">
-              <DataTable
-                rows={data.storeComparison}
-                columns={[
-                  { key: 'code', label: 'Code', render: (s) => <span className="font-mono text-[12px]">{s.code}</span> },
-                  { key: 'name', label: 'Boutique Name', sortable: true, render: (s) => <span className="font-medium text-[#172033]">{s.name}</span> },
-                  { key: 'sessions', label: 'Sessions', align: 'right', sortable: true, render: (s) => <span className="font-semibold text-[#2563EB]">{s.sessions}</span> },
-                  { key: 'detections', label: 'Raw Reads', align: 'right', sortable: true },
-                  { key: 'avg_duration_sec', label: 'Avg Duration', align: 'right', sortable: true, render: (s) => `${s.avg_duration_sec}s` },
-                  { key: 'active_products', label: 'Active Products', align: 'right', sortable: true, render: (s) => s.active_products ?? s.active_dresses },
-                ]}
-              />
-            </Card>
-          )}
-
-          <Card title="Fashion Retail Insights" subtitle="Derived from verified database records across Men's & Women's Wear">
+          <Card title="Fashion Retail Insights" subtitle="Derived from verified database records across StyleHub Fashion Store">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {data.insights.map((ins, idx) => (
                 <div key={idx} className="p-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] hover:border-[#BFDBFE] transition-colors flex items-start justify-between gap-3">

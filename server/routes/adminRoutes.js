@@ -102,6 +102,9 @@ export function createAdminRoutes({ db, authService, authMiddleware }) {
       if (!existing) return res.status(404).json({ error: 'NOT_FOUND', message: 'User not found.' });
 
       const data = updateUserSchema.parse(req.body);
+      if (id === req.auth.user.id && data.status && data.status !== 'active') {
+        return res.status(400).json({ error: 'SELF_MODIFICATION_BLOCKED', message: 'You cannot deactivate or lock your own active session account.' });
+      }
       withTransaction(db, () => {
         db.prepare(`
           UPDATE users
@@ -146,8 +149,16 @@ export function createAdminRoutes({ db, authService, authMiddleware }) {
   router.post('/users/:id/reset-password', authenticate, verifyCsrf, requirePermission('admin.users'), (req, res) => {
     const id = Number(req.params.id);
     const newPassword = String(req.body?.newPassword || '');
-    if (newPassword.length < 8) {
-      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Password must be at least 8 characters.' });
+    if (
+      newPassword.length < 8 ||
+      !/[A-Z]/.test(newPassword) ||
+      !/[a-z]/.test(newPassword) ||
+      !/[0-9]/.test(newPassword)
+    ) {
+      return res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'Password must be at least 8 characters and include uppercase, lowercase, and numeric characters.',
+      });
     }
     const user = db.prepare('SELECT id, email FROM users WHERE id = ? AND deleted_at IS NULL').get(id);
     if (!user) return res.status(404).json({ error: 'NOT_FOUND', message: 'User not found.' });
@@ -179,8 +190,15 @@ export function createAdminRoutes({ db, authService, authMiddleware }) {
     const permissions = db.prepare('SELECT * FROM permissions ORDER BY module ASC, id ASC').all();
     const mappings = db.prepare('SELECT role_id, permission_id FROM role_permissions').all();
 
+    const ROLE_DISPLAY = {
+      super_admin: 'Owner',
+      store_manager: 'Administrator',
+      analyst: 'Analyst',
+      staff: 'Operator',
+    };
     const byRole = roles.map((r) => ({
       ...r,
+      displayName: ROLE_DISPLAY[r.slug] || r.name,
       permissionIds: mappings.filter((m) => m.role_id === r.id).map((m) => m.permission_id),
       userCount: db.prepare('SELECT COUNT(*) AS cnt FROM user_roles WHERE role_id = ?').get(r.id).cnt,
     }));

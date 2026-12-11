@@ -1,20 +1,117 @@
 import { getSessionizationRules } from './sessionizationService.js';
+import { DEPARTMENT_LABELS } from '../utils/catalogueTaxonomy.js';
 
-export function resolveDateRange({ datePreset = '30d', startDate, endDate } = {}) {
+const FORMATTER_CACHE = new Map();
+const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+function getSafeTimezone(tz) {
+  const candidate = String(tz || '').trim() || 'UTC';
+  if (FORMATTER_CACHE.has(candidate)) return candidate;
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: candidate,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    FORMATTER_CACHE.set(candidate, fmt);
+    return candidate;
+  } catch {
+    if (!FORMATTER_CACHE.has('UTC')) {
+      FORMATTER_CACHE.set('UTC', new Intl.DateTimeFormat('en-US', {
+        timeZone: 'UTC',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      }));
+    }
+    return 'UTC';
+  }
+}
+
+export function getZonedParts(dateInput, timeZone = 'UTC') {
+  const safeTz = getSafeTimezone(timeZone);
+  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(dt.getTime())) {
+    return { year: 1970, month: 1, day: 1, dateStr: '1970-01-01', dow: 0, hour: 0, timeZone: safeTz };
+  }
+  const parts = FORMATTER_CACHE.get(safeTz).formatToParts(dt);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const year = Number(map.year);
+  const month = Number(map.month);
+  const day = Number(map.day);
+  const hour = Number(map.hour) % 24;
+  return {
+    year,
+    month,
+    day,
+    dateStr: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+    dow: WEEKDAY_MAP[map.weekday] ?? dt.getUTCDay(),
+    hour,
+    timeZone: safeTz,
+  };
+}
+
+function getTimezoneOffsetMs(utcDate, timeZone) {
+  const safeTz = getSafeTimezone(timeZone);
+  const parts = FORMATTER_CACHE.get(safeTz).formatToParts(utcDate);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const asUtc = Date.UTC(
+    Number(map.year),
+    Number(map.month) - 1,
+    Number(map.day),
+    Number(map.hour) % 24,
+    Number(map.minute),
+    Number(map.second)
+  );
+  return asUtc - utcDate.getTime();
+}
+
+function zonedWallTimeToUtc(year, month, day, h, m, s, ms, timeZone) {
+  const guess = new Date(Date.UTC(year, month - 1, day, h, m, s, ms));
+  const offset1 = getTimezoneOffsetMs(guess, timeZone);
+  const corrected = new Date(guess.getTime() - offset1);
+  const offset2 = getTimezoneOffsetMs(corrected, timeZone);
+  return offset2 !== offset1 ? new Date(guess.getTime() - offset2) : corrected;
+}
+
+export function resolveDateRange({ datePreset = '30d', startDate, endDate } = {}, timeZone = 'UTC') {
+  const safeTz = getSafeTimezone(timeZone);
   const now = new Date();
+  const nowLocal = getZonedParts(now, safeTz);
   let start;
   let end = new Date(now);
+  let invalidRange = false;
 
   switch (datePreset) {
     case 'today': {
-      start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
-      end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 59, 59, 999));
+      start = zonedWallTimeToUtc(nowLocal.year, nowLocal.month, nowLocal.day, 0, 0, 0, 0, safeTz);
+      end = zonedWallTimeToUtc(nowLocal.year, nowLocal.month, nowLocal.day, 23, 59, 59, 999, safeTz);
       break;
     }
     case 'yesterday': {
-      const y = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-      start = new Date(Date.UTC(y.getUTCFullYear(), y.getUTCMonth(), y.getUTCDate(), 0, 0, 0, 0));
-      end = new Date(Date.UTC(y.getUTCFullYear(), y.getUTCMonth(), y.getUTCDate(), 23, 59, 59, 999));
+      const yAnchor = new Date(Date.UTC(nowLocal.year, nowLocal.month - 1, nowLocal.day) - 24 * 60 * 60 * 1000);
+      const yY = yAnchor.getUTCFullYear();
+      const yM = yAnchor.getUTCMonth() + 1;
+      const yD = yAnchor.getUTCDate();
+      start = zonedWallTimeToUtc(yY, yM, yD, 0, 0, 0, 0, safeTz);
+      end = zonedWallTimeToUtc(yY, yM, yD, 23, 59, 59, 999, safeTz);
       break;
     }
     case '7d': {
@@ -26,24 +123,34 @@ export function resolveDateRange({ datePreset = '30d', startDate, endDate } = {}
       break;
     }
     case 'this_month': {
-      start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0));
+      start = zonedWallTimeToUtc(nowLocal.year, nowLocal.month, 1, 0, 0, 0, 0, safeTz);
       break;
     }
     case 'previous_month': {
-      start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1, 0, 0, 0, 0));
-      end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0, 23, 59, 59, 999));
+      const prevLast = new Date(Date.UTC(nowLocal.year, nowLocal.month - 1, 0));
+      const pY = prevLast.getUTCFullYear();
+      const pM = prevLast.getUTCMonth() + 1;
+      const pD = prevLast.getUTCDate();
+      start = zonedWallTimeToUtc(pY, pM, 1, 0, 0, 0, 0, safeTz);
+      end = zonedWallTimeToUtc(pY, pM, pD, 23, 59, 59, 999, safeTz);
       break;
     }
     case 'custom': {
-      const parsedStart = startDate ? new Date(startDate) : new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      const parsedEnd = endDate ? new Date(endDate) : now;
-      start = Number.isNaN(parsedStart.getTime()) ? new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000) : parsedStart;
-      end = Number.isNaN(parsedEnd.getTime()) ? now : parsedEnd;
-      if (startDate && String(startDate).length <= 10) {
-        start = new Date(`${startDate}T00:00:00.000Z`);
-      }
-      if (endDate && String(endDate).length <= 10) {
-        end = new Date(`${endDate}T23:59:59.999Z`);
+      const parseDateInput = (val, isEnd) => {
+        if (!val) return null;
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(val).trim());
+        if (m) {
+          return isEnd
+            ? zonedWallTimeToUtc(Number(m[1]), Number(m[2]), Number(m[3]), 23, 59, 59, 999, safeTz)
+            : zonedWallTimeToUtc(Number(m[1]), Number(m[2]), Number(m[3]), 0, 0, 0, 0, safeTz);
+        }
+        const dt = new Date(val);
+        return Number.isNaN(dt.getTime()) ? null : dt;
+      };
+      start = parseDateInput(startDate, false) || new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+      end = parseDateInput(endDate, true) || now;
+      if (start.getTime() > end.getTime()) {
+        invalidRange = true;
       }
       break;
     }
@@ -54,12 +161,14 @@ export function resolveDateRange({ datePreset = '30d', startDate, endDate } = {}
     }
   }
 
-  const spanMs = Math.max(60 * 1000, end.getTime() - start.getTime());
+  const spanMs = Math.max(60 * 1000, Math.abs(end.getTime() - start.getTime()));
   const prevEnd = new Date(start.getTime() - 1);
   const prevStart = new Date(prevEnd.getTime() - spanMs);
 
   return {
     preset: datePreset,
+    timeZone: safeTz,
+    invalidRange,
     startIso: start.toISOString(),
     endIso: end.toISOString(),
     prevStartIso: prevStart.toISOString(),
@@ -86,56 +195,183 @@ const ACTIVE_FASHION_EXISTS = (alias) => `
 `;
 
 export function createAnalyticsService(db) {
-  function applyUserStoreScope(queryFilters, authUser) {
+  const biCache = new Map();
+
+  function getDbWatermark() {
+    try {
+      const evMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM rfid_events').get().m;
+      const sessMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM interaction_sessions').get().m;
+      const posMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM pos_transactions').get().m;
+      const mirMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM mirror_sessions').get().m;
+      return `${evMax}:${sessMax}:${posMax}:${mirMax}`;
+    } catch {
+      return '0';
+    }
+  }
+
+  function withBiCache(prefix, filters, computeFn) {
+    const key = `${prefix}:${getDbWatermark()}:${JSON.stringify(filters)}`;
+    const hit = biCache.get(key);
+    if (hit && Date.now() - hit.ts < 15000) return hit.value;
+    const value = computeFn();
+    biCache.set(key, { ts: Date.now(), value });
+    if (biCache.size > 40) {
+      const oldestKey = biCache.keys().next().value;
+      biCache.delete(oldestKey);
+    }
+    return value;
+  }
+
+  function parseListParam(val, toLower = false) {
+    if (val === null || val === undefined || val === '') return [];
+    const arr = Array.isArray(val) ? val : String(val).split(',');
+    return [...new Set(arr.map((v) => (toLower ? String(v).trim().toLowerCase() : String(v).trim())).filter(Boolean))];
+  }
+
+  function parseIdList(singleVal, multiVal) {
+    const raw = [...parseListParam(multiVal), ...parseListParam(singleVal)];
+    return [...new Set(raw.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))];
+  }
+
+  function expandDeptValues(deptList, kidsDemographic = '') {
+    const out = new Set();
+    for (const d of deptList) {
+      if (d === 'kids') {
+        if (kidsDemographic) out.add(kidsDemographic);
+        else ['boys', 'girls', 'baby', 'kids'].forEach((k) => out.add(k));
+      } else if (['men', 'women', 'boys', 'girls', 'baby'].includes(d)) {
+        out.add(d);
+      }
+    }
+    return [...out];
+  }
+
+  function applyUserStoreScope(queryFilters = {}, authUser = null) {
     const isScopedRole =
       authUser &&
       !authUser.roleSlugs.includes('super_admin') &&
       !authUser.roleSlugs.includes('analyst') &&
       authUser.assigned_store_id;
 
-    const deptRaw = queryFilters.department ? String(queryFilters.department).trim().toLowerCase() : '';
-    const department = deptRaw === 'men' || deptRaw === 'women' ? deptRaw : '';
+    const ALLOWED_DEPTS = new Set(['men', 'women', 'kids', 'boys', 'girls', 'baby']);
+    const rawDeptList = [
+      ...parseListParam(queryFilters.departments, true),
+      ...parseListParam(queryFilters.department, true),
+    ].filter((d) => ALLOWED_DEPTS.has(d));
+    const departments = [...new Set(rawDeptList)];
+    const department = departments.length === 1 ? departments[0] : (queryFilters.department ? String(queryFilters.department).trim().toLowerCase() : '');
+    const safeDepartment = ALLOWED_DEPTS.has(department) ? department : '';
+
+    const demoRaw = queryFilters.demographic ? String(queryFilters.demographic).trim().toLowerCase() : '';
+    const kidsDemographic = ['boys', 'girls', 'baby'].includes(demoRaw) ? demoRaw : '';
+
+    const categoryIds = parseIdList(queryFilters.categoryId, queryFilters.categoryIds);
+    const zoneIds = parseIdList(queryFilters.zoneId, queryFilters.zoneIds);
+    const readerIds = parseIdList(queryFilters.readerId, queryFilters.readerIds);
+    const subcategories = [...new Set([
+      ...parseListParam(queryFilters.subcategories),
+      ...parseListParam(queryFilters.subcategory || queryFilters.dressType),
+    ])];
+    const sizes = [...new Set([
+      ...parseListParam(queryFilters.sizes),
+      ...parseListParam(queryFilters.size || queryFilters.dressSize),
+    ])];
+    const colors = [...new Set([
+      ...parseListParam(queryFilters.colors),
+      ...parseListParam(queryFilters.color || queryFilters.dressColor),
+    ])];
+
+    const rawDev = String(queryFilters.deviceType || 'all').trim().toLowerCase();
+    const deviceType = ['reader', 'smart_mirror'].includes(rawDev) ? rawDev : 'all';
+    const rawEv = String(queryFilters.eventType || 'all').trim().toLowerCase();
+    const eventType = ['detection', 'try_on', 'mirror', 'pos', 'returned'].includes(rawEv) ? rawEv : 'all';
 
     return {
       ...queryFilters,
       storeId: isScopedRole ? authUser.assigned_store_id : (queryFilters.storeId ? Number(queryFilters.storeId) : null),
-      zoneId: queryFilters.zoneId ? Number(queryFilters.zoneId) : null,
-      readerId: queryFilters.readerId ? Number(queryFilters.readerId) : null,
+      zoneId: zoneIds.length === 1 ? zoneIds[0] : null,
+      zoneIds,
+      readerId: readerIds.length === 1 ? readerIds[0] : null,
+      readerIds,
       productId: queryFilters.productId ? Number(queryFilters.productId) : null,
-      department,
-      categoryId: queryFilters.categoryId ? Number(queryFilters.categoryId) : null,
-      subcategory: String(queryFilters.subcategory || queryFilters.dressType || '').trim(),
-      dressType: String(queryFilters.dressType || queryFilters.subcategory || '').trim(),
-      size: String(queryFilters.size || queryFilters.dressSize || '').trim(),
-      dressSize: String(queryFilters.dressSize || queryFilters.size || '').trim(),
-      color: String(queryFilters.color || queryFilters.dressColor || '').trim(),
-      dressColor: String(queryFilters.dressColor || queryFilters.color || '').trim(),
+      department: safeDepartment,
+      departments,
+      kidsDemographic,
+      categoryId: categoryIds.length === 1 ? categoryIds[0] : null,
+      categoryIds,
+      subcategory: subcategories[0] || '',
+      subcategories,
+      dressType: subcategories[0] || '',
+      size: sizes[0] || '',
+      sizes,
+      dressSize: sizes[0] || '',
+      color: colors[0] || '',
+      colors,
+      dressColor: colors[0] || '',
+      deviceType,
+      eventType,
       dataSource: queryFilters.dataSource || 'all',
     };
   }
 
+  function buildProductAttributeSql(filters, pAlias = 'pr') {
+    const clauses = [];
+    const params = [];
+    const depts = filters.departments?.length ? filters.departments : (filters.department ? [filters.department] : []);
+    const expandedDepts = expandDeptValues(depts, filters.kidsDemographic);
+    if (expandedDepts.length === 1) {
+      clauses.push(`COALESCE(${pAlias}.demographic_group, ${pAlias}.department) = ?`);
+      params.push(expandedDepts[0]);
+    } else if (expandedDepts.length > 1) {
+      clauses.push(`COALESCE(${pAlias}.demographic_group, ${pAlias}.department) IN (${expandedDepts.map(() => '?').join(',')})`);
+      params.push(...expandedDepts);
+    }
+
+    const catIds = filters.categoryIds?.length ? filters.categoryIds : (filters.categoryId ? [filters.categoryId] : []);
+    if (catIds.length === 1) {
+      clauses.push(`${pAlias}.category_id = ?`);
+      params.push(catIds[0]);
+    } else if (catIds.length > 1) {
+      clauses.push(`${pAlias}.category_id IN (${catIds.map(() => '?').join(',')})`);
+      params.push(...catIds);
+    }
+
+    const subs = filters.subcategories?.length ? filters.subcategories : (filters.subcategory ? [filters.subcategory] : []);
+    if (subs.length === 1) {
+      clauses.push(`COALESCE(NULLIF(${pAlias}.subcategory, ''), ${pAlias}.dress_type) = ?`);
+      params.push(subs[0]);
+    } else if (subs.length > 1) {
+      clauses.push(`COALESCE(NULLIF(${pAlias}.subcategory, ''), ${pAlias}.dress_type) IN (${subs.map(() => '?').join(',')})`);
+      params.push(...subs);
+    }
+
+    const szs = filters.sizes?.length ? filters.sizes : (filters.size ? [filters.size] : []);
+    if (szs.length === 1) {
+      clauses.push(`COALESCE(${pAlias}.size, ${pAlias}.dress_size) = ?`);
+      params.push(szs[0]);
+    } else if (szs.length > 1) {
+      clauses.push(`COALESCE(${pAlias}.size, ${pAlias}.dress_size) IN (${szs.map(() => '?').join(',')})`);
+      params.push(...szs);
+    }
+
+    const cols = filters.colors?.length ? filters.colors : (filters.color ? [filters.color] : []);
+    if (cols.length === 1) {
+      clauses.push(`LOWER(COALESCE(${pAlias}.color, ${pAlias}.dress_color)) = LOWER(?)`);
+      params.push(cols[0]);
+    } else if (cols.length > 1) {
+      clauses.push(`LOWER(COALESCE(${pAlias}.color, ${pAlias}.dress_color)) IN (${cols.map(() => 'LOWER(?)').join(',')})`);
+      params.push(...cols);
+    }
+
+    return { clauses, params };
+  }
+
   function appendProductAttributeFilters(clauses, params, filters, alias) {
     clauses.push(ACTIVE_FASHION_EXISTS(alias));
-
-    if (filters.department) {
-      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND pr.department = ?)`);
-      params.push(filters.department);
-    }
-    if (filters.categoryId) {
-      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND pr.category_id = ?)`);
-      params.push(filters.categoryId);
-    }
-    if (filters.subcategory) {
-      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND COALESCE(NULLIF(pr.subcategory, ''), pr.dress_type) = ?)`);
-      params.push(filters.subcategory);
-    }
-    if (filters.size) {
-      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND COALESCE(pr.size, pr.dress_size) = ?)`);
-      params.push(filters.size);
-    }
-    if (filters.color) {
-      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND COALESCE(pr.color, pr.dress_color) = ?)`);
-      params.push(filters.color);
+    const sub = buildProductAttributeSql(filters, 'pr');
+    if (sub.clauses.length > 0) {
+      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND ${sub.clauses.join(' AND ')})`);
+      params.push(...sub.params);
     }
   }
 
@@ -149,22 +385,40 @@ export function createAnalyticsService(db) {
       clauses.push(`${alias}.store_id = ?`);
       params.push(filters.storeId);
     }
-    if (filters.zoneId) {
+    if (filters.zoneIds?.length) {
+      clauses.push(`${alias}.store_zone_id IN (${filters.zoneIds.map(() => '?').join(',')})`);
+      params.push(...filters.zoneIds);
+    } else if (filters.zoneId) {
       clauses.push(`${alias}.store_zone_id = ?`);
       params.push(filters.zoneId);
     }
-    if (filters.readerId) {
+    if (filters.readerIds?.length) {
+      clauses.push(`${alias}.rfid_reader_id IN (${filters.readerIds.map(() => '?').join(',')})`);
+      params.push(...filters.readerIds);
+    } else if (filters.readerId) {
       clauses.push(`${alias}.rfid_reader_id = ?`);
       params.push(filters.readerId);
+    }
+    if (filters.deviceType === 'smart_mirror') {
+      clauses.push(`EXISTS (SELECT 1 FROM rfid_readers r WHERE r.id = ${alias}.rfid_reader_id AND (r.reader_code LIKE 'Mirror%' OR r.model LIKE '%Mirror%'))`);
+    } else if (filters.deviceType === 'reader') {
+      clauses.push(`EXISTS (SELECT 1 FROM rfid_readers r WHERE r.id = ${alias}.rfid_reader_id AND r.reader_code NOT LIKE 'Mirror%')`);
+    }
+    if (filters.eventType === 'detection') {
+      clauses.push(`(${alias}.raw_event_type IN ('TAG_READ', 'detection') OR ${alias}.event_type IN ('detection', 'entry', 'detected'))`);
+    } else if (filters.eventType === 'mirror') {
+      clauses.push(`(${alias}.reader_code LIKE 'Mirror%' OR ${alias}.event_type = 'mirror')`);
     }
     if (filters.productId) {
       clauses.push(`${alias}.product_id = ?`);
       params.push(filters.productId);
     }
-    if (filters.dataSource === 'live') {
+    if (filters.dataSource === 'live' || filters.dataSource === 'physical') {
       clauses.push(`${alias}.is_simulated = 0`);
     } else if (filters.dataSource === 'simulated') {
       clauses.push(`${alias}.is_simulated = 1`);
+    } else if (filters.dataSource === 'imported') {
+      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND pr.data_source = 'imported')`);
     }
 
     return { where: clauses.join(' AND '), params };
@@ -180,22 +434,42 @@ export function createAnalyticsService(db) {
       clauses.push(`${alias}.store_id = ?`);
       params.push(filters.storeId);
     }
-    if (filters.zoneId) {
+    if (filters.zoneIds?.length) {
+      clauses.push(`${alias}.store_zone_id IN (${filters.zoneIds.map(() => '?').join(',')})`);
+      params.push(...filters.zoneIds);
+    } else if (filters.zoneId) {
       clauses.push(`${alias}.store_zone_id = ?`);
       params.push(filters.zoneId);
     }
-    if (filters.readerId) {
+    if (filters.readerIds?.length) {
+      clauses.push(`${alias}.rfid_reader_id IN (${filters.readerIds.map(() => '?').join(',')})`);
+      params.push(...filters.readerIds);
+    } else if (filters.readerId) {
       clauses.push(`${alias}.rfid_reader_id = ?`);
       params.push(filters.readerId);
+    }
+    if (filters.deviceType === 'smart_mirror') {
+      clauses.push(`EXISTS (SELECT 1 FROM store_zones z WHERE z.id = ${alias}.store_zone_id AND z.code = 'Z10')`);
+    } else if (filters.deviceType === 'reader') {
+      clauses.push(`EXISTS (SELECT 1 FROM rfid_readers r WHERE r.id = ${alias}.rfid_reader_id AND r.reader_code NOT LIKE 'Mirror%')`);
+    }
+    if (filters.eventType === 'try_on') {
+      clauses.push(`${alias}.outcome = 'TRIED'`);
+    } else if (filters.eventType === 'pos') {
+      clauses.push(`${alias}.outcome = 'SOLD'`);
+    } else if (filters.eventType === 'returned') {
+      clauses.push(`${alias}.outcome = 'RETURNED'`);
     }
     if (filters.productId) {
       clauses.push(`${alias}.product_id = ?`);
       params.push(filters.productId);
     }
-    if (filters.dataSource === 'live') {
+    if (filters.dataSource === 'live' || filters.dataSource === 'physical') {
       clauses.push(`${alias}.is_simulated = 0`);
     } else if (filters.dataSource === 'simulated') {
       clauses.push(`${alias}.is_simulated = 1`);
+    } else if (filters.dataSource === 'imported') {
+      clauses.push(`EXISTS (SELECT 1 FROM products pr WHERE pr.id = ${alias}.product_id AND pr.data_source = 'imported')`);
     }
 
     return { where: clauses.join(' AND '), params };
@@ -203,19 +477,31 @@ export function createAnalyticsService(db) {
 
   function computePeriodMetrics(filters, startIso, endIso) {
     const evW = buildEventWhere(filters, startIso, endIso, 'e');
-    const totalDetections = db.prepare(`SELECT COUNT(*) AS cnt FROM rfid_events e WHERE ${evW.where}`).get(...evW.params).cnt;
+    const evAgg = db.prepare(`
+      SELECT COUNT(*) AS cnt, COUNT(DISTINCT e.tag_epc) AS unique_epcs
+      FROM rfid_events e
+      WHERE ${evW.where}
+    `).get(...evW.params);
+    const totalDetections = evAgg?.cnt || 0;
+    const uniqueEpcsDetected = evAgg?.unique_epcs || 0;
 
     const sessW = buildSessionWhere(filters, startIso, endIso, 's');
     const sessAgg = db.prepare(`
       SELECT
         COUNT(*) AS total_sessions,
+        SUM(CASE WHEN COALESCE(s.is_qualified, 1) = 1 THEN 1 ELSE 0 END) AS qualified_sessions,
         COUNT(DISTINCT s.product_id) AS unique_products,
+        COUNT(DISTINCT s.rfid_tag_id) AS unique_tags,
         COALESCE(SUM(s.duration_sec), 0) AS total_duration_sec,
         COALESCE(AVG(s.duration_sec), 0) AS avg_duration_sec,
         COALESCE(MAX(s.duration_sec), 0) AS max_duration_sec,
         SUM(CASE WHEN s.classification = 'short' THEN 1 ELSE 0 END) AS short_count,
         SUM(CASE WHEN s.classification = 'medium' THEN 1 ELSE 0 END) AS medium_count,
-        SUM(CASE WHEN s.classification = 'long' THEN 1 ELSE 0 END) AS long_count
+        SUM(CASE WHEN s.classification = 'long' THEN 1 ELSE 0 END) AS long_count,
+        SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold_count,
+        SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried_count,
+        SUM(CASE WHEN s.outcome = 'RETURNED' THEN 1 ELSE 0 END) AS returned_count,
+        SUM(CASE WHEN COALESCE(s.outcome, 'UNCLASSIFIED') = 'UNCLASSIFIED' THEN 1 ELSE 0 END) AS unclassified_count
       FROM interaction_sessions s
       WHERE ${sessW.where}
     `).get(...sessW.params);
@@ -225,17 +511,17 @@ export function createAnalyticsService(db) {
         COUNT(*) AS active_products,
         SUM(CASE WHEN sess_cnt > 1 THEN 1 ELSE 0 END) AS repeat_products
       FROM (
-        SELECT s.product_id, COUNT(*) AS sess_cnt
+        SELECT s.rfid_tag_id, COUNT(*) AS sess_cnt
         FROM interaction_sessions s
-        WHERE ${sessW.where}
-        GROUP BY s.product_id
+        WHERE ${sessW.where} AND COALESCE(s.is_qualified, 1) = 1
+        GROUP BY s.rfid_tag_id
       )
     `).get(...sessW.params);
 
     const repeatRate =
       repeatStats.active_products > 0
         ? Number(((repeatStats.repeat_products / repeatStats.active_products) * 100).toFixed(1))
-        : 0;
+        : null;
 
     const durations = db.prepare(`
       SELECT s.duration_sec
@@ -244,7 +530,7 @@ export function createAnalyticsService(db) {
       ORDER BY s.duration_sec ASC
     `).all(...sessW.params).map((r) => r.duration_sec);
 
-    let medianDurationSec = 0;
+    let medianDurationSec = null;
     if (durations.length > 0) {
       const mid = Math.floor(durations.length / 2);
       medianDurationSec =
@@ -252,6 +538,10 @@ export function createAnalyticsService(db) {
           ? Number(((durations[mid - 1] + durations[mid]) / 2).toFixed(1))
           : Number(durations[mid].toFixed(1));
     }
+
+    const totalSessions = sessAgg.total_sessions || 0;
+    const qualifiedSessions = sessAgg.qualified_sessions || 0;
+    const avgDurationSec = totalSessions > 0 ? Number((sessAgg.avg_duration_sec || 0).toFixed(1)) : null;
 
     const catClauses = ['p.deleted_at IS NULL', 'p.is_active = 1'];
     const catParams = [];
@@ -274,9 +564,16 @@ export function createAnalyticsService(db) {
       WHERE ${catClauses.join(' AND ')}
     `).get(...catParams).cnt;
 
+    const totalTaggedGarments = db.prepare(`
+      SELECT COUNT(DISTINCT t.id) AS cnt
+      FROM rfid_tags t
+      JOIN products p ON p.id = t.product_id
+      WHERE ${catClauses.join(' AND ')} AND t.status = 'assigned'
+    `).get(...catParams).cnt;
+
     const topProduct = db.prepare(`
       SELECT p.id, p.name, p.sku, p.department, c.name AS category_name,
-             COALESCE(NULLIF(p.subcategory, ''), p.dress_type) AS subcategory,
+             COALESCE(NULLIF(p.garment_type, ''), NULLIF(p.subcategory, ''), p.dress_type) AS subcategory,
              COALESCE(p.size, p.dress_size) AS size,
              COALESCE(p.color, p.dress_color) AS color,
              p.dress_type, p.dress_size, p.dress_color, p.image_url, COUNT(*) AS sessions
@@ -291,18 +588,25 @@ export function createAnalyticsService(db) {
 
     return {
       totalDetections,
-      totalSessions: sessAgg.total_sessions || 0,
+      totalSessions,
+      qualifiedSessions,
       uniqueProducts: sessAgg.unique_products || 0,
+      uniqueEpcsDetected: Math.max(uniqueEpcsDetected, sessAgg.unique_tags || 0),
       uniqueDresses: sessAgg.unique_products || 0,
       totalCatalogProducts,
+      totalTaggedGarments,
       totalCatalogDresses: totalCatalogProducts,
       totalDurationSec: Number((sessAgg.total_duration_sec || 0).toFixed(1)),
-      avgDurationSec: Number((sessAgg.avg_duration_sec || 0).toFixed(1)),
+      avgDurationSec,
       medianDurationSec,
-      maxDurationSec: Number((sessAgg.max_duration_sec || 0).toFixed(1)),
+      maxDurationSec: totalSessions > 0 ? Number((sessAgg.max_duration_sec || 0).toFixed(1)) : null,
       shortCount: sessAgg.short_count || 0,
       mediumCount: sessAgg.medium_count || 0,
       longCount: sessAgg.long_count || 0,
+      soldCount: sessAgg.sold_count || 0,
+      triedCount: sessAgg.tried_count || 0,
+      returnedCount: sessAgg.returned_count || 0,
+      unclassifiedCount: sessAgg.unclassified_count || 0,
       repeatInteractionRate: repeatRate,
       repeatDenominator: repeatStats.active_products || 0,
       repeatNumerator: repeatStats.repeat_products || 0,
@@ -311,13 +615,244 @@ export function createAnalyticsService(db) {
     };
   }
 
+  function resolveBoutiqueTimezoneContext(filters) {
+    if (filters.storeId) {
+      const store = db.prepare('SELECT id, name, timezone FROM stores WHERE id = ? AND deleted_at IS NULL').get(filters.storeId);
+      const tz = getSafeTimezone(store?.timezone || 'UTC');
+      return {
+        primaryTimezone: tz,
+        label: store?.name ? `${store.name} (${tz})` : tz,
+        shortLabel: tz.replace('_', ' '),
+        timezones: [tz],
+        isMixed: false,
+      };
+    }
+    const activeStores = db.prepare('SELECT id, name, timezone FROM stores WHERE deleted_at IS NULL ORDER BY id ASC').all();
+    const tzList = Array.from(new Set(activeStores.map((s) => getSafeTimezone(s.timezone || 'UTC'))));
+    const sysTzRow = db.prepare("SELECT setting_value FROM system_settings WHERE setting_key = 'default_timezone'").get();
+    const fallbackTz = tzList[0] || getSafeTimezone(sysTzRow?.setting_value || 'UTC');
+    return {
+      primaryTimezone: fallbackTz,
+      label: tzList.length <= 1 ? (activeStores[0]?.name ? `${activeStores[0].name} (${fallbackTz})` : fallbackTz) : `Store Local Time (${tzList.join(', ')})`,
+      shortLabel: tzList.length <= 1 ? fallbackTz : 'Store Local Time',
+      timezones: tzList.length > 0 ? tzList : [fallbackTz],
+      isMixed: tzList.length > 1,
+    };
+  }
+
+  function computeLocalTemporalStats(whereClause, params) {
+    const rows = db.prepare(`
+      SELECT s.first_detected_at, s.duration_sec, COALESCE(st.timezone, 'UTC') AS store_timezone
+      FROM interaction_sessions s
+      LEFT JOIN stores st ON st.id = s.store_id
+      WHERE ${whereClause}
+    `).all(...params);
+
+    const hourCounts = Array.from({ length: 24 }, () => 0);
+    const matrixMap = new Map();
+    const dayTypeAcc = {
+      Weekday: { sessions: 0, totalDur: 0, dates: new Set() },
+      Weekend: { sessions: 0, totalDur: 0, dates: new Set() },
+    };
+
+    for (const r of rows) {
+      const parts = getZonedParts(r.first_detected_at, r.store_timezone);
+      hourCounts[parts.hour] += 1;
+      const mKey = `${parts.dow}-${parts.hour}`;
+      matrixMap.set(mKey, (matrixMap.get(mKey) || 0) + 1);
+      const bucket = parts.dow === 0 || parts.dow === 6 ? dayTypeAcc.Weekend : dayTypeAcc.Weekday;
+      bucket.sessions += 1;
+      bucket.totalDur += Number(r.duration_sec || 0);
+      bucket.dates.add(parts.dateStr);
+    }
+
+    const peakHours = hourCounts.map((sessions, hour) => ({
+      hour,
+      label: `${String(hour).padStart(2, '0')}:00`,
+      sessions,
+    }));
+
+    const dayparts = [
+      { label: 'Morning (06:00–11:59)', sessions: peakHours.filter((h) => h.hour >= 6 && h.hour < 12).reduce((a, b) => a + b.sessions, 0) },
+      { label: 'Afternoon (12:00–16:59)', sessions: peakHours.filter((h) => h.hour >= 12 && h.hour < 17).reduce((a, b) => a + b.sessions, 0) },
+      { label: 'Evening (17:00–22:59)', sessions: peakHours.filter((h) => h.hour >= 17 && h.hour < 23).reduce((a, b) => a + b.sessions, 0) },
+    ];
+
+    const weekdayVsWeekend = ['Weekday', 'Weekend']
+      .filter((k) => dayTypeAcc[k].sessions > 0)
+      .map((k) => ({
+        day_type: k,
+        sessions: dayTypeAcc[k].sessions,
+        avg_duration_sec: Number((dayTypeAcc[k].totalDur / dayTypeAcc[k].sessions).toFixed(1)),
+        active_days: dayTypeAcc[k].dates.size,
+      }));
+
+    const timeOfDayMatrix = Array.from(matrixMap.entries()).map(([k, sessions]) => {
+      const [dow, hour] = k.split('-').map(Number);
+      return { dow, hour, sessions };
+    });
+
+    return { peakHours, dayparts, weekdayVsWeekend, timeOfDayMatrix };
+  }
+
   function getExecutiveDashboard(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const range = resolveDateRange(rawFilters);
+    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const rules = getSessionizationRules(db);
 
     const current = computePeriodMetrics(filters, range.startIso, range.endIso);
     const previous = computePeriodMetrics(filters, range.prevStartIso, range.prevEndIso);
+
+    const posClauses = ['pt.purchased_at >= ?', 'pt.purchased_at <= ?'];
+    const posParams = [range.startIso, range.endIso];
+    appendProductAttributeFilters(posClauses, posParams, filters, 'pt');
+    if (filters.storeId) {
+      posClauses.push('pt.store_id = ?');
+      posParams.push(filters.storeId);
+    }
+    if (filters.dataSource === 'imported') {
+      posClauses.push("pt.data_source = 'imported'");
+    }
+    const posWhere = posClauses.join(' AND ');
+
+    // Strictly separate Verified POS Data (is_simulated = 0) from Simulated POS records
+    const verifiedPosRow = db.prepare(`
+      SELECT
+        COUNT(DISTINCT pt.transaction_ref) AS sales_transactions,
+        COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
+        COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units,
+        COUNT(DISTINCT CASE WHEN pt.quantity > 0 THEN COALESCE(pt.rfid_tag_id, pt.product_id) ELSE NULL END) AS unique_garments_sold,
+        COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.amount ELSE 0 END), 0) AS total_revenue,
+        SUM(CASE WHEN pt.product_id IS NULL OR pt.rfid_tag_id IS NULL THEN 1 ELSE 0 END) AS unmatched_transactions,
+        MAX(pt.purchased_at) AS latest_verified_at
+      FROM pos_transactions pt
+      WHERE pt.is_simulated = 0 AND ${posWhere}
+    `).get(...posParams);
+
+    const posLastSyncAt = db.prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'pos_last_sync_at'`).get()?.setting_value || null;
+    const posProvider = db.prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'pos_provider'`).get()?.setting_value || 'none';
+
+    const simPosRow = db.prepare(`
+      SELECT
+        COUNT(*) AS cnt,
+        COUNT(DISTINCT CASE WHEN pt.quantity > 0 THEN pt.transaction_ref END) AS sales_transactions,
+        COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
+        COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units,
+        COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.amount ELSE 0 END), 0) AS total_revenue,
+        SUM(CASE WHEN pt.data_source = 'imported' THEN 1 ELSE 0 END) AS imported_count
+      FROM pos_transactions pt
+      WHERE pt.is_simulated = 1 AND ${posWhere}
+    `).get(...posParams);
+    const simPosCount = simPosRow?.cnt || 0;
+
+    const prevPosClauses = ['pt.purchased_at >= ?', 'pt.purchased_at <= ?'];
+    const prevPosParams = [range.prevStartIso, range.prevEndIso];
+    appendProductAttributeFilters(prevPosClauses, prevPosParams, filters, 'pt');
+    if (filters.storeId) {
+      prevPosClauses.push('pt.store_id = ?');
+      prevPosParams.push(filters.storeId);
+    }
+    if (filters.dataSource === 'imported') {
+      prevPosClauses.push("pt.data_source = 'imported'");
+    }
+    const prevVerifiedPosRow = db.prepare(`
+      SELECT
+        COUNT(DISTINCT pt.transaction_ref) AS sales_transactions,
+        COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
+        COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units
+      FROM pos_transactions pt
+      WHERE pt.is_simulated = 0 AND ${prevPosClauses.join(' AND ')}
+    `).get(...prevPosParams);
+
+    const prevSimPosRow = db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
+        COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units
+      FROM pos_transactions pt
+      WHERE pt.is_simulated = 1 AND ${prevPosClauses.join(' AND ')}
+    `).get(...prevPosParams);
+
+    const hasVerifiedPos = (verifiedPosRow?.sales_transactions || 0) > 0;
+    const hasSimulatedPos = !hasVerifiedPos && (filters.dataSource !== 'live' && filters.dataSource !== 'physical') && (simPosRow?.sales_transactions || 0) > 0;
+    const simUnitsSold = simPosRow?.units_sold || 0;
+    const simReturnedUnits = simPosRow?.returned_units || 0;
+    const simNetUnitsSold = simUnitsSold - simReturnedUnits;
+    const simReturnRatePct = simUnitsSold > 0
+      ? Number(((simReturnedUnits / simUnitsSold) * 100).toFixed(1))
+      : null;
+
+    const simulatedPosMetrics = {
+      available: hasSimulatedPos || simPosCount > 0,
+      isSynthetic: true,
+      sourceLabel: 'SIMULATED_POS (Synthetic)',
+      currency: 'INR',
+      unitsSold: simUnitsSold,
+      salesTransactions: simPosRow?.sales_transactions || 0,
+      returnedUnits: simReturnedUnits,
+      netUnitsSold: simNetUnitsSold,
+      returnRatePct: simReturnRatePct,
+      totalRevenue: Number((simPosRow?.total_revenue || 0).toFixed(2)),
+      importedRowsCount: simPosRow?.imported_count || 0,
+    };
+    const verifiedUnitsSold = verifiedPosRow?.units_sold || 0;
+    const verifiedReturnedUnits = verifiedPosRow?.returned_units || 0;
+    const verifiedNetUnitsSold = verifiedUnitsSold - verifiedReturnedUnits;
+    const verifiedReturnRatePct = verifiedUnitsSold > 0
+      ? Number(((verifiedReturnedUnits / verifiedUnitsSold) * 100).toFixed(1))
+      : null;
+
+    const prevVerifiedUnitsSold = prevVerifiedPosRow?.units_sold || 0;
+    const prevVerifiedReturnedUnits = prevVerifiedPosRow?.returned_units || 0;
+    const prevVerifiedNetUnitsSold = prevVerifiedUnitsSold - prevVerifiedReturnedUnits;
+
+    const verifiedPosMetrics = {
+      available: hasVerifiedPos,
+      unitsSold: hasVerifiedPos ? verifiedUnitsSold : null,
+      salesTransactions: hasVerifiedPos ? (verifiedPosRow?.sales_transactions || 0) : null,
+      uniqueGarmentsSold: hasVerifiedPos ? (verifiedPosRow?.unique_garments_sold || 0) : null,
+      totalRevenue: hasVerifiedPos ? Number((verifiedPosRow?.total_revenue || 0).toFixed(2)) : null,
+      returnedUnits: hasVerifiedPos ? verifiedReturnedUnits : null,
+      netUnitsSold: hasVerifiedPos ? verifiedNetUnitsSold : null,
+      returnRatePct: hasVerifiedPos ? verifiedReturnRatePct : null,
+      unmatchedTransactions: verifiedPosRow?.unmatched_transactions || 0,
+      latestVerifiedAt: verifiedPosRow?.latest_verified_at || null,
+      posLastSyncAt,
+      posProvider,
+      simulatedPosCount: simPosCount,
+    };
+
+    // Try-on Conversion Rate: POS-matched fitting-room sessions / qualified fitting-room sessions * 100
+    let tryOnConversionRate = null;
+    let prevTryOnConversionRate = null;
+    let matchedFittingSessions = 0;
+    const qualifiedFittingSessions = current.triedCount;
+    if ((hasVerifiedPos || hasSimulatedPos) && qualifiedFittingSessions > 0) {
+      const curSessInfo = buildSessionWhere(filters, range.startIso, range.endIso, 's');
+      const matchedRow = db.prepare(`
+        SELECT COUNT(DISTINCT s.id) AS cnt
+        FROM interaction_sessions s
+        WHERE ${curSessInfo.where}
+          AND s.outcome IN ('TRIED', 'SOLD') AND s.rfid_tag_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM pos_transactions pt
+            WHERE pt.is_simulated = ? AND pt.quantity > 0 AND pt.rfid_tag_id = s.rfid_tag_id
+              AND pt.purchased_at >= s.first_detected_at
+          )
+      `).get(...curSessInfo.params, hasVerifiedPos ? 0 : 1);
+      matchedFittingSessions = matchedRow?.cnt || 0;
+      tryOnConversionRate = Number(((matchedFittingSessions / qualifiedFittingSessions) * 100).toFixed(1));
+    }
+
+    // Sell-through Rate: Net Units Sold / Opening Sellable Inventory * 100
+    const sellThroughRate = hasVerifiedPos && current.totalTaggedGarments > 0
+      ? Number(Math.min(100, Math.max(0, (verifiedNetUnitsSold / current.totalTaggedGarments) * 100)).toFixed(1))
+      : hasSimulatedPos && current.totalTaggedGarments > 0
+        ? Number(Math.min(100, Math.max(0, (Math.max(0, simNetUnitsSold) / current.totalTaggedGarments) * 100)).toFixed(1))
+        : null;
+    const prevSellThroughRate = prevVerifiedUnitsSold > 0 && current.totalTaggedGarments > 0
+      ? Number(Math.min(100, Math.max(0, (prevVerifiedNetUnitsSold / current.totalTaggedGarments) * 100)).toFixed(1))
+      : null;
 
     // Reader counts
     const rClauses = ['r.deleted_at IS NULL', 'r.is_active = 1'];
@@ -336,16 +871,20 @@ export function createAnalyticsService(db) {
     }
     const rWhere = rClauses.join(' AND ');
     const readerRows = db.prepare(`SELECT r.status, COUNT(*) AS cnt FROM rfid_readers r WHERE ${rWhere} GROUP BY r.status`).all(...rParams);
-    const readerStatusMap = { online: 0, offline: 0, warning: 0, unknown: 0 };
+    const readerStatusMap = { online: 0, offline: 0, disconnected: 0, warning: 0, unknown: 0, simulated: 0 };
     for (const row of readerRows) readerStatusMap[row.status] = row.cnt;
     const totalReaders = Object.values(readerStatusMap).reduce((a, b) => a + b, 0);
 
     const curSessW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
     const prevSessW = buildSessionWhere(filters, range.prevStartIso, range.prevEndIso, 's');
 
-    // Daily, Weekly, Monthly Dress Trends
+    // Daily, Weekly, Monthly Dress Trends (including Sales & Try-on counts)
     const dailyTrend = db.prepare(`
-      SELECT substr(s.first_detected_at, 1, 10) AS bucket, COUNT(*) AS sessions, ROUND(AVG(s.duration_sec), 1) AS avg_duration
+      SELECT substr(s.first_detected_at, 1, 10) AS bucket,
+             COUNT(*) AS sessions,
+             SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold,
+             SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried,
+             ROUND(AVG(s.duration_sec), 1) AS avg_duration
       FROM interaction_sessions s
       WHERE ${curSessW.where}
       GROUP BY bucket
@@ -434,18 +973,30 @@ export function createAnalyticsService(db) {
       LIMIT 12
     `).all(...curSessW.params);
 
-    // Department comparison (respecting non-department filters so comparison stays true when switching date/store)
-    const deptBaseFilters = { ...filters, department: '', categoryId: null, subcategory: '', productId: null };
+    // Department comparison across consolidated Men's, Women's & Kids' Wear + internal Boys/Girls/Baby breakdown
+    const deptBaseFilters = { ...filters, department: '', kidsDemographic: '', categoryId: null, subcategory: '', productId: null };
     const menMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'men' }, range.startIso, range.endIso);
     const womenMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'women' }, range.startIso, range.endIso);
+    const kidsMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'kids' }, range.startIso, range.endIso);
+    const boysMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'boys' }, range.startIso, range.endIso);
+    const girlsMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'girls' }, range.startIso, range.endIso);
+    const babyMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'baby' }, range.startIso, range.endIso);
     const prevMen = computePeriodMetrics({ ...deptBaseFilters, department: 'men' }, range.prevStartIso, range.prevEndIso);
     const prevWomen = computePeriodMetrics({ ...deptBaseFilters, department: 'women' }, range.prevStartIso, range.prevEndIso);
+    const prevKids = computePeriodMetrics({ ...deptBaseFilters, department: 'kids' }, range.prevStartIso, range.prevEndIso);
+    const prevBoys = computePeriodMetrics({ ...deptBaseFilters, department: 'boys' }, range.prevStartIso, range.prevEndIso);
+    const prevGirls = computePeriodMetrics({ ...deptBaseFilters, department: 'girls' }, range.prevStartIso, range.prevEndIso);
+    const prevBaby = computePeriodMetrics({ ...deptBaseFilters, department: 'baby' }, range.prevStartIso, range.prevEndIso);
     const deptSessW = buildSessionWhere(deptBaseFilters, range.startIso, range.endIso, 's');
 
     const deptDailyRaw = db.prepare(`
       SELECT substr(s.first_detected_at, 1, 10) AS bucket,
              SUM(CASE WHEN p.department = 'men' THEN 1 ELSE 0 END) AS men,
-             SUM(CASE WHEN p.department = 'women' THEN 1 ELSE 0 END) AS women
+             SUM(CASE WHEN p.department = 'women' THEN 1 ELSE 0 END) AS women,
+             SUM(CASE WHEN p.department IN ('boys', 'girls', 'baby', 'kids') THEN 1 ELSE 0 END) AS kids,
+             SUM(CASE WHEN p.department = 'boys' THEN 1 ELSE 0 END) AS boys,
+             SUM(CASE WHEN p.department = 'girls' THEN 1 ELSE 0 END) AS girls,
+             SUM(CASE WHEN p.department = 'baby' THEN 1 ELSE 0 END) AS baby
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       WHERE ${deptSessW.where}
@@ -454,7 +1005,8 @@ export function createAnalyticsService(db) {
     `).all(...deptSessW.params);
 
     const categoryComparison = db.prepare(`
-      SELECT p.department, c.id AS category_id, c.name AS category_name,
+      SELECT CASE WHEN p.department IN ('boys', 'girls', 'baby') THEN 'kids' ELSE p.department END AS main_department,
+             p.department, c.id AS category_id, c.name AS category_name,
              COUNT(*) AS sessions,
              SUM(s.detection_count) AS detections,
              ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
@@ -470,6 +1022,10 @@ export function createAnalyticsService(db) {
       SELECT z.name AS zone_name, st.name AS store_name,
              SUM(CASE WHEN p.department = 'men' THEN 1 ELSE 0 END) AS men_sessions,
              SUM(CASE WHEN p.department = 'women' THEN 1 ELSE 0 END) AS women_sessions,
+             SUM(CASE WHEN p.department IN ('boys', 'girls', 'baby', 'kids') THEN 1 ELSE 0 END) AS kids_sessions,
+             SUM(CASE WHEN p.department = 'boys' THEN 1 ELSE 0 END) AS boys_sessions,
+             SUM(CASE WHEN p.department = 'girls' THEN 1 ELSE 0 END) AS girls_sessions,
+             SUM(CASE WHEN p.department = 'baby' THEN 1 ELSE 0 END) AS baby_sessions,
              COUNT(*) AS total_sessions
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
@@ -478,32 +1034,48 @@ export function createAnalyticsService(db) {
       WHERE ${deptSessW.where}
       GROUP BY z.id
       ORDER BY total_sessions DESC
-      LIMIT 10
+      LIMIT 12
     `).all(...deptSessW.params);
 
     const departmentDistribution = [
       { department: 'women', label: "Women's Wear", sessions: womenMetrics.totalSessions, avg_duration_sec: womenMetrics.avgDurationSec },
       { department: 'men', label: "Men's Wear", sessions: menMetrics.totalSessions, avg_duration_sec: menMetrics.avgDurationSec },
+      { department: 'kids', label: "Kids' Wear", sessions: kidsMetrics.totalSessions, avg_duration_sec: kidsMetrics.avgDurationSec },
     ];
 
-    const weekdayVsWeekend = db.prepare(`
-      SELECT CASE WHEN CAST(strftime('%w', s.first_detected_at) AS INTEGER) IN (0, 6) THEN 'Weekend' ELSE 'Weekday' END AS day_type,
-             COUNT(*) AS sessions,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
-      FROM interaction_sessions s
-      WHERE ${curSessW.where}
-      GROUP BY day_type
-    `).all(...curSessW.params);
-
     const readersFleet = db.prepare(`
-      SELECT r.id, r.reader_code, r.name, r.status, r.last_heartbeat_at, r.is_live_hardware,
-             st.name AS store_name, z.name AS zone_name
+      SELECT r.id, r.reader_code, r.name, r.status, r.pipeline, r.integration_mode, r.last_heartbeat_at, r.last_event_at, r.is_live_hardware,
+             st.name AS store_name, z.name AS zone_name, z.code AS zone_code,
+             COUNT(DISTINCT CASE WHEN e.status = 'processed' THEN e.tag_epc ELSE NULL END) AS epc_read_volume,
+             SUM(CASE WHEN e.status = 'processed' THEN 1 ELSE 0 END) AS processed_reads,
+             SUM(CASE WHEN e.status IN ('error', 'ignored') THEN 1 ELSE 0 END) AS missed_reads,
+             SUM(CASE WHEN e.status = 'duplicate' THEN 1 ELSE 0 END) AS duplicate_reads,
+             ROUND(AVG(CASE WHEN e.status = 'processed' AND e.rssi IS NOT NULL THEN e.rssi ELSE NULL END), 1) AS avg_rssi
       FROM rfid_readers r
       LEFT JOIN stores st ON st.id = r.store_id
       LEFT JOIN store_zones z ON z.id = r.store_zone_id
+      LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id
       WHERE ${rWhere}
-      ORDER BY CASE r.status WHEN 'offline' THEN 0 WHEN 'warning' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END, r.reader_code ASC
-    `).all(...rParams);
+      GROUP BY r.id
+      ORDER BY r.is_live_hardware DESC, CASE r.status WHEN 'offline' THEN 0 WHEN 'disconnected' THEN 1 WHEN 'warning' THEN 2 WHEN 'unknown' THEN 3 WHEN 'simulated' THEN 4 ELSE 5 END, r.reader_code ASC
+    `).all(...rParams).map((r) => ({
+      ...r,
+      isSimulated: !r.is_live_hardware || r.status === 'simulated' || r.pipeline === 'simulation' || r.integration_mode === 'simulation',
+    }));
+
+    const evW = buildEventWhere(filters, range.startIso, range.endIso, 'e');
+    const recentEvents = db.prepare(`
+      SELECT e.id, e.event_uid, e.tag_epc, e.reader_code, e.event_type, e.status, e.rssi,
+             e.event_timestamp, e.pipeline, e.data_source_label, e.is_simulated, e.is_baseline,
+             p.name AS product_name, p.sku AS product_sku, p.department,
+             z.code AS zone_code, z.name AS zone_name
+      FROM rfid_events e
+      LEFT JOIN products p ON p.id = e.product_id
+      LEFT JOIN store_zones z ON z.id = e.store_zone_id
+      WHERE ${evW.where}
+      ORDER BY e.event_timestamp DESC, e.id DESC
+      LIMIT 50
+    `).all(...evW.params);
 
     const productDistribution = rankedProducts.map((d) => ({
       id: d.id,
@@ -531,27 +1103,9 @@ export function createAnalyticsService(db) {
       ORDER BY sessions DESC
     `).all(...curSessW.params);
 
-    // Peak Fashion Interaction Hours + Daypart summary
-    const rawHours = db.prepare(`
-      SELECT CAST(strftime('%H', s.first_detected_at) AS INTEGER) AS hour_utc,
-             COUNT(*) AS sessions
-      FROM interaction_sessions s
-      WHERE ${curSessW.where}
-      GROUP BY hour_utc
-      ORDER BY hour_utc ASC
-    `).all(...curSessW.params);
-    const hourMap = new Map(rawHours.map((h) => [h.hour_utc, h.sessions]));
-    const peakHours = Array.from({ length: 24 }, (_, hour) => ({
-      hour,
-      label: `${String(hour).padStart(2, '0')}:00`,
-      sessions: hourMap.get(hour) || 0,
-    }));
-
-    const dayparts = [
-      { label: 'Morning (06:00–11:59)', sessions: peakHours.filter((h) => h.hour >= 6 && h.hour < 12).reduce((a, b) => a + b.sessions, 0) },
-      { label: 'Afternoon (12:00–16:59)', sessions: peakHours.filter((h) => h.hour >= 12 && h.hour < 17).reduce((a, b) => a + b.sessions, 0) },
-      { label: 'Evening (17:00–22:59)', sessions: peakHours.filter((h) => h.hour >= 17 && h.hour < 23).reduce((a, b) => a + b.sessions, 0) },
-    ];
+    // Peak Fashion Interaction Hours + Daypart summary in boutique configured timezone
+    const temporal = computeLocalTemporalStats(curSessW.where, curSessW.params);
+    const { peakHours, dayparts, weekdayVsWeekend } = temporal;
 
     const insights = generateInsights({
       current,
@@ -563,17 +1117,247 @@ export function createAnalyticsService(db) {
       range,
       menMetrics,
       womenMetrics,
+      timezone,
     });
 
     const simCount = db.prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curSessW.where} AND s.is_simulated = 1`).get(...curSessW.params).cnt;
-    const deptScopeLabel = filters.department === 'men' ? "Men's Wear" : filters.department === 'women' ? "Women's Wear" : "Men's & Women's Fashion";
+    const liveCount = db.prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curSessW.where} AND s.is_simulated = 0`).get(...curSessW.params).cnt;
+    const deptScopeLabel = DEPARTMENT_LABELS[filters.department] || 'All Fashion Departments';
+
+    const dbHealthRow = filters.storeId
+      ? db.prepare(`
+          SELECT
+            COUNT(*) AS total_sessions_db,
+            SUM(CASE WHEN is_simulated = 0 THEN 1 ELSE 0 END) AS live_sessions_db,
+            SUM(CASE WHEN is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_sessions_db,
+            MAX(first_detected_at) AS latest_session_at
+          FROM interaction_sessions
+          WHERE store_id = ?
+        `).get(filters.storeId)
+      : db.prepare(`
+          SELECT
+            COUNT(*) AS total_sessions_db,
+            SUM(CASE WHEN is_simulated = 0 THEN 1 ELSE 0 END) AS live_sessions_db,
+            SUM(CASE WHEN is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_sessions_db,
+            MAX(first_detected_at) AS latest_session_at
+          FROM interaction_sessions
+        `).get();
+    const latestEventRow = db.prepare(`
+      SELECT MAX(event_timestamp) AS latest_event_at
+      FROM rfid_events
+      WHERE status = 'processed'
+    `).get();
+
+    const storeScopedWindowCount = filters.storeId
+      ? db.prepare(`
+          SELECT COUNT(*) AS cnt FROM interaction_sessions s
+          WHERE s.first_detected_at >= ? AND s.first_detected_at <= ? AND s.store_id = ?
+        `).get(range.startIso, range.endIso, filters.storeId).cnt
+      : db.prepare(`
+          SELECT COUNT(*) AS cnt FROM interaction_sessions s
+          WHERE s.first_detected_at >= ? AND s.first_detected_at <= ?
+        `).get(range.startIso, range.endIso).cnt;
+
+    let reasonCode = 'ok';
+    let reasonMessage = '';
+    if (range.invalidRange) {
+      reasonCode = 'invalid_date_range';
+      reasonMessage = 'Start date is later than end date. Adjust the custom date range to load analytics.';
+    } else if (current.totalSessions === 0) {
+      if ((dbHealthRow.total_sessions_db || 0) === 0) {
+        reasonCode = 'no_data';
+        reasonMessage = 'No qualified RFID interaction sessions have been recorded in the database yet.';
+      } else if (filters.dataSource === 'live' && (dbHealthRow.live_sessions_db || 0) === 0) {
+        reasonCode = 'live_only_no_hardware';
+        reasonMessage = `Live Hardware Only filter is active, but zero live hardware reads have been ingested (${(dbHealthRow.simulated_sessions_db || 0).toLocaleString()} simulated sessions exist).`;
+      } else if (storeScopedWindowCount > 0) {
+        reasonCode = 'filter_no_match';
+        reasonMessage = `${storeScopedWindowCount.toLocaleString()} sessions occurred in this date window, but none matched your active attribute, zone, or collection filters.`;
+      } else {
+        reasonCode = 'no_activity_in_window';
+        reasonMessage = dbHealthRow.latest_session_at
+          ? `No qualifying RFID detections were recorded between ${range.startIso.slice(0, 10)} and ${range.endIso.slice(0, 10)}. Latest recorded session was on ${dbHealthRow.latest_session_at.slice(0, 10)}.`
+          : 'No qualifying RFID detections were recorded in the selected date range.';
+      }
+    }
+
+    // 7. Data Quality & Garment Lifecycle Integrity Alerts
+    const dataQualityAlerts = [];
+
+    if (!hasVerifiedPos) {
+      dataQualityAlerts.push({
+        id: 'pos-unavailable',
+        severity: 'warning',
+        title: 'Verified POS purchase data is unavailable',
+        explanation: simPosCount > 0
+          ? `Only simulated POS test records (${simPosCount}) and RFID sales-zone events (${current.soldCount}) exist. RFID detections alone cannot prove purchase.`
+          : 'No verified POS transactions (is_simulated = 0) are integrated for this period.',
+        recommendedAction: 'Integrate live Point-of-Sale checkout & return webhooks to unlock Verified Units Sold, Revenue, Try-on Conversion, and Sell-through Rate.',
+        count: simPosCount,
+      });
+    }
+
+    if (current.soldCount > current.totalTaggedGarments && current.totalTaggedGarments > 0) {
+      dataQualityAlerts.push({
+        id: 'sales-exceed-tagged',
+        severity: 'warning',
+        title: `Recorded sales events (${current.soldCount.toLocaleString()}) exceed tagged garments (${current.totalTaggedGarments.toLocaleString()})`,
+        explanation: 'Cumulative sales events can exceed current tagged inventory over time when multiple events occur per SKU or if a garment is recorded sold without a return lifecycle.',
+        recommendedAction: 'Audit garment-level EPC lifecycles and reconcile cumulative POS transactions against opening sellable stock.',
+        count: current.soldCount - current.totalTaggedGarments,
+      });
+    }
+
+    const doubleSoldRow = db.prepare(`
+      SELECT COUNT(*) AS cnt FROM (
+        SELECT s.rfid_tag_id
+        FROM interaction_sessions s
+        WHERE ${curSessW.where} AND s.outcome = 'SOLD' AND s.rfid_tag_id IS NOT NULL
+        GROUP BY s.rfid_tag_id
+        HAVING COUNT(*) > 1
+          AND NOT EXISTS (
+            SELECT 1 FROM interaction_sessions sr
+            WHERE sr.rfid_tag_id = s.rfid_tag_id AND sr.outcome = 'RETURNED' AND sr.is_qualified = 1
+          )
+      )
+    `).get(...curSessW.params);
+    if ((doubleSoldRow?.cnt || 0) > 0) {
+      dataQualityAlerts.push({
+        id: 'double-sold-garment',
+        severity: 'critical',
+        title: `${doubleSoldRow.cnt} physical garment${doubleSoldRow.cnt > 1 ? 's' : ''} recorded as sold multiple times without return`,
+        explanation: 'A single physical EPC cannot be sold twice without a valid return and resale lifecycle.',
+        recommendedAction: 'Review flagged EPC timelines in Administration → Data Quality and deduplicate repeat checkout-zone reads.',
+        count: doubleSoldRow.cnt,
+      });
+    }
+
+    const unmappedEventsCnt = db.prepare(`
+      SELECT COUNT(*) AS cnt FROM rfid_events e
+      WHERE ${evW.where} AND (e.product_id IS NULL OR e.rfid_tag_id IS NULL)
+    `).get(...evW.params)?.cnt || 0;
+    if (unmappedEventsCnt > 0) {
+      dataQualityAlerts.push({
+        id: 'unmapped-rfid-events',
+        severity: 'warning',
+        title: `${unmappedEventsCnt.toLocaleString()} RFID event${unmappedEventsCnt > 1 ? 's' : ''} lack a valid garment identifier`,
+        explanation: 'Unmapped EPC reads cannot be attributed to a catalog SKU or garment lifecycle.',
+        recommendedAction: 'Map unknown EPCs in Product Management → RFID EPC Mapping or archive non-store tags.',
+        count: unmappedEventsCnt,
+      });
+    }
+
+    const dupEpcCnt = db.prepare(`SELECT COUNT(*) AS cnt FROM (SELECT epc FROM rfid_tags GROUP BY epc HAVING COUNT(*) > 1)`).get()?.cnt || 0;
+    if (dupEpcCnt > 0) {
+      dataQualityAlerts.push({
+        id: 'duplicate-epc',
+        severity: 'critical',
+        title: `${dupEpcCnt} duplicate EPC identifier${dupEpcCnt > 1 ? 's' : ''} detected in tag registry`,
+        explanation: 'Duplicate EPCs cause conflicting zone attribution and inaccurate garment counts.',
+        recommendedAction: 'Deactivate duplicate tag assignments in RFID EPC Mapping.',
+        count: dupEpcCnt,
+      });
+    }
+
+    const dupPosCnt = db.prepare(`SELECT COUNT(*) AS cnt FROM (SELECT transaction_ref FROM pos_transactions GROUP BY transaction_ref HAVING COUNT(*) > 1)`).get()?.cnt || 0;
+    if (dupPosCnt > 0) {
+      dataQualityAlerts.push({
+        id: 'duplicate-pos-tx',
+        severity: 'critical',
+        title: `${dupPosCnt} duplicate POS transaction reference${dupPosCnt > 1 ? 's' : ''} detected`,
+        explanation: 'Duplicate transaction IDs inflate Units Sold and Revenue.',
+        recommendedAction: 'Deduplicate POS transaction ingestion by unique transaction_ref.',
+        count: dupPosCnt,
+      });
+    }
+
+    const orphanReturnsCnt = db.prepare(`
+      SELECT COUNT(*) AS cnt
+      FROM interaction_sessions s
+      WHERE ${curSessW.where} AND s.outcome = 'RETURNED' AND s.rfid_tag_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM interaction_sessions ss
+          WHERE ss.rfid_tag_id = s.rfid_tag_id AND ss.outcome = 'SOLD' AND ss.first_detected_at <= s.first_detected_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pos_transactions pt
+          WHERE pt.rfid_tag_id = s.rfid_tag_id AND pt.quantity > 0 AND pt.purchased_at <= s.first_detected_at
+        )
+    `).get(...curSessW.params)?.cnt || 0;
+    if (orphanReturnsCnt > 0) {
+      dataQualityAlerts.push({
+        id: 'orphan-returns',
+        severity: 'info',
+        title: `${orphanReturnsCnt.toLocaleString()} return-to-rack event${orphanReturnsCnt > 1 ? 's' : ''} without a matching prior sale`,
+        explanation: 'These reflect garments returned from fitting rooms or customer handling back to display racks, not financial POS returns.',
+        recommendedAction: 'Keep display-rack return events separate from verified POS financial returns.',
+        count: orphanReturnsCnt,
+      });
+    }
+
+    const invMismatchCnt = db.prepare(`
+      SELECT COUNT(DISTINCT p.id) AS cnt
+      FROM products p
+      JOIN rfid_tags t ON t.product_id = p.id
+      WHERE p.deleted_at IS NULL AND p.stock_status = 'out_of_stock'
+        AND EXISTS (
+          SELECT 1 FROM interaction_sessions s
+          WHERE s.product_id = p.id AND s.first_detected_at >= ? AND s.first_detected_at <= ?
+        )
+    `).get(range.startIso, range.endIso)?.cnt || 0;
+    if (invMismatchCnt > 0) {
+      dataQualityAlerts.push({
+        id: 'inventory-mismatch',
+        severity: 'warning',
+        title: `${invMismatchCnt} out-of-stock SKU${invMismatchCnt > 1 ? 's' : ''} still showing active RFID detections`,
+        explanation: 'Catalog stock status is marked out_of_stock while tagged garments are still being detected on the floor.',
+        recommendedAction: 'Reconcile physical cycle count with catalog stock_status in Product Management.',
+        count: invMismatchCnt,
+      });
+    }
+
+    const historicalDailySummary = db.prepare(`
+      SELECT summary_date, reader_event_count, mirror_session_count, pos_transaction_count, data_status
+      FROM historical_daily_summaries
+      ORDER BY summary_date ASC
+    `).all();
 
     return {
       range,
+      timezone,
       rules,
+      verifiedPosMetrics,
+      simulatedPosMetrics,
+      historicalDailySummary,
+      dataQualityAlerts,
+      dataClassifications: {
+        rfidDetectedEvents: current.totalDetections,
+        simulatedSalesEvents: simCount > 0 ? current.soldCount : 0,
+        verifiedPosSales: verifiedPosRow?.sales_transactions || 0,
+        verifiedReturns: verifiedReturnedUnits,
+        unmatchedTransactions: verifiedPosRow?.unmatched_transactions || 0,
+        simulatedSessions: simCount,
+        rfidObservedSessions: liveCount,
+        posVerifiedTransactions: verifiedPosRow?.sales_transactions || 0,
+      },
+      dataFreshness: {
+        latestRfidEventAt: latestEventRow.latest_event_at || null,
+        latestSessionAt: dbHealthRow.latest_session_at || null,
+        latestVerifiedPosAt: verifiedPosRow?.latest_verified_at || null,
+        posLastSyncAt: posLastSyncAt || null,
+        validationStatus: dataQualityAlerts.some((a) => a.severity === 'critical')
+          ? 'attention_required'
+          : hasVerifiedPos
+            ? 'verified'
+            : 'pos_pending',
+      },
       departmentComparison: {
         men: { ...menMetrics, previousSessions: prevMen.totalSessions, growthPct: calcGrowthPct(menMetrics.totalSessions, prevMen.totalSessions) },
         women: { ...womenMetrics, previousSessions: prevWomen.totalSessions, growthPct: calcGrowthPct(womenMetrics.totalSessions, prevWomen.totalSessions) },
+        kids: { ...kidsMetrics, previousSessions: prevKids.totalSessions, growthPct: calcGrowthPct(kidsMetrics.totalSessions, prevKids.totalSessions) },
+        boys: { ...boysMetrics, previousSessions: prevBoys.totalSessions, growthPct: calcGrowthPct(boysMetrics.totalSessions, prevBoys.totalSessions) },
+        girls: { ...girlsMetrics, previousSessions: prevGirls.totalSessions, growthPct: calcGrowthPct(girlsMetrics.totalSessions, prevGirls.totalSessions) },
+        baby: { ...babyMetrics, previousSessions: prevBaby.totalSessions, growthPct: calcGrowthPct(babyMetrics.totalSessions, prevBaby.totalSessions) },
         dailySeries: deptDailyRaw,
         categoryComparison,
         zoneComparison: deptZoneComparison,
@@ -581,69 +1365,194 @@ export function createAnalyticsService(db) {
       dataNotice: {
         containsSimulatedData: simCount > 0,
         simulatedSessionsCount: simCount,
+        liveSessionsCount: liveCount,
         totalSessionsCount: current.totalSessions,
         methodologyNote: `All metrics reflect active ${deptScopeLabel} RFID telemetry. Qualified sessions group consecutive reads using configurable inactivity rules and do not identify individual shoppers.`,
+        dataAvailability: {
+          reasonCode,
+          reasonMessage,
+          invalidRange: Boolean(range.invalidRange),
+          latestSessionAt: dbHealthRow.latest_session_at || null,
+          latestEventAt: latestEventRow.latest_event_at || null,
+          totalSessionsInDb: dbHealthRow.total_sessions_db || 0,
+          liveSessionsInDb: dbHealthRow.live_sessions_db || 0,
+          simulatedSessionsInDb: dbHealthRow.simulated_sessions_db || 0,
+          totalReaders,
+          onlineReaders: readerStatusMap.online,
+          warningReaders: readerStatusMap.warning,
+          offlineReaders: readerStatusMap.offline,
+        },
       },
       kpis: [
         {
           id: 'total_detections',
-          title: 'Total RFID Detections – Fashion Products',
+          title: 'Total RFID Detections',
           value: current.totalDetections,
           previousValue: previous.totalDetections,
           changePct: calcGrowthPct(current.totalDetections, previous.totalDetections),
           unit: 'reads',
-          definition: 'Total valid RFID tag detection events mapped to active fashion products.',
+          definition: 'Total valid RFID tag detection events mapped to active fashion garments.',
+        },
+        {
+          id: 'total_tagged_garments',
+          title: 'Total Tagged Garments',
+          value: current.totalTaggedGarments,
+          subValue: `${current.totalCatalogProducts} active SKUs in catalog`,
+          previousValue: null,
+          changePct: null,
+          unit: 'garments',
+          definition: 'Active fashion garments with assigned RFID EPC tags in selected store/collection scope.',
         },
         {
           id: 'total_sessions',
-          title: 'Total Product Interaction Sessions',
-          value: current.totalSessions,
-          previousValue: previous.totalSessions,
-          changePct: calcGrowthPct(current.totalSessions, previous.totalSessions),
+          title: 'Qualified Product Interactions',
+          value: current.qualifiedSessions,
+          previousValue: previous.qualifiedSessions,
+          changePct: calcGrowthPct(current.qualifiedSessions, previous.qualifiedSessions),
           unit: 'sessions',
-          definition: `Qualified garment pickup/interaction sessions (${rules.inactivityTimeoutSec}s inactivity timeout).`,
+          definition: `Sessions satisfying configured qualification rules (${rules.inactivityTimeoutSec}s inactivity timeout).`,
         },
         {
           id: 'unique_dresses',
-          title: 'Unique Products Interacted With',
-          value: current.uniqueProducts,
-          subValue: `${current.uniqueProducts} of ${current.totalCatalogProducts} active catalog SKUs`,
-          previousValue: previous.uniqueProducts,
-          changePct: calcGrowthPct(current.uniqueProducts, previous.uniqueProducts),
-          unit: 'SKUs',
-          definition: 'Distinct fashion SKUs with at least one qualified interaction session in period.',
+          title: 'Unique Products Detected',
+          value: current.uniqueEpcsDetected,
+          subValue: `${current.uniqueProducts} of ${current.totalCatalogProducts} catalog SKUs`,
+          previousValue: previous.uniqueEpcsDetected,
+          changePct: calcGrowthPct(current.uniqueEpcsDetected, previous.uniqueEpcsDetected),
+          unit: 'EPCs',
+          definition: 'Distinct RFID EPCs detected in valid events during the selected period.',
         },
         {
           id: 'avg_duration',
-          title: 'Average Product Interaction Duration',
+          title: 'Average Interaction Duration',
           value: current.avgDurationSec,
           previousValue: previous.avgDurationSec,
-          changePct: calcGrowthPct(current.avgDurationSec, previous.avgDurationSec),
+          changePct: current.avgDurationSec !== null && previous.avgDurationSec !== null ? calcGrowthPct(current.avgDurationSec, previous.avgDurationSec) : null,
           unit: 'sec',
-          subValue: `Median: ${current.medianDurationSec}s • ${current.longCount} deep (>60s)`,
-          definition: 'Mean elapsed duration per qualified product interaction session (single-ping pickups count as 0s).',
+          subValue: current.totalSessions > 0 ? `Median: ${current.medianDurationSec}s • ${current.longCount} deep (>60s)` : 'No qualifying sessions',
+          definition: 'Total valid session duration divided by valid interaction sessions (N/A when zero sessions).',
         },
         {
           id: 'repeat_rate',
-          title: 'Repeat Product Interaction Rate',
+          title: 'Repeat Garment Engagement',
           value: current.repeatInteractionRate,
           previousValue: previous.totalSessions > 0 ? previous.repeatInteractionRate : null,
-          changePct: previous.totalSessions > 0 ? calcGrowthPct(current.repeatInteractionRate, previous.repeatInteractionRate) : null,
+          changePct: current.repeatInteractionRate !== null && previous.repeatInteractionRate !== null ? calcGrowthPct(current.repeatInteractionRate, previous.repeatInteractionRate) : null,
           unit: '%',
-          subValue: `${current.repeatNumerator} of ${current.repeatDenominator} interacted products`,
-          definition: `Share of interacted SKUs (${current.repeatNumerator}/${current.repeatDenominator}) with >1 qualified session in period.`,
-        },
-        {
-          id: 'active_readers',
-          title: 'Active RFID Readers',
-          value: readerStatusMap.online,
-          subValue: `${totalReaders} configured • ${readerStatusMap.warning} warn • ${readerStatusMap.offline} offline`,
-          previousValue: null,
-          changePct: null,
-          unit: 'readers',
-          definition: 'RFID readers currently reporting online status across boutique zones.',
+          subValue: current.repeatDenominator > 0 ? `${current.repeatNumerator} of ${current.repeatDenominator} garments` : 'No interacted garments',
+          definition: current.repeatDenominator > 0
+            ? `Garments with >1 qualifying session (${current.repeatNumerator}/${current.repeatDenominator}) divided by garments with >=1 qualifying session.`
+            : 'Garments with multiple qualifying sessions divided by garments with >=1 qualifying session.',
         },
       ],
+      outcomeKpis: [
+        {
+          id: 'sold_items',
+          title: hasVerifiedPos ? 'Verified Units Sold' : hasSimulatedPos ? 'Simulated POS Units Sold' : 'Recorded Sales Events',
+          outcome: 'SOLD',
+          value: hasVerifiedPos ? verifiedUnitsSold : hasSimulatedPos ? simUnitsSold : current.soldCount,
+          previousValue: hasVerifiedPos
+            ? prevVerifiedUnitsSold
+            : hasSimulatedPos
+              ? (prevSimPosRow?.units_sold || 0)
+              : previous.soldCount,
+          changePct: hasVerifiedPos
+            ? calcGrowthPct(verifiedUnitsSold, prevVerifiedUnitsSold)
+            : hasSimulatedPos
+              ? calcGrowthPct(simUnitsSold, prevSimPosRow?.units_sold || 0)
+              : calcGrowthPct(current.soldCount, previous.soldCount),
+          unit: (hasVerifiedPos || hasSimulatedPos) ? 'units' : 'events',
+          subValue: hasSimulatedPos ? `₹${Math.round(simPosRow?.total_revenue || 0).toLocaleString('en-IN')} (${simPosRow?.sales_transactions || 0} SIMULATED_POS tx)` : undefined,
+          dataSource: hasVerifiedPos ? 'POS Verified Data' : hasSimulatedPos ? 'SIMULATED_POS (Synthetic)' : (simCount > 0 ? 'Simulated RFID / POS' : 'RFID Observed Data'),
+          provenance: hasVerifiedPos ? 'verified' : (simCount > 0 || hasSimulatedPos ? 'simulated' : 'observed'),
+          definition: hasVerifiedPos
+            ? 'Sum of quantities from verified completed POS sales transactions (is_simulated = 0).'
+            : hasSimulatedPos
+              ? 'Units sold calculated strictly from SIMULATED_POS synthetic sales records (not inferred from RFID detections).'
+              : 'Recorded sales-related events from simulated telemetry. Does not represent verified unique POS purchases.',
+        },
+        {
+          id: 'tried_items',
+          title: 'Try-on Sessions',
+          outcome: 'TRIED',
+          value: current.triedCount,
+          previousValue: previous.triedCount,
+          changePct: calcGrowthPct(current.triedCount, previous.triedCount),
+          unit: 'sessions',
+          dataSource: liveCount > 0 && simCount === 0 ? 'RFID Observed Data' : 'Simulated RFID Data',
+          provenance: liveCount > 0 && simCount === 0 ? 'observed' : 'simulated',
+          definition: 'Garment-level sessions with fitting-room or Smart Mirror zone detection evidence. Never counted as purchases or unique shoppers.',
+        },
+        {
+          id: 'returned_items',
+          title: hasVerifiedPos ? 'Verified Returned Units' : (hasSimulatedPos && simReturnedUnits > 0) ? 'Simulated POS Returns' : 'Return Events',
+          outcome: 'RETURNED',
+          value: hasVerifiedPos ? verifiedReturnedUnits : (hasSimulatedPos && simReturnedUnits > 0) ? simReturnedUnits : current.returnedCount,
+          previousValue: hasVerifiedPos ? prevVerifiedReturnedUnits : (hasSimulatedPos && simReturnedUnits > 0) ? (prevSimPosRow?.returned_units || 0) : previous.returnedCount,
+          changePct: hasVerifiedPos
+            ? calcGrowthPct(verifiedReturnedUnits, prevVerifiedReturnedUnits)
+            : (hasSimulatedPos && simReturnedUnits > 0)
+              ? calcGrowthPct(simReturnedUnits, prevSimPosRow?.returned_units || 0)
+              : calcGrowthPct(current.returnedCount, previous.returnedCount),
+          unit: (hasVerifiedPos || (hasSimulatedPos && simReturnedUnits > 0)) ? 'units' : 'events',
+          dataSource: hasVerifiedPos ? 'POS Verified Data' : (hasSimulatedPos && simReturnedUnits > 0) ? 'SIMULATED_POS (Synthetic)' : (simCount > 0 ? 'Simulated RFID Data' : 'RFID Observed Data'),
+          provenance: hasVerifiedPos ? 'verified' : (simCount > 0 || hasSimulatedPos ? 'simulated' : 'observed'),
+          definition: hasVerifiedPos
+            ? 'Number of units actually returned in verified POS records.'
+            : (hasSimulatedPos && simReturnedUnits > 0)
+              ? 'Returned garment units from SIMULATED_POS synthetic records.'
+              : `Garments returning to display racks under configured return rule (${rules.returnRuleThresholdSec}s). Not financial POS returns.`,
+        },
+        {
+          id: 'unclassified_items',
+          title: 'Unclassified Items',
+          outcome: 'UNCLASSIFIED',
+          value: current.unclassifiedCount,
+          previousValue: previous.unclassifiedCount,
+          changePct: calcGrowthPct(current.unclassifiedCount, previous.unclassifiedCount),
+          unit: 'sessions',
+          dataSource: liveCount > 0 && simCount === 0 ? 'RFID Observed Data' : 'Simulated RFID Data',
+          provenance: liveCount > 0 && simCount === 0 ? 'observed' : 'simulated',
+          definition: 'Sessions without sufficient POS, fitting-room, or return evidence.',
+        },
+      ],
+      executiveRateKpis: [
+        {
+          id: 'try_on_conversion_rate',
+          title: 'Try-on Conversion Rate',
+          value: tryOnConversionRate,
+          previousValue: prevTryOnConversionRate,
+          changePct: tryOnConversionRate !== null && prevTryOnConversionRate !== null
+            ? Number((tryOnConversionRate - prevTryOnConversionRate).toFixed(1))
+            : null,
+          unit: '%',
+          available: tryOnConversionRate !== null,
+          dataSource: hasVerifiedPos ? 'POS + RFID Linked' : hasSimulatedPos ? 'SIMULATED_POS + RFID (Synthetic)' : 'POS Integration Required',
+          provenance: tryOnConversionRate !== null ? (hasVerifiedPos ? 'verified' : 'simulated') : 'unavailable',
+          subValue: tryOnConversionRate !== null
+            ? `${matchedFittingSessions} ${hasVerifiedPos ? 'POS-matched' : 'SIMULATED_POS-matched'} / ${qualifiedFittingSessions} fitting sessions`
+            : 'POS integration required to calculate this metric.',
+          definition: 'POS-matched fitting-room sessions ÷ qualified fitting-room sessions × 100.',
+        },
+        {
+          id: 'sell_through_rate',
+          title: 'Sell-through Rate',
+          value: sellThroughRate,
+          previousValue: prevSellThroughRate,
+          changePct: sellThroughRate !== null && prevSellThroughRate !== null
+            ? Number((sellThroughRate - prevSellThroughRate).toFixed(1))
+            : null,
+          unit: '%',
+          available: sellThroughRate !== null,
+          dataSource: hasVerifiedPos ? 'POS + Inventory Verified' : hasSimulatedPos ? 'SIMULATED_POS + Inventory (Synthetic)' : 'POS Integration Required',
+          provenance: sellThroughRate !== null ? (hasVerifiedPos ? 'verified' : 'simulated') : 'unavailable',
+          subValue: sellThroughRate !== null
+            ? `${hasVerifiedPos ? verifiedNetUnitsSold : Math.max(0, simNetUnitsSold)} ${hasVerifiedPos ? 'verified' : 'simulated'} net sold / ${current.totalTaggedGarments} opening inventory`
+            : 'POS integration required to calculate this metric.',
+          definition: 'Net units sold during the selected period ÷ eligible opening inventory × 100.',
+        },
+      ],
+      recentEvents,
       charts: {
         interactionTrend: {
           daily: dailyTrend,
@@ -680,7 +1589,7 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function generateInsights({ current, previous, zonePerformance, topProducts, peakHours, readerStatusMap, range, menMetrics, womenMetrics }) {
+  function generateInsights({ current, previous, zonePerformance, topProducts, peakHours, readerStatusMap, range, menMetrics, womenMetrics, timezone }) {
     const insights = [];
     if (current.totalSessions === 0) {
       insights.push({
@@ -724,7 +1633,7 @@ export function createAnalyticsService(db) {
         type: 'product',
         severity: 'success',
         title: `Most Interacted SKU: ${topD.name}`,
-        summary: `${topD.name} (${topD.department === 'men' ? "Men's" : "Women's"} • ${topD.category_name || topD.subcategory || 'Fashion'}, ${topD.size || '-'}) recorded ${topD.sessions} sessions at ${topD.avg_duration_sec}s average engagement.`,
+        summary: `${topD.name} (${DEPARTMENT_LABELS[topD.department] || topD.department || 'Apparel'} • ${topD.category_name || topD.subcategory || 'Fashion'}, ${topD.size || '-'}) recorded ${topD.sessions} sessions at ${topD.avg_duration_sec}s average engagement.`,
         metric: `${topD.sessions} sessions`,
       });
     }
@@ -733,11 +1642,12 @@ export function createAnalyticsService(db) {
     if (sortedHours[0]?.sessions > 0) {
       const topHour = sortedHours[0];
       const nextHour = (topHour.hour + 1) % 24;
+      const tzLabel = timezone?.shortLabel || 'Boutique Local Time';
       insights.push({
         type: 'peak_hour',
         severity: 'info',
-        title: `Peak Shopping Hour: ${topHour.label}–${String(nextHour).padStart(2, '0')}:00 UTC`,
-        summary: `Customer garment interactions peaked at ${topHour.label} UTC with ${topHour.sessions} qualified sessions over the ${range.spanDays}-day window.`,
+        title: `Peak Activity Hour: ${topHour.label}–${String(nextHour).padStart(2, '0')}:00`,
+        summary: `Garment interaction volume peaked at ${topHour.label} (${tzLabel}) with ${topHour.sessions} qualified sessions over the ${range.spanDays}-day window.`,
         metric: `${topHour.sessions} sessions`,
       });
     }
@@ -768,7 +1678,8 @@ export function createAnalyticsService(db) {
 
   function getInteractionAnalytics(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const range = resolveDateRange(rawFilters);
+    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const rules = getSessionizationRules(db);
     const current = computePeriodMetrics(filters, range.startIso, range.endIso);
     const sessW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
@@ -792,6 +1703,10 @@ export function createAnalyticsService(db) {
     if (rawFilters.classification) {
       extraClauses.push('s.classification = ?');
       extraParams.push(rawFilters.classification);
+    }
+    if (rawFilters.outcome) {
+      extraClauses.push('s.outcome = ?');
+      extraParams.push(String(rawFilters.outcome).toUpperCase());
     }
     if (rawFilters.search) {
       const q = `%${String(rawFilters.search).trim()}%`;
@@ -817,8 +1732,11 @@ export function createAnalyticsService(db) {
              COALESCE(p.size, p.dress_size) AS size,
              COALESCE(p.color, p.dress_color) AS color,
              p.dress_type, p.dress_size, p.dress_color,
-             t.epc AS tag_epc, st.name AS store_name, z.name AS zone_name,
-             pz.name AS previous_zone_name, r.reader_code, r.name AS reader_name
+             t.epc AS tag_epc, st.name AS store_name, st.code AS store_code,
+             z.name AS zone_name, z.code AS zone_code,
+             pz.name AS previous_zone_name, pz.code AS previous_zone_code,
+             r.reader_code, r.name AS reader_name,
+             pt.transaction_ref AS pos_ref, pt.purchased_at AS pos_purchased_at
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
@@ -827,6 +1745,7 @@ export function createAnalyticsService(db) {
       LEFT JOIN store_zones z ON z.id = s.store_zone_id
       LEFT JOIN store_zones pz ON pz.id = s.previous_zone_id
       LEFT JOIN rfid_readers r ON r.id = s.rfid_reader_id
+      LEFT JOIN pos_transactions pt ON pt.id = s.pos_transaction_id
       WHERE ${fullWhere}
       ORDER BY ${sortCol} ${sortDir}
       LIMIT ? OFFSET ?
@@ -868,45 +1787,57 @@ export function createAnalyticsService(db) {
       posWhere.push('store_id = ?');
       posParams.push(filters.storeId);
     }
+    if (filters.dataSource === 'live' || filters.dataSource === 'physical') {
+      posWhere.push("pipeline = 'physical'");
+    } else if (filters.dataSource === 'simulated') {
+      posWhere.push("pipeline = 'synthetic'");
+    }
     const posPurchases = db.prepare(`SELECT COUNT(*) AS cnt FROM pos_transactions WHERE ${posWhere.join(' AND ')}`).get(...posParams).cnt;
     const deepEngagements = current.mediumCount + current.longCount;
 
     const funnel = [
       {
-        stage: 'Raw Garment RFID Reads',
+        stage: 'Valid Garment RFID Reads',
         count: current.totalDetections,
         basis: 'Observed',
-        description: 'Valid RFID detection events recorded for active fashion SKUs.',
+        description: 'Valid RFID detection events mapped to active fashion garments.',
       },
       {
         stage: 'Qualified Product Sessions',
-        count: current.totalSessions,
+        count: current.qualifiedSessions,
         basis: 'Sessionized',
-        description: `Reads grouped with ${rules.inactivityTimeoutSec}s timeout & ${rules.duplicateWindowSec}s burst dedup.`,
+        description: `Reads grouped with ${rules.inactivityTimeoutSec}s timeout & ${rules.duplicateWindowSec}s duplicate suppression.`,
       },
       {
-        stage: 'Sustained Customer Interest',
-        count: deepEngagements,
+        stage: 'Fitting-Room & Deep Engagement',
+        count: current.triedCount + current.returnedCount + current.soldCount || deepEngagements,
         basis: 'Inferred',
-        description: `Garment interactions exceeding ${rules.shortMaxSec}s (medium + long duration).`,
+        description: `Garments tried in fitting suites (${current.triedCount} TRIED, ${current.returnedCount} RETURNED) or deep engagement (> ${rules.mediumMaxSec}s).`,
       },
       {
-        stage: 'Verified POS Purchases',
+        stage: 'POS-Confirmed Sales',
         count: posPurchases > 0 ? posPurchases : null,
-        basis: posPurchases > 0 ? 'POS Verified' : 'Not Connected',
+        basis: posPurchases > 0 ? 'POS Confirmed' : 'Not Connected',
         description: posPurchases > 0
-          ? 'Verified fashion checkout transactions from connected POS data.'
-          : 'POS data is not connected. RFID interaction alone does not establish purchase conversion.',
+          ? `${posPurchases} POS-confirmed sale records matching RFID tags (never inferred from signal loss alone).`
+          : 'No POS sale records in selected source/window. RFID signal loss alone does not classify a sale.',
       },
     ];
 
     return {
       range,
+      timezone,
       rules,
       metrics: {
         ...current,
         interactionsPerHour: Number((current.totalSessions / (range.spanDays * 24)).toFixed(2)),
       },
+      outcomeBreakdown: [
+        { outcome: 'SOLD', count: current.soldCount },
+        { outcome: 'TRIED', count: current.triedCount },
+        { outcome: 'RETURNED', count: current.returnedCount },
+        { outcome: 'UNCLASSIFIED', count: current.unclassifiedCount },
+      ],
       sessions: {
         items: sessions,
         total,
@@ -920,40 +1851,95 @@ export function createAnalyticsService(db) {
     };
   }
 
+  function getSessionDetail(sessionId, authUser) {
+    if (!Number.isInteger(sessionId) || sessionId <= 0) return null;
+    const scope = applyUserStoreScope({}, authUser);
+
+    const session = db.prepare(`
+      SELECT s.*, p.name AS product_name, p.sku AS product_sku, p.image_url AS product_image_url,
+             COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
+             c.name AS category_name,
+             COALESCE(NULLIF(p.subcategory, ''), p.dress_type) AS subcategory,
+             COALESCE(p.size, p.dress_size) AS size,
+             COALESCE(p.color, p.dress_color) AS color,
+             p.garment_type, p.style, p.barcode,
+             t.epc AS tag_epc, st.name AS store_name, st.code AS store_code, st.timezone AS store_timezone,
+             z.name AS zone_name, z.code AS zone_code, z.zone_type AS zone_type,
+             pz.name AS previous_zone_name, pz.code AS previous_zone_code,
+             r.reader_code, r.name AS reader_name,
+             pt.transaction_ref AS pos_ref, pt.purchased_at AS pos_purchased_at, pt.amount AS pos_amount, pt.quantity AS pos_quantity
+      FROM interaction_sessions s
+      JOIN products p ON p.id = s.product_id
+      JOIN product_categories c ON c.id = p.category_id
+      LEFT JOIN rfid_tags t ON t.id = s.rfid_tag_id
+      LEFT JOIN stores st ON st.id = s.store_id
+      LEFT JOIN store_zones z ON z.id = s.store_zone_id
+      LEFT JOIN store_zones pz ON pz.id = s.previous_zone_id
+      LEFT JOIN rfid_readers r ON r.id = s.rfid_reader_id
+      LEFT JOIN pos_transactions pt ON pt.id = s.pos_transaction_id
+      WHERE s.id = ?
+        ${scope.storeId ? 'AND s.store_id = ?' : ''}
+    `).get(sessionId, ...(scope.storeId ? [scope.storeId] : []));
+
+    if (!session) return null;
+
+    const timeline = db.prepare(`
+      SELECT e.id, e.event_uid, e.tag_epc, e.reader_code, e.rssi, e.antenna_port,
+             e.event_timestamp, e.status, e.source_type, e.pipeline, e.is_simulated,
+             z.code AS zone_code, z.name AS zone_name
+      FROM rfid_events e
+      LEFT JOIN store_zones z ON z.id = e.store_zone_id
+      WHERE e.rfid_tag_id = ?
+        AND e.store_id = ?
+        AND e.event_timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '-5 seconds'))
+        AND e.event_timestamp <= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '+5 seconds'))
+        AND e.pipeline = ?
+      ORDER BY e.event_timestamp ASC, e.id ASC
+      LIMIT 60
+    `).all(
+      session.rfid_tag_id,
+      session.store_id,
+      session.first_detected_at,
+      session.last_detected_at,
+      session.pipeline || 'synthetic'
+    );
+
+    const signalLossEvents = db.prepare(`
+      SELECT id, last_successful_detection_at, inferred_signal_loss_start_at, signal_loss_confirmed_at,
+             missing_duration_sec, threshold_sec, status
+      FROM signal_loss_events
+      WHERE rfid_tag_id = ? AND store_id = ?
+        AND last_successful_detection_at >= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '-60 seconds'))
+        AND last_successful_detection_at <= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '+300 seconds'))
+      ORDER BY last_successful_detection_at ASC
+      LIMIT 10
+    `).all(session.rfid_tag_id, session.store_id, session.first_detected_at, session.last_detected_at);
+
+    return {
+      session,
+      timeline,
+      signalLossEvents,
+    };
+  }
+
   function getProductIntelligence(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const range = resolveDateRange(rawFilters);
+    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const curW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
     const prevW = buildSessionWhere(filters, range.prevStartIso, range.prevEndIso, 's');
 
     const totalSessions = db.prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curW.where}`).get(...curW.params).cnt;
 
-    const prodClauses = [`p.deleted_at IS NULL`];
+    const prodClauses = ['p.deleted_at IS NULL'];
     const prodParams = [];
     if (filters.storeId) {
       prodClauses.push('p.store_id = ?');
       prodParams.push(filters.storeId);
     }
-    if (filters.department) {
-      prodClauses.push('p.department = ?');
-      prodParams.push(filters.department);
-    }
-    if (filters.categoryId) {
-      prodClauses.push('p.category_id = ?');
-      prodParams.push(filters.categoryId);
-    }
-    if (filters.subcategory) {
-      prodClauses.push("COALESCE(NULLIF(p.subcategory, ''), p.dress_type) = ?");
-      prodParams.push(filters.subcategory);
-    }
-    if (filters.size) {
-      prodClauses.push('COALESCE(p.size, p.dress_size) = ?');
-      prodParams.push(filters.size);
-    }
-    if (filters.color) {
-      prodClauses.push('COALESCE(p.color, p.dress_color) = ?');
-      prodParams.push(filters.color);
-    }
+    const attrSql = buildProductAttributeSql(filters, 'p');
+    prodClauses.push(...attrSql.clauses);
+    prodParams.push(...attrSql.params);
 
     const productRows = db.prepare(`
       SELECT p.id, p.sku, p.name, p.unit_price, p.is_active, p.image_url,
@@ -964,7 +1950,12 @@ export function createAnalyticsService(db) {
              COALESCE(p.color, p.dress_color) AS color,
              p.dress_type, p.dress_size, p.dress_color,
              c.id AS category_id, c.name AS category_name, st.name AS store_name, z.name AS default_zone_name,
+             (SELECT t.epc FROM rfid_tags t WHERE t.product_id = p.id ORDER BY t.id ASC LIMIT 1) AS primary_epc,
+             (SELECT COUNT(*) FROM rfid_tags t WHERE t.product_id = p.id) AS tag_count,
              COUNT(s.id) AS sessions,
+             SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried_sessions,
+             SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold_count,
+             SUM(CASE WHEN s.outcome = 'RETURNED' THEN 1 ELSE 0 END) AS returned_count,
              COALESCE(SUM(s.detection_count), 0) AS detections,
              ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
              COALESCE(MAX(s.duration_sec), 0) AS max_duration_sec,
@@ -988,13 +1979,49 @@ export function createAnalyticsService(db) {
       `).all(...prevW.params).map((r) => [r.product_id, r.sessions])
     );
 
+    const posRows = db.prepare(`
+      SELECT pt.product_id,
+             COALESCE(SUM(pt.quantity), 0) AS pos_units_sold,
+             ROUND(COALESCE(SUM(pt.amount), 0), 2) AS pos_sales_inr,
+             COUNT(*) AS pos_transactions
+      FROM pos_transactions pt
+      WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
+        ${filters.storeId ? 'AND pt.store_id = ?' : ''}
+        AND pt.product_id IS NOT NULL
+      GROUP BY pt.product_id
+    `).all(range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []));
+    const posMap = new Map(posRows.map((r) => [r.product_id, r]));
+    const hasPosRecords = posRows.length > 0;
     const enriched = productRows.map((row, idx) => {
       const prevSessions = prevMap.get(row.id) || 0;
       const growthPct = calcGrowthPct(row.sessions, prevSessions);
       const sharePct = totalSessions > 0 ? Number(((row.sessions / totalSessions) * 100).toFixed(1)) : 0;
+      const tried = row.tried_sessions || 0;
+      const posStat = posMap.get(row.id);
+      const sold = Number(posStat?.pos_units_sold || row.sold_count || 0);
+      const returned = row.returned_count || 0;
+      const tryBase = tried + sold;
+      const conversionRate = tryBase > 0 && (hasPosRecords || sold > 0)
+        ? Number(((sold / tryBase) * 100).toFixed(1))
+        : null;
+      let performanceStatus = 'Steady';
+      if (row.sessions === 0) performanceStatus = 'Inactive';
+      else if (tried >= 3 && conversionRate !== null && conversionRate < 25) performanceStatus = 'High Try-Low Conv';
+      else if (sold >= 2 || (row.sessions >= 15 && (conversionRate === null || conversionRate >= 30))) performanceStatus = 'Top Performer';
+      else if (row.sessions <= 2) performanceStatus = 'Underperforming';
+
       return {
         ...row,
         rank: idx + 1,
+        pickup_sessions: row.sessions,
+        tried_sessions: tried,
+        sold_count: sold,
+        pos_units_sold: Number(posStat?.pos_units_sold || 0),
+        pos_sales_inr: Number(posStat?.pos_sales_inr || 0),
+        pos_transactions: Number(posStat?.pos_transactions || 0),
+        returned_count: returned,
+        conversion_rate: conversionRate,
+        performance_status: performanceStatus,
         previousSessions: prevSessions,
         growthPct,
         engagementSharePct: sharePct,
@@ -1003,7 +2030,14 @@ export function createAnalyticsService(db) {
 
     const departmentBreakdown = db.prepare(`
       SELECT COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
-             CASE WHEN COALESCE(NULLIF(p.department, ''), c.department, 'women') = 'men' THEN 'Men''s Wear' ELSE 'Women''s Wear' END AS label,
+             CASE COALESCE(NULLIF(p.department, ''), c.department, 'women')
+               WHEN 'men' THEN 'Men''s Wear'
+               WHEN 'women' THEN 'Women''s Wear'
+               WHEN 'boys' THEN 'Boys'' Wear'
+               WHEN 'girls' THEN 'Girls'' Wear'
+               WHEN 'baby' THEN 'Baby Wear'
+               ELSE 'Apparel'
+             END AS label,
              COUNT(DISTINCT p.id) AS product_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
@@ -1131,100 +2165,324 @@ export function createAnalyticsService(db) {
 
   function getStoreZoneIntelligence(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const range = resolveDateRange(rawFilters);
+    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const curW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
+    const evW = buildEventWhere(filters, range.startIso, range.endIso, 'e');
 
-    const totalSessions = db.prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curW.where}`).get(...curW.params).cnt;
+    const aggRow = db.prepare(`
+      SELECT COUNT(*) AS cnt,
+             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+      FROM interaction_sessions s
+      WHERE ${curW.where}
+    `).get(...curW.params);
+    const totalSessions = aggRow?.cnt || 0;
+    const avgDurationSec = aggRow?.avg_duration_sec || 0;
     const activeHours = Math.max(1, range.spanDays * 12);
 
+    const zoneFilterClauses = ['z.deleted_at IS NULL'];
+    const zoneFilterParams = [];
+    if (filters.storeId) {
+      zoneFilterClauses.push('z.store_id = ?');
+      zoneFilterParams.push(filters.storeId);
+    }
+    if (filters.zoneId) {
+      zoneFilterClauses.push('z.id = ?');
+      zoneFilterParams.push(filters.zoneId);
+    }
+
     const zones = db.prepare(`
-      SELECT z.*, st.name AS store_name, st.code AS store_code,
-             (SELECT COUNT(*) FROM rfid_readers r WHERE r.store_zone_id = z.id AND r.deleted_at IS NULL AND r.is_active = 1) AS reader_count,
+      SELECT z.*, st.name AS store_name, st.code AS store_code, st.timezone AS store_timezone,
+             (
+               SELECT COUNT(DISTINCT r.id)
+               FROM rfid_readers r
+               LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+               WHERE (r.store_zone_id = z.id OR rza.store_zone_id = z.id)
+                 AND r.deleted_at IS NULL AND r.is_active = 1
+             ) AS reader_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
              ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
       FROM store_zones z
       JOIN stores st ON st.id = z.store_id
       LEFT JOIN interaction_sessions s ON s.store_zone_id = z.id AND (${curW.where})
-      WHERE z.deleted_at IS NULL
-        ${filters.storeId ? 'AND z.store_id = ?' : ''}
+      WHERE ${zoneFilterClauses.join(' AND ')}
       GROUP BY z.id
-      ORDER BY sessions DESC, z.name ASC
-    `).all(...curW.params, ...(filters.storeId ? [filters.storeId] : []));
+      ORDER BY sessions DESC, z.code ASC, z.name ASC
+    `).all(...curW.params, ...zoneFilterParams);
 
     const maxSessions = Math.max(1, ...zones.map((z) => z.sessions));
+    const zoneSessionRows = db.prepare(`
+      SELECT s.store_zone_id, s.first_detected_at
+      FROM interaction_sessions s
+      WHERE ${curW.where}
+    `).all(...curW.params);
+
+    const zoneHourMaps = new Map();
+    const zoneTzById = new Map(zones.map((z) => [z.id, getSafeTimezone(z.store_timezone || timezone.primaryTimezone)]));
+    for (const row of zoneSessionRows) {
+      const tz = zoneTzById.get(row.store_zone_id) || timezone.primaryTimezone;
+      const parts = getZonedParts(row.first_detected_at, tz);
+      if (!zoneHourMaps.has(row.store_zone_id)) zoneHourMaps.set(row.store_zone_id, new Map());
+      const hm = zoneHourMaps.get(row.store_zone_id);
+      hm.set(parts.hour, (hm.get(parts.hour) || 0) + 1);
+    }
+
     const enrichedZones = zones.map((z) => {
       const sharePct = totalSessions > 0 ? Number(((z.sessions / totalSessions) * 100).toFixed(1)) : 0;
-      const peakHourRow = db.prepare(`
-        SELECT CAST(strftime('%H', s.first_detected_at) AS INTEGER) AS hour_utc, COUNT(*) AS cnt
-        FROM interaction_sessions s
-        WHERE ${curW.where} AND s.store_zone_id = ?
-        GROUP BY hour_utc
-        ORDER BY cnt DESC
-        LIMIT 1
-      `).get(...curW.params, z.id);
+      const hm = zoneHourMaps.get(z.id);
+      let bestHour = null;
+      let bestCnt = -1;
+      if (hm) {
+        for (const [hr, cnt] of hm.entries()) {
+          if (cnt > bestCnt) {
+            bestCnt = cnt;
+            bestHour = hr;
+          }
+        }
+      }
 
       const readers = db.prepare(`
-        SELECT id, reader_code, name, status, is_live_hardware
-        FROM rfid_readers
-        WHERE store_zone_id = ? AND deleted_at IS NULL AND is_active = 1
-      `).all(z.id);
+        SELECT DISTINCT r.id, r.reader_code, r.name, r.status, r.pipeline, r.is_live_hardware
+        FROM rfid_readers r
+        LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+        WHERE (r.store_zone_id = ? OR rza.store_zone_id = ?) AND r.deleted_at IS NULL AND r.is_active = 1
+        ORDER BY r.reader_code ASC
+      `).all(z.id, z.id);
 
+      const zoneTz = getSafeTimezone(z.store_timezone || timezone.primaryTimezone);
       return {
         ...z,
         engagementSharePct: sharePct,
         sessionsPerActiveHour: Number((z.sessions / activeHours).toFixed(2)),
         intensityRatio: Number((z.sessions / maxSessions).toFixed(2)),
-        peakHour: peakHourRow ? `${String(peakHourRow.hour_utc).padStart(2, '0')}:00 UTC` : 'N/A',
+        peakHour: bestHour !== null ? `${String(bestHour).padStart(2, '0')}:00 (${zoneTz})` : 'N/A',
         readers,
       };
     });
 
-    const transitions = db.prepare(`
-      SELECT pz.name AS from_zone, z.name AS to_zone, st.name AS store_name, COUNT(*) AS transition_count
+    function classifyDirection(fromType, toType, fromName, toName) {
+      const fn = `${fromType || ''} ${fromName || ''}`.toLowerCase();
+      const tn = `${toType || ''} ${toName || ''}`.toLowerCase();
+      const fromIsFit = fn.includes('fitting');
+      const toIsFit = tn.includes('fitting');
+      const toIsBill = tn.includes('checkout') || tn.includes('billing') || tn.includes('sales');
+      const fromIsBill = fn.includes('checkout') || fn.includes('billing') || fn.includes('sales');
+      if (toIsBill && !fromIsBill) return 'To Billing';
+      if (!fromIsFit && toIsFit) return 'Display -> Fitting';
+      if (fromIsFit && !toIsFit) return 'Fitting -> Display';
+      return 'Cross-Zone';
+    }
+
+    const rawTransitions = db.prepare(`
+      SELECT s.store_id,
+             st.name AS store_name,
+             st.code AS store_code,
+             s.previous_zone_id AS from_zone_id,
+             pz.code AS from_code,
+             pz.name AS from_zone,
+             pz.zone_type AS from_zone_type,
+             s.store_zone_id AS to_zone_id,
+             z.code AS to_code,
+             z.name AS to_zone,
+             z.zone_type AS to_zone_type,
+             COUNT(*) AS transition_count
       FROM interaction_sessions s
       JOIN store_zones pz ON pz.id = s.previous_zone_id
       JOIN store_zones z ON z.id = s.store_zone_id
       JOIN stores st ON st.id = s.store_id
       WHERE ${curW.where} AND s.previous_zone_id IS NOT NULL
-      GROUP BY s.previous_zone_id, s.store_zone_id
+      GROUP BY s.store_id, s.previous_zone_id, s.store_zone_id
       ORDER BY transition_count DESC
-      LIMIT 20
+      LIMIT 200
     `).all(...curW.params);
+
+    const transitions = rawTransitions.map((t) => ({
+      ...t,
+      id: `${t.store_id}-${t.from_zone_id}-${t.to_zone_id}`,
+      direction: classifyDirection(t.from_zone_type, t.to_zone_type, t.from_zone, t.to_zone),
+    }));
+
+    const movementEvents = rawTransitions.reduce((acc, r) => acc + Number(r.transition_count || 0), 0);
+
+    const movementTrend = db.prepare(`
+      SELECT substr(s.first_detected_at, 1, 10) AS date, COUNT(*) AS transitions
+      FROM interaction_sessions s
+      WHERE ${curW.where} AND s.previous_zone_id IS NOT NULL
+      GROUP BY date
+      ORDER BY date ASC
+    `).all(...curW.params);
+
+    const storeDailyTrends = db.prepare(`
+      SELECT s.store_id,
+             substr(s.first_detected_at, 1, 10) AS date,
+             COUNT(*) AS sessions,
+             SUM(CASE WHEN s.previous_zone_id IS NOT NULL THEN 1 ELSE 0 END) AS transitions,
+             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+      FROM interaction_sessions s
+      WHERE ${curW.where}
+      GROUP BY s.store_id, date
+      ORDER BY date ASC
+    `).all(...curW.params);
+
+    const storeWhere = ['st.deleted_at IS NULL'];
+    const storeParams = [];
+    if (filters.storeId) {
+      storeWhere.push('st.id = ?');
+      storeParams.push(filters.storeId);
+    }
+
+    const baseStores = db.prepare(`
+      SELECT st.*,
+             (SELECT COUNT(*) FROM store_zones z WHERE z.store_id = st.id AND z.deleted_at IS NULL) AS zone_count,
+             (
+               SELECT COUNT(DISTINCT r.id)
+               FROM rfid_readers r
+               LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+               LEFT JOIN store_zones rz_z ON rz_z.id = COALESCE(rza.store_zone_id, r.store_zone_id)
+               WHERE r.deleted_at IS NULL AND r.is_active = 1
+                 AND (r.store_id = st.id OR rz_z.store_id = st.id)
+             ) AS reader_count,
+             (
+               SELECT COUNT(DISTINCT r.id)
+               FROM rfid_readers r
+               LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+               LEFT JOIN store_zones rz_z ON rz_z.id = COALESCE(rza.store_zone_id, r.store_zone_id)
+               WHERE r.deleted_at IS NULL AND r.is_active = 1
+                 AND r.status IN ('online', 'simulated')
+                 AND (r.store_id = st.id OR rz_z.store_id = st.id)
+             ) AS active_reader_count,
+             (
+               SELECT COUNT(DISTINCT p.id)
+               FROM products p
+               WHERE p.store_id = st.id AND p.deleted_at IS NULL AND p.is_active = 1
+                 AND (${filters.department ? 'p.department = ?' : '1=1'})
+             ) AS tagged_products
+      FROM stores st
+      WHERE ${storeWhere.join(' AND ')}
+      ORDER BY st.id ASC
+    `).all(...(filters.department ? [filters.department] : []), ...storeParams);
+
+    const storeSessionAgg = db.prepare(`
+      SELECT s.store_id,
+             COUNT(*) AS sessions,
+             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+             SUM(CASE WHEN s.previous_zone_id IS NOT NULL THEN 1 ELSE 0 END) AS movement_events
+      FROM interaction_sessions s
+      WHERE ${curW.where}
+      GROUP BY s.store_id
+    `).all(...curW.params);
+    const storeAggMap = new Map(storeSessionAgg.map((r) => [r.store_id, r]));
+
+    const stores = baseStores.map((st) => {
+      const agg = storeAggMap.get(st.id) || { sessions: 0, avg_duration_sec: 0, movement_events: 0 };
+      const activityStatus = !st.is_active
+        ? 'inactive'
+        : agg.sessions > 0 || st.active_reader_count > 0
+          ? 'active'
+          : 'idle';
+      return {
+        id: st.id,
+        code: st.code,
+        name: st.name,
+        city: st.city,
+        country: st.country,
+        timezone: st.timezone,
+        floor_area_sqm: st.floor_area_sqm,
+        is_active: st.is_active,
+        zone_count: st.zone_count,
+        reader_count: st.reader_count,
+        active_reader_count: st.active_reader_count,
+        tagged_products: st.tagged_products,
+        sessions: agg.sessions,
+        avg_duration_sec: agg.avg_duration_sec,
+        movement_events: agg.movement_events,
+        activity_status: activityStatus,
+      };
+    });
+
+    const taggedGarments = stores.reduce((acc, s) => acc + Number(s.tagged_products || 0), 0);
+
+    const readerWhere = ['r.deleted_at IS NULL', 'r.is_active = 1'];
+    const readerParams = [];
+    if (filters.storeId) {
+      readerWhere.push('(r.store_id = ? OR rz_z.store_id = ?)');
+      readerParams.push(filters.storeId, filters.storeId);
+    }
+    if (filters.readerId) {
+      readerWhere.push('r.id = ?');
+      readerParams.push(filters.readerId);
+    }
+    if (filters.dataSource === 'live') {
+      readerWhere.push("r.pipeline = 'physical'");
+    } else if (filters.dataSource === 'simulated') {
+      readerWhere.push("r.pipeline = 'synthetic'");
+    }
+
+    const storeReaders = db.prepare(`
+      SELECT r.id, r.reader_code, r.name, r.status, r.pipeline, r.is_live_hardware,
+             GROUP_CONCAT(DISTINCT COALESCE(rz_z.store_id, r.store_id)) AS assigned_store_ids,
+             GROUP_CONCAT(DISTINCT (rz_z.code || ' · ' || rz_z.name)) AS assigned_zones
+      FROM rfid_readers r
+      LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+      LEFT JOIN store_zones rz_z ON rz_z.id = COALESCE(rza.store_zone_id, r.store_zone_id)
+      WHERE ${readerWhere.join(' AND ')}
+      GROUP BY r.id
+      ORDER BY r.reader_code ASC
+    `).all(...readerParams);
+
+    const totalReaders = storeReaders.length;
+    const activeReaders = storeReaders.filter((r) => r.status === 'online' || r.status === 'simulated').length;
+
+    const recentActivity = db.prepare(`
+      SELECT e.id, e.event_timestamp, e.tag_epc, e.store_id, e.pipeline, e.is_simulated,
+             st.name AS store_name, st.code AS store_code,
+             z.name AS zone_name, z.code AS zone_code,
+             r.reader_code,
+             p.name AS product_name, p.sku
+      FROM rfid_events e
+      JOIN stores st ON st.id = e.store_id
+      LEFT JOIN store_zones z ON z.id = e.store_zone_id
+      LEFT JOIN rfid_readers r ON r.id = e.rfid_reader_id
+      LEFT JOIN products p ON p.id = e.product_id
+      WHERE ${evW.where}
+      ORDER BY e.event_timestamp DESC
+      LIMIT 40
+    `).all(...evW.params);
 
     return {
       range,
+      timezone,
       totalSessions,
-      layoutNote: "Zone layout tiles represent an illustrative boutique floor grid scaled by actual Men's & Women's fashion interaction sessions.",
+      summary: {
+        totalStores: stores.length,
+        taggedGarments,
+        qualifiedInteractions: totalSessions,
+        avgDurationSec,
+        activeReaders,
+        totalReaders,
+        movementEvents,
+      },
+      stores,
+      storeReaders,
+      storeDailyTrends,
+      recentActivity,
+      layoutNote: 'StyleHub Fashion Store zones (Z01–Z11) scaled by garment interaction sessions; not confirmed physical reader coverage.',
       zones: enrichedZones,
       transitions,
+      movementTrend,
     };
   }
 
   function getBusinessIntelligence(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const range = resolveDateRange(rawFilters);
+    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const curW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
 
-    const weekdayVsWeekend = db.prepare(`
-      SELECT
-        CASE WHEN CAST(strftime('%w', s.first_detected_at) AS INTEGER) IN (0, 6) THEN 'Weekend' ELSE 'Weekday' END AS day_type,
-        COUNT(*) AS sessions,
-        ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec,
-        COUNT(DISTINCT substr(s.first_detected_at, 1, 10)) AS active_days
-      FROM interaction_sessions s
-      WHERE ${curW.where}
-      GROUP BY day_type
-    `).all(...curW.params);
-
-    const matrix = db.prepare(`
-      SELECT CAST(strftime('%w', s.first_detected_at) AS INTEGER) AS dow,
-             CAST(strftime('%H', s.first_detected_at) AS INTEGER) AS hour,
-             COUNT(*) AS sessions
-      FROM interaction_sessions s
-      WHERE ${curW.where}
-      GROUP BY dow, hour
-    `).all(...curW.params);
+    const temporal = computeLocalTemporalStats(curW.where, curW.params);
+    const weekdayVsWeekend = temporal.weekdayVsWeekend;
+    const matrix = temporal.timeOfDayMatrix;
 
     const daily = db.prepare(`
       SELECT substr(s.first_detected_at, 1, 10) AS period, COUNT(*) AS sessions, ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
@@ -1245,7 +2503,7 @@ export function createAnalyticsService(db) {
     `).all(...curW.params);
 
     const storeComparison = db.prepare(`
-      SELECT st.id, st.code, st.name,
+      SELECT st.id, st.code, st.name, st.timezone,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
              ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
@@ -1263,6 +2521,7 @@ export function createAnalyticsService(db) {
 
     return {
       range,
+      timezone,
       weekdayVsWeekend,
       timeOfDayMatrix: matrix,
       trends: { daily, weekly, monthly },
@@ -1274,12 +2533,1467 @@ export function createAnalyticsService(db) {
     };
   }
 
+  function getPowerBiWorkspaceData(rawFilters = {}, authUser = null) {
+    const filters = applyUserStoreScope(rawFilters, authUser);
+    return withBiCache('bi-workspace', { rawFilters, storeId: filters.storeId }, () => {
+      const timezone = resolveBoutiqueTimezoneContext(filters);
+      const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
+      const curS = buildSessionWhere(filters, range.startIso, range.endIso, 's');
+      const prevS = buildSessionWhere(filters, range.prevStartIso, range.prevEndIso, 's');
+      const curE = buildEventWhere(filters, range.startIso, range.endIso, 'e');
+
+      const prodAttr = buildProductAttributeSql(filters, 'p');
+      const prodFilterJoin = prodAttr.clauses.length > 0 ? `AND ${prodAttr.clauses.join(' AND ')}` : '';
+      const prodFilterParams = prodAttr.params;
+
+      // 1. Core Engagement & POS Summary
+      const sessSummary = db.prepare(`
+        SELECT
+          COUNT(*) AS totalSessions,
+          ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDurationSec,
+          COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
+          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS triedSessions
+        FROM interaction_sessions s
+        WHERE ${curS.where}
+      `).get(...curS.params);
+
+      const prevSessSummary = db.prepare(`
+        SELECT COUNT(*) AS totalSessions, ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDurationSec
+        FROM interaction_sessions s
+        WHERE ${prevS.where}
+      `).get(...prevS.params);
+
+      const evSummary = db.prepare(`
+        SELECT COUNT(*) AS totalDetections, COUNT(DISTINCT e.tag_epc) AS uniqueEpcs
+        FROM rfid_events e
+        WHERE ${curE.where}
+      `).get(...curE.params);
+
+      const mirrorAgg = db.prepare(`
+        SELECT
+          COUNT(*) AS mirrorSessions,
+          COUNT(DISTINCT ms.rfid_tag_id) AS mirrorUniqueGarments,
+          ROUND(COALESCE(AVG(ms.duration_sec), 0), 1) AS mirrorAvgDurationSec
+        FROM mirror_sessions ms
+        JOIN products p ON p.id = ms.product_id
+        WHERE ms.session_start >= ? AND ms.session_start <= ?
+          AND p.deleted_at IS NULL
+          ${filters.storeId ? 'AND ms.store_id = ?' : ''}
+          ${prodFilterJoin}
+      `).get(range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams);
+
+      const posAgg = db.prepare(`
+        SELECT
+          COUNT(*) AS posTransactionsCount,
+          COALESCE(SUM(pt.quantity), 0) AS posUnitsSold,
+          COALESCE(SUM(pt.amount), 0) AS posRevenueInr
+        FROM pos_transactions pt
+        JOIN products p ON p.id = pt.product_id
+        WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
+          AND p.deleted_at IS NULL
+          ${filters.storeId ? 'AND pt.store_id = ?' : ''}
+          ${prodFilterJoin}
+      `).get(range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams);
+
+      const prevPosAgg = db.prepare(`
+        SELECT COALESCE(SUM(pt.quantity), 0) AS posUnitsSold, COALESCE(SUM(pt.amount), 0) AS posRevenueInr
+        FROM pos_transactions pt
+        JOIN products p ON p.id = pt.product_id
+        WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
+          AND p.deleted_at IS NULL
+          ${filters.storeId ? 'AND pt.store_id = ?' : ''}
+          ${prodFilterJoin}
+      `).get(range.prevStartIso, range.prevEndIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams);
+
+      // 2. Department × Category Matrix + Mirror + POS Sales
+      const posByCatMap = new Map(
+        db.prepare(`
+          SELECT p.category_id, COALESCE(SUM(pt.quantity), 0) AS units, COALESCE(SUM(pt.amount), 0) AS rev
+          FROM pos_transactions pt
+          JOIN products p ON p.id = pt.product_id
+          WHERE pt.purchased_at >= ? AND pt.purchased_at <= ? AND p.deleted_at IS NULL ${prodFilterJoin}
+          GROUP BY p.category_id
+        `).all(range.startIso, range.endIso, ...prodFilterParams).map((r) => [r.category_id, r])
+      );
+      const mirByCatMap = new Map(
+        db.prepare(`
+          SELECT p.category_id, COUNT(*) AS sessions
+          FROM mirror_sessions ms
+          JOIN products p ON p.id = ms.product_id
+          WHERE ms.session_start >= ? AND ms.session_start <= ? AND p.deleted_at IS NULL ${prodFilterJoin}
+          GROUP BY p.category_id
+        `).all(range.startIso, range.endIso, ...prodFilterParams).map((r) => [r.category_id, r.sessions])
+      );
+
+      const matrixRows = db.prepare(`
+        SELECT
+          CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END AS mainDepartment,
+          COALESCE(p.demographic_group, p.department) AS demographic,
+          c.id AS categoryId,
+          c.name AS categoryName,
+          COUNT(s.id) AS sessions,
+          COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
+          ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDurationSec,
+          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS triedSessions
+        FROM interaction_sessions s
+        JOIN products p ON p.id = s.product_id
+        JOIN product_categories c ON c.id = p.category_id
+        WHERE ${curS.where}
+        GROUP BY demographic, c.id
+        ORDER BY sessions DESC
+        LIMIT 80
+      `).all(...curS.params).map((r) => {
+        const pos = posByCatMap.get(r.categoryId);
+        const posUnits = Number(pos?.units || 0);
+        return {
+          ...r,
+          mirrorSessions: Number(mirByCatMap.get(r.categoryId) || 0),
+          posUnitsSold: posUnits,
+          posRevenueInr: Number(pos?.rev || 0),
+          conversionPct: r.sessions > 0 ? Number(((posUnits / r.sessions) * 100).toFixed(1)) : 0,
+        };
+      });
+
+      // 3. Stacked Category Composition by 3 Main Departments (Top 10 categories)
+      const topCatNames = [...new Set(matrixRows.map((m) => m.categoryName))].slice(0, 10);
+      const stackedDepartments = {
+        labels: topCatNames,
+        datasets: [
+          {
+            label: "Men's Wear",
+            color: '#6366F1',
+            data: topCatNames.map((cn) => matrixRows.filter((m) => m.categoryName === cn && m.mainDepartment === 'men').reduce((a, b) => a + b.sessions, 0)),
+          },
+          {
+            label: "Women's Wear",
+            color: '#2864DD',
+            data: topCatNames.map((cn) => matrixRows.filter((m) => m.categoryName === cn && m.mainDepartment === 'women').reduce((a, b) => a + b.sessions, 0)),
+          },
+          {
+            label: "Kids' Wear",
+            color: '#DA911F',
+            data: topCatNames.map((cn) => matrixRows.filter((m) => m.categoryName === cn && m.mainDepartment === 'kids').reduce((a, b) => a + b.sessions, 0)),
+          },
+        ],
+      };
+
+      // 4. Engagement vs POS Sales Scatter Products
+      const posByProdMap = new Map(
+        db.prepare(`
+          SELECT pt.product_id, COALESCE(SUM(pt.quantity), 0) AS units, COALESCE(SUM(pt.amount), 0) AS rev
+          FROM pos_transactions pt
+          JOIN products p ON p.id = pt.product_id
+          WHERE pt.purchased_at >= ? AND pt.purchased_at <= ? AND pt.product_id IS NOT NULL ${prodFilterJoin}
+          GROUP BY pt.product_id
+        `).all(range.startIso, range.endIso, ...prodFilterParams).map((r) => [r.product_id, r])
+      );
+
+      const scatterProducts = db.prepare(`
+        SELECT
+          p.id, p.sku, p.name,
+          CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END AS department,
+          COALESCE(p.demographic_group, p.department) AS demographic,
+          c.name AS categoryName,
+          COALESCE(p.color, p.dress_color) AS color,
+          COALESCE(p.size, p.dress_size) AS size,
+          COALESCE(p.selling_price_inr, p.price_inr, 0) AS sellingPriceInr,
+          COUNT(s.id) AS sessions,
+          COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
+          ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDwellSec,
+          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS triedSessions
+        FROM interaction_sessions s
+        JOIN products p ON p.id = s.product_id
+        JOIN product_categories c ON c.id = p.category_id
+        WHERE ${curS.where}
+        GROUP BY p.id
+        ORDER BY sessions DESC
+        LIMIT 80
+      `).all(...curS.params).map((r) => {
+        const pos = posByProdMap.get(r.id);
+        return {
+          ...r,
+          posUnitsSold: Number(pos?.units || 0),
+          posRevenueInr: Number(pos?.rev || 0),
+        };
+      });
+
+      // 5. Duration Histogram
+      const histRow = db.prepare(`
+        SELECT
+          SUM(CASE WHEN s.duration_sec <= 15 THEN 1 ELSE 0 END) AS b_0_15,
+          SUM(CASE WHEN s.duration_sec > 15 AND s.duration_sec <= 30 THEN 1 ELSE 0 END) AS b_16_30,
+          SUM(CASE WHEN s.duration_sec > 30 AND s.duration_sec <= 60 THEN 1 ELSE 0 END) AS b_31_60,
+          SUM(CASE WHEN s.duration_sec > 60 AND s.duration_sec <= 120 THEN 1 ELSE 0 END) AS b_61_120,
+          SUM(CASE WHEN s.duration_sec > 120 AND s.duration_sec <= 240 THEN 1 ELSE 0 END) AS b_121_240,
+          SUM(CASE WHEN s.duration_sec > 240 THEN 1 ELSE 0 END) AS b_240_plus
+        FROM interaction_sessions s
+        WHERE ${curS.where}
+      `).get(...curS.params);
+
+      const durationHistogram = [
+        { bucket: '0–15s', minSec: 0, maxSec: 15, count: Number(histRow?.b_0_15 || 0) },
+        { bucket: '16–30s', minSec: 16, maxSec: 30, count: Number(histRow?.b_16_30 || 0) },
+        { bucket: '31–60s', minSec: 31, maxSec: 60, count: Number(histRow?.b_31_60 || 0) },
+        { bucket: '61–120s', minSec: 61, maxSec: 120, count: Number(histRow?.b_61_120 || 0) },
+        { bucket: '121–240s', minSec: 121, maxSec: 240, count: Number(histRow?.b_121_240 || 0) },
+        { bucket: '240s+', minSec: 241, maxSec: 99999, count: Number(histRow?.b_240_plus || 0) },
+      ];
+
+      // 6. Store Zone × Hour Heatmap
+      const zoneHourRows = db.prepare(`
+        SELECT z.id AS zoneId, z.code AS zoneCode, z.name AS zoneName,
+               CAST(strftime('%H', s.first_detected_at) AS INTEGER) AS hour,
+               COUNT(*) AS sessions
+        FROM interaction_sessions s
+        JOIN store_zones z ON z.id = s.store_zone_id
+        WHERE ${curS.where}
+        GROUP BY z.id, hour
+      `).all(...curS.params);
+
+      const zoneHeatMap = new Map();
+      for (const r of zoneHourRows) {
+        if (!zoneHeatMap.has(r.zoneId)) {
+          zoneHeatMap.set(r.zoneId, {
+            zoneId: r.zoneId,
+            zoneCode: r.zoneCode,
+            zoneName: r.zoneName,
+            totalSessions: 0,
+            hours: {},
+          });
+        }
+        const entry = zoneHeatMap.get(r.zoneId);
+        entry.totalSessions += Number(r.sessions || 0);
+        entry.hours[r.hour] = (entry.hours[r.hour] || 0) + Number(r.sessions || 0);
+      }
+      const zoneHeatmap = [...zoneHeatMap.values()].sort((a, b) => b.totalSessions - a.totalSessions);
+
+      // 7. Colour & Size Breakdown with POS units
+      const colorAnalysis = db.prepare(`
+        SELECT COALESCE(p.color, p.dress_color) AS color,
+               COUNT(s.id) AS sessions,
+               COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
+               ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDwellSec
+        FROM interaction_sessions s
+        JOIN products p ON p.id = s.product_id
+        WHERE ${curS.where} AND COALESCE(p.color, p.dress_color) IS NOT NULL
+        GROUP BY 1
+        ORDER BY sessions DESC
+        LIMIT 24
+      `).all(...curS.params);
+
+      const sizeAnalysis = db.prepare(`
+        SELECT COALESCE(p.size, p.dress_size) AS size,
+               COUNT(s.id) AS sessions,
+               COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
+               ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDwellSec
+        FROM interaction_sessions s
+        JOIN products p ON p.id = s.product_id
+        WHERE ${curS.where} AND COALESCE(p.size, p.dress_size) IS NOT NULL
+        GROUP BY 1
+        ORDER BY sessions DESC
+        LIMIT 20
+      `).all(...curS.params);
+
+      // 8. RFID Reader Fleet Breakdown + Smart Mirror Breakdown
+      const rfidBreakdown = db.prepare(`
+        SELECT r.id AS readerId, r.reader_code AS readerCode, r.name AS readerName,
+               r.status, r.is_live_hardware AS isLiveHardware,
+               z.id AS zoneId, z.code AS zoneCode, z.name AS zoneName,
+               COUNT(CASE WHEN e.status = 'processed' THEN 1 END) AS processedReads,
+               COUNT(CASE WHEN e.status = 'duplicate' OR e.raw_event_type = 'TAG_REPEATED' THEN 1 END) AS repeatedReads,
+               COUNT(DISTINCT e.tag_epc) AS uniqueEpcs,
+               ROUND(AVG(e.rssi), 1) AS avgRssi
+        FROM rfid_readers r
+        LEFT JOIN store_zones z ON z.id = r.store_zone_id
+        LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id AND e.event_timestamp >= ? AND e.event_timestamp <= ?
+        WHERE r.deleted_at IS NULL AND r.is_active = 1 AND r.reader_code NOT LIKE 'Mirror%'
+        GROUP BY r.id
+        ORDER BY processedReads DESC, r.reader_code ASC
+      `).all(range.startIso, range.endIso);
+
+      const mirrorBreakdown = db.prepare(`
+        SELECT r.id AS mirrorId, r.reader_code AS mirrorCode, r.name AS mirrorName, r.status,
+               COUNT(DISTINCT ms.id) AS totalSessions,
+               COUNT(DISTINCT ms.rfid_tag_id) AS uniqueGarments,
+               ROUND(COALESCE(AVG(ms.duration_sec), 0), 1) AS avgDurationSec,
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('PRODUCT_DETAILS_SHOWN','PRODUCT_INFO_VIEWED')) AS productDetailsShown,
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIZE_SELECTED','SIZE_SELECT')) AS sizeSelections,
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('COLOUR_SELECTED','COLOUR_SELECT')) AS colourSelections,
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIMILAR_ITEM_VIEWED','RECOMMENDATION_VIEW')) AS recommendationClicks
+        FROM rfid_readers r
+        LEFT JOIN mirror_sessions ms ON ms.mirror_code = r.reader_code AND ms.session_start >= ? AND ms.session_start <= ?
+        WHERE r.deleted_at IS NULL AND r.is_active = 1 AND (r.reader_code LIKE 'Mirror%' OR r.model LIKE '%Mirror%')
+        GROUP BY r.id
+        ORDER BY r.reader_code ASC
+      `).all(range.startIso, range.endIso);
+
+      // 9. Decomposition Tree (Store -> Department -> Category -> Product)
+      const deptTotalsMap = { men: 0, women: 0, kids: 0 };
+      for (const m of matrixRows) deptTotalsMap[m.mainDepartment] = (deptTotalsMap[m.mainDepartment] || 0) + m.sessions;
+      const decompositionTree = {
+        label: 'Store Selection',
+        totalSessions: Number(sessSummary?.totalSessions || 0),
+        children: ['women', 'men', 'kids'].map((deptKey) => {
+          const deptLabel = deptKey === 'men' ? "Men's Wear" : deptKey === 'women' ? "Women's Wear" : "Kids' Wear";
+          const catRowsForDept = matrixRows.filter((m) => m.mainDepartment === deptKey);
+          const catMap = new Map();
+          for (const cr of catRowsForDept) {
+            if (!catMap.has(cr.categoryName)) catMap.set(cr.categoryName, { categoryId: cr.categoryId, label: cr.categoryName, totalSessions: 0 });
+            catMap.get(cr.categoryName).totalSessions += cr.sessions;
+          }
+          const topCats = [...catMap.values()].sort((a, b) => b.totalSessions - a.totalSessions).slice(0, 6);
+          return {
+            key: deptKey,
+            label: deptLabel,
+            totalSessions: deptTotalsMap[deptKey] || 0,
+            children: topCats.map((tc) => ({
+              key: `${deptKey}:${tc.categoryId}`,
+              categoryId: tc.categoryId,
+              label: tc.label,
+              totalSessions: tc.totalSessions,
+              children: scatterProducts
+                .filter((sp) => sp.department === deptKey && sp.categoryName === tc.label)
+                .slice(0, 4)
+                .map((sp) => ({
+                  key: sp.sku,
+                  productId: sp.id,
+                  label: sp.name,
+                  sku: sp.sku,
+                  totalSessions: sp.sessions,
+                })),
+            })),
+          };
+        }),
+      };
+
+      // 10. Applicable-only Filter Options (pruned strictly to >0 records in date range)
+      const baseRangeW = `s.first_detected_at >= ? AND s.first_detected_at <= ?`;
+      const appDepts = db.prepare(`
+        SELECT DISTINCT CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys','girls','baby','kids') THEN 'kids' ELSE p.department END AS value
+        FROM interaction_sessions s JOIN products p ON p.id = s.product_id
+        WHERE ${baseRangeW} AND p.deleted_at IS NULL
+      `).all(range.startIso, range.endIso).map((r) => r.value);
+
+      const appCategories = db.prepare(`
+        SELECT c.id, c.name, c.department, COUNT(s.id) AS sessions
+        FROM interaction_sessions s
+        JOIN products p ON p.id = s.product_id
+        JOIN product_categories c ON c.id = p.category_id
+        WHERE ${baseRangeW} AND p.deleted_at IS NULL
+        GROUP BY c.id HAVING sessions > 0 ORDER BY sessions DESC
+      `).all(range.startIso, range.endIso);
+
+      const appColors = db.prepare(`
+        SELECT COALESCE(p.color, p.dress_color) AS value, COUNT(s.id) AS sessions
+        FROM interaction_sessions s JOIN products p ON p.id = s.product_id
+        WHERE ${baseRangeW} AND COALESCE(p.color, p.dress_color) IS NOT NULL
+        GROUP BY 1 HAVING sessions > 0 ORDER BY sessions DESC
+      `).all(range.startIso, range.endIso).map((r) => r.value);
+
+      const appSizes = db.prepare(`
+        SELECT COALESCE(p.size, p.dress_size) AS value, COUNT(s.id) AS sessions
+        FROM interaction_sessions s JOIN products p ON p.id = s.product_id
+        WHERE ${baseRangeW} AND COALESCE(p.size, p.dress_size) IS NOT NULL
+        GROUP BY 1 HAVING sessions > 0 ORDER BY sessions DESC
+      `).all(range.startIso, range.endIso).map((r) => r.value);
+
+      const appZones = db.prepare(`
+        SELECT z.id, z.code, z.name, COUNT(s.id) AS sessions
+        FROM interaction_sessions s JOIN store_zones z ON z.id = s.store_zone_id
+        WHERE ${baseRangeW}
+        GROUP BY z.id HAVING sessions > 0 ORDER BY sessions DESC
+      `).all(range.startIso, range.endIso);
+
+      const appReaders = db.prepare(`
+        SELECT r.id, r.reader_code, r.name, COUNT(e.id) AS events
+        FROM rfid_events e JOIN rfid_readers r ON r.id = e.rfid_reader_id
+        WHERE e.event_timestamp >= ? AND e.event_timestamp <= ? AND r.deleted_at IS NULL
+        GROUP BY r.id HAVING events > 0 ORDER BY events DESC
+      `).all(range.startIso, range.endIso);
+
+      return {
+        range,
+        timezone,
+        summary: {
+          totalSessions: Number(sessSummary?.totalSessions || 0),
+          totalDetections: Number(evSummary?.totalDetections || 0),
+          uniqueEpcs: Number(evSummary?.uniqueEpcs || sessSummary?.uniqueEpcs || 0),
+          avgDurationSec: Number(sessSummary?.avgDurationSec || 0),
+          triedSessions: Number(sessSummary?.triedSessions || 0),
+          mirrorSessions: mirrorAgg?.mirrorSessions > 0 ? Number(mirrorAgg.mirrorSessions) : null,
+          mirrorUniqueGarments: mirrorAgg?.mirrorUniqueGarments > 0 ? Number(mirrorAgg.mirrorUniqueGarments) : null,
+          mirrorAvgDurationSec: mirrorAgg?.mirrorSessions > 0 ? Number(mirrorAgg.mirrorAvgDurationSec) : null,
+          posTransactionsCount: posAgg?.posTransactionsCount > 0 ? Number(posAgg.posTransactionsCount) : null,
+          posUnitsSold: posAgg?.posTransactionsCount > 0 ? Number(posAgg.posUnitsSold) : null,
+          posRevenueInr: posAgg?.posTransactionsCount > 0 ? Number(posAgg.posRevenueInr) : null,
+          prevPeriod: {
+            totalSessions: Number(prevSessSummary?.totalSessions || 0),
+            avgDurationSec: Number(prevSessSummary?.avgDurationSec || 0),
+            posUnitsSold: Number(prevPosAgg?.posUnitsSold || 0),
+            posRevenueInr: Number(prevPosAgg?.posRevenueInr || 0),
+          },
+        },
+        matrixRows,
+        stackedDepartments,
+        scatterProducts,
+        durationHistogram,
+        zoneHeatmap,
+        colorAnalysis,
+        sizeAnalysis,
+        rfidBreakdown,
+        mirrorBreakdown,
+        decompositionTree,
+        applicableFilters: {
+          departments: appDepts,
+          categories: appCategories,
+          colors: appColors,
+          sizes: appSizes,
+          zones: appZones,
+          readers: appReaders,
+        },
+      };
+    });
+  }
+
+  function getBiDrillThrough(entityType, entityId, rawFilters = {}, authUser = null) {
+    const type = String(entityType || '').trim().toLowerCase();
+    const id = String(entityId || '').trim();
+    const scopedFilters = { ...rawFilters };
+    let entityMeta = null;
+
+    if (type === 'department') {
+      scopedFilters.department = id;
+      entityMeta = {
+        type: 'department',
+        id,
+        title: id === 'men' ? "Men's Wear" : id === 'women' ? "Women's Wear" : id === 'kids' ? "Kids' Wear" : id,
+        subtitle: 'Department Drill-Through Report',
+      };
+    } else if (type === 'category') {
+      scopedFilters.categoryId = Number(id);
+      const cat = db.prepare('SELECT id, name, department FROM product_categories WHERE id = ?').get(Number(id));
+      entityMeta = {
+        type: 'category',
+        id,
+        title: cat?.name || `Category #${id}`,
+        subtitle: `Category Drill-Through · ${cat?.department || ''}`,
+      };
+    } else if (type === 'product') {
+      scopedFilters.productId = Number(id);
+      const prod = db.prepare('SELECT id, sku, name, department FROM products WHERE id = ?').get(Number(id));
+      entityMeta = {
+        type: 'product',
+        id,
+        title: prod?.name || `Product #${id}`,
+        subtitle: prod ? `SKU ${prod.sku} · Product Drill-Through` : 'Product Drill-Through',
+      };
+    } else if (type === 'zone') {
+      scopedFilters.zoneId = Number(id);
+      const z = db.prepare('SELECT id, code, name FROM store_zones WHERE id = ? OR code = ?').get(Number(id), id);
+      if (z) scopedFilters.zoneId = z.id;
+      entityMeta = {
+        type: 'zone',
+        id,
+        title: z ? `${z.code} — ${z.name}` : `Zone ${id}`,
+        subtitle: 'Store Zone Telemetry Drill-Through',
+      };
+    } else if (type === 'reader') {
+      const r = db.prepare('SELECT id, reader_code, name FROM rfid_readers WHERE id = ? OR reader_code = ?').get(Number(id), id);
+      if (r) scopedFilters.readerId = r.id;
+      entityMeta = {
+        type: 'reader',
+        id,
+        title: r ? `${r.reader_code} — ${r.name}` : `Reader ${id}`,
+        subtitle: 'RFID Reader Telemetry Drill-Through (Simulated)',
+      };
+    } else if (type === 'mirror') {
+      const r = db.prepare('SELECT id, reader_code, name FROM rfid_readers WHERE id = ? OR reader_code = ?').get(Number(id), id);
+      if (r) scopedFilters.readerId = r.id;
+      scopedFilters.deviceType = 'smart_mirror';
+      entityMeta = {
+        type: 'mirror',
+        id,
+        title: r ? `${r.reader_code} — Smart Mirror` : `Mirror ${id}`,
+        subtitle: 'Interactive Smart Mirror Drill-Through (Simulated)',
+      };
+    } else {
+      return null;
+    }
+
+    const workspace = getPowerBiWorkspaceData(scopedFilters, authUser);
+    const prodReport = getProductIntelligence(scopedFilters, authUser);
+    return {
+      entity: entityMeta,
+      workspace,
+      products: (prodReport.products || []).slice(0, 40),
+    };
+  }
+
+  function mapRawZoneCodeToAreaCode(rawCode, deptHint = '') {
+    const c = String(rawCode || '').toUpperCase();
+    const d = String(deptHint || '').toLowerCase();
+    if (c === 'Z01' || c === 'MEN') return 'MEN';
+    if (c === 'Z02' || c === 'WOMEN') return 'WOMEN';
+    if (c === 'Z07' || c === 'Z08' || c === 'Z09' || c === 'KIDS') return 'KIDS';
+    if (c === 'Z03' || c === 'Z04' || c === 'Z10' || c === 'TRIAL') return 'TRIAL';
+    if (c === 'Z06' || c === 'BILLING') return 'BILLING';
+    if (c === 'Z05') {
+      if (d === 'men') return 'MEN';
+      if (d === 'boys' || d === 'girls' || d === 'baby' || d === 'kids') return 'KIDS';
+      return 'WOMEN';
+    }
+    if (c === 'Z11') return null; // Stockroom omitted from simplified 5-area floor plan (history preserved in DB)
+    return null;
+  }
+
+  function ensureTrialRoomsSynced(storeId) {
+    try {
+      const z04 = db.prepare(`SELECT id FROM store_zones WHERE store_id = ? AND code = 'Z04' AND deleted_at IS NULL LIMIT 1`).get(storeId);
+      const insertRoom = db.prepare(`
+        INSERT OR IGNORE INTO trial_rooms (room_code, name, mirror_code, store_id, store_zone_id, status)
+        VALUES (?, ?, ?, ?, ?, 'Available')
+      `);
+      for (const [rc, rn, mc] of [
+        ['TR-01', 'Trial Room 01', 'Mirror-01'],
+        ['TR-02', 'Trial Room 02', 'Mirror-02'],
+        ['TR-03', 'Trial Room 03', 'Mirror-03'],
+      ]) {
+        insertRoom.run(rc, rn, mc, storeId, z04?.id || null);
+      }
+    } catch {
+      // Safe no-op if migration not present
+    }
+  }
+
+  function getDigitalTwinState(rawFilters = {}, authUser = null) {
+    const baseFilters = applyUserStoreScope(rawFilters, authUser);
+    const allStores = db.prepare(`
+      SELECT id, code, name, city, country, timezone, floor_area_sqm, is_active
+      FROM stores
+      WHERE deleted_at IS NULL
+      ORDER BY id ASC
+    `).all();
+
+    const activeStore =
+      allStores.find((s) => String(s.id) === String(baseFilters.storeId)) || allStores[0] || null;
+
+    if (!activeStore) {
+      return { store: null, stores: [], summary: {}, zones: [], departmentSessions: [], trialRooms: [], smartMirrors: [], billing: {}, readers: [], garmentNodes: [], movementArcs: [], recentEvents: [] };
+    }
+
+    ensureTrialRoomsSynced(activeStore.id);
+
+    const scopedFilters = {
+      ...baseFilters,
+      storeId: activeStore.id,
+    };
+    const timezone = resolveBoutiqueTimezoneContext(scopedFilters);
+    const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
+    const hourFrom = rawFilters.hourFrom !== undefined && rawFilters.hourFrom !== '' ? Math.max(0, Math.min(23, Number(rawFilters.hourFrom))) : 0;
+    const hourTo = rawFilters.hourTo !== undefined && rawFilters.hourTo !== '' ? Math.max(0, Math.min(23, Number(rawFilters.hourTo))) : 23;
+    const hasHourFilter = rawFilters.hourFrom !== undefined || rawFilters.hourTo !== undefined;
+    const hourClauseSess = hasHourFilter
+      ? ` AND CAST(strftime('%H', s.first_detected_at) AS INTEGER) BETWEEN ? AND ?`
+      : '';
+    const hourParams = hasHourFilter ? [Math.min(hourFrom, hourTo), Math.max(hourFrom, hourTo)] : [];
+    const heatmapMetric = ['interactions', 'qualified', 'avg_duration', 'unique_epcs'].includes(String(rawFilters.heatmapMetric || ''))
+      ? String(rawFilters.heatmapMetric)
+      : 'interactions';
+
+    const curW = buildSessionWhere(scopedFilters, range.startIso, range.endIso, 's');
+    const prevW = buildSessionWhere(scopedFilters, range.prevStartIso, range.prevEndIso, 's');
+    const evW = buildEventWhere(scopedFilters, range.startIso, range.endIso, 'e');
+
+    const rawZoneRows = db.prepare(`
+      SELECT z.id, z.code, z.name, z.zone_type, COALESCE(z.department, '') AS department,
+             COUNT(s.id) AS sessions,
+             SUM(CASE WHEN s.is_qualified = 1 THEN 1 ELSE 0 END) AS qualified_sessions,
+             COALESCE(SUM(s.detection_count), 0) AS detections,
+             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+             COALESCE(SUM(s.duration_sec), 0) AS total_duration_sec,
+             COUNT(DISTINCT s.rfid_tag_id) AS active_tags,
+             COUNT(DISTINCT t.epc) AS unique_epcs,
+             SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold_count,
+             SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried_count,
+             SUM(CASE WHEN s.outcome = 'RETURNED' THEN 1 ELSE 0 END) AS returned_count,
+             SUM(CASE WHEN s.outcome = 'UNCLASSIFIED' THEN 1 ELSE 0 END) AS unclassified_count
+      FROM store_zones z
+      LEFT JOIN interaction_sessions s ON s.store_zone_id = z.id AND (${curW.where}${hourClauseSess})
+      LEFT JOIN rfid_tags t ON t.id = s.rfid_tag_id
+      WHERE z.deleted_at IS NULL AND z.store_id = ?
+      GROUP BY z.id
+      ORDER BY z.code ASC, z.id ASC
+    `).all(...curW.params, ...hourParams, activeStore.id);
+
+    const prevRawRows = db.prepare(`
+      SELECT z.code AS zone_code, COUNT(s.id) AS prev_sessions
+      FROM interaction_sessions s
+      JOIN store_zones z ON z.id = s.store_zone_id
+      WHERE ${prevW.where}${hourClauseSess}
+      GROUP BY z.code
+    `).all(...prevW.params, ...hourParams);
+
+    const posBillingAgg = db.prepare(`
+      SELECT
+        COUNT(*) AS pos_transactions,
+        COUNT(DISTINCT pt.product_id) AS products_scanned,
+        COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
+        ROUND(COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.amount ELSE 0 END), 0), 2) AS sales_value_inr,
+        SUM(CASE WHEN pt.transaction_status = 'Returned' OR pt.amount < 0 THEN 1 ELSE 0 END) AS returns_count,
+        ROUND(COALESCE(SUM(CASE WHEN pt.transaction_status = 'Returned' OR pt.amount < 0 THEN ABS(pt.amount) ELSE 0 END), 0), 2) AS returns_value_inr
+      FROM pos_transactions pt
+      WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ?
+        ${scopedFilters.dataSource === 'live' ? 'AND pt.is_simulated = 0' : scopedFilters.dataSource === 'simulated' ? 'AND pt.is_simulated = 1' : ''}
+    `).get(activeStore.id, range.startIso, range.endIso) || {};
+
+    const recentPosTransactions = db.prepare(`
+      SELECT pt.transaction_ref, pt.quantity, pt.amount, pt.purchased_at, pt.is_simulated,
+             COALESCE(pt.transaction_status, 'Completed') AS transaction_status,
+             p.id AS product_id, COALESCE(NULLIF(pt.sku, ''), p.sku) AS sku, p.name AS product_name,
+             CASE WHEN lower(COALESCE(NULLIF(p.department, ''), 'women')) IN ('boys','girls','baby','kids') THEN 'kids'
+                  WHEN lower(COALESCE(NULLIF(p.department, ''), 'women')) = 'men' THEN 'men'
+                  ELSE 'women' END AS main_department
+      FROM pos_transactions pt
+      LEFT JOIN products p ON p.id = pt.product_id
+      WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ?
+      ORDER BY pt.purchased_at DESC, pt.id DESC
+      LIMIT 12
+    `).all(activeStore.id, range.startIso, range.endIso);
+
+    const posByProdMap = new Map(
+      db.prepare(`
+        SELECT pt.product_id,
+               COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.quantity ELSE 0 END), 0) AS units,
+               ROUND(COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.amount ELSE 0 END), 0), 2) AS sales_inr
+        FROM pos_transactions pt
+        WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ? AND pt.product_id IS NOT NULL
+        GROUP BY pt.product_id
+      `).all(activeStore.id, range.startIso, range.endIso).map((r) => [r.product_id, r])
+    );
+
+    const billing = {
+      posTransactions: Number(posBillingAgg.pos_transactions || 0),
+      productsScanned: Number(posBillingAgg.products_scanned || 0),
+      unitsSold: Number(posBillingAgg.units_sold || 0),
+      salesValueInr: Number(posBillingAgg.sales_value_inr || 0),
+      returnsCount: Number(posBillingAgg.returns_count || 0),
+      returnsValueInr: Number(posBillingAgg.returns_value_inr || 0),
+      checkoutActivity: recentPosTransactions,
+      note: 'Calculated strictly from verified/recorded POS transactions (pos_transactions). RFID reads & Mirror interactions are never treated as purchases.',
+    };
+
+    // Build Trial Rooms (TR-01..TR-03) and in-room Smart Mirrors (Mirror-01..Mirror-03)
+    const trialRoomRows = db.prepare(`
+      SELECT id, room_code, name, mirror_code, status, active_epcs_json, is_active, updated_at
+      FROM trial_rooms
+      WHERE store_id = ? AND is_active = 1
+      ORDER BY room_code ASC
+    `).all(activeStore.id);
+
+    const smartMirrors = db.prepare(`
+      SELECT
+        r.id, r.reader_code AS mirror_code, r.name, r.model, r.status, r.pipeline, r.is_live_hardware,
+        r.store_zone_id, r.config_json,
+        COALESCE(tr.room_code, 'TR-01') AS parentTrialRoomCode,
+        COALESCE(tr.name, 'Trial Room 01') AS parentTrialRoomName,
+        COUNT(DISTINCT ms.id) AS total_sessions,
+        COUNT(DISTINCT ms.rfid_tag_id) AS unique_garments,
+        ROUND(COALESCE(AVG(ms.duration_sec), 0), 1) AS avg_duration_sec,
+        MAX(ms.session_end) AS last_session_at,
+        (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code) AS total_events,
+        (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('PRODUCT_DETAILS_SHOWN','PRODUCT_INFO_VIEWED')) AS product_details_shown,
+        (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIZE_SELECTED','SIZE_SELECT','SIZE_CHECK')) AS size_selections,
+        (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('COLOUR_SELECTED','COLOUR_SELECT','COLOUR_BROWSE')) AS colour_selections,
+        (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIMILAR_ITEM_VIEWED','RECOMMENDATION_VIEW','SIMILAR_ITEMS','OUTFIT_VIEW')) AS recommendation_interactions
+      FROM rfid_readers r
+      LEFT JOIN trial_rooms tr ON tr.mirror_code = r.reader_code AND tr.store_id = r.store_id
+      LEFT JOIN mirror_sessions ms ON ms.mirror_code = r.reader_code
+      WHERE r.deleted_at IS NULL AND r.is_active = 1 AND r.store_id = ?
+        AND (r.reader_code LIKE 'Mirror%' OR r.model LIKE '%Smart Mirror%')
+      GROUP BY r.id
+      ORDER BY r.reader_code ASC
+    `).all(activeStore.id).map((m) => {
+      const recentMirrorSessions = db.prepare(`
+        SELECT ms.id, ms.mirror_session_uid, ms.session_start, ms.session_end, ms.duration_sec,
+               ms.tag_epc, ms.sku, ms.department, ms.primary_interaction, ms.mirror_outcome,
+               ms.trial_room_id, ms.trial_room_session_id, ms.data_source_label,
+               p.id AS product_id, p.name AS product_name, p.selling_price_inr, p.mrp_inr, p.image_url,
+               COALESCE(p.color, p.dress_color) AS color, COALESCE(p.size, p.dress_size) AS size
+        FROM mirror_sessions ms
+        LEFT JOIN products p ON p.id = ms.product_id
+        WHERE ms.mirror_code = ?
+        ORDER BY ms.session_end DESC, ms.id DESC
+        LIMIT 10
+      `).all(m.mirror_code);
+      const latestSess = recentMirrorSessions[0] || null;
+      const recentEvents = db.prepare(`
+        SELECT me.mirror_event_uid, me.event_type, me.event_result, me.event_timestamp,
+               me.tag_epc, me.sku, p.name AS product_name
+        FROM mirror_events me
+        LEFT JOIN products p ON p.id = me.product_id
+        WHERE me.mirror_code = ?
+        ORDER BY me.event_timestamp DESC, me.id DESC
+        LIMIT 10
+      `).all(m.mirror_code);
+      return {
+        ...m,
+        latestDetectedProduct: latestSess
+          ? {
+              productId: latestSess.product_id,
+              name: latestSess.product_name,
+              sku: latestSess.sku,
+              epc: latestSess.tag_epc,
+              color: latestSess.color,
+              size: latestSess.size,
+              sellingPriceInr: latestSess.selling_price_inr,
+              mrpInr: latestSess.mrp_inr,
+              imageUrl: latestSess.image_url,
+            }
+          : null,
+        recentSessions: recentMirrorSessions,
+        recentEvents,
+      };
+    });
+    const mirrorByCode = new Map(smartMirrors.map((m) => [m.mirror_code, m]));
+
+    const trialRooms = trialRoomRows.map((room) => {
+      const sessStats = db.prepare(`
+        SELECT COUNT(*) AS total_sessions,
+               ROUND(COALESCE(AVG(duration_sec), 0), 1) AS avg_duration_sec,
+               COALESCE(SUM(garments_entering), 0) AS total_garments_entering,
+               COALESCE(SUM(garments_leaving), 0) AS total_garments_leaving
+        FROM trial_room_sessions
+        WHERE trial_room_id = ?
+      `).get(room.id) || {};
+      const recentSessions = db.prepare(`
+        SELECT trs.id, trs.trial_session_uid, trs.tag_epc, trs.sku, trs.department,
+               trs.session_start, trs.session_end, trs.duration_sec,
+               trs.garments_entering, trs.garments_leaving, trs.status, trs.data_source_label,
+               p.id AS product_id, p.name AS product_name,
+               COALESCE(p.color, p.dress_color) AS color, COALESCE(p.size, p.dress_size) AS size
+        FROM trial_room_sessions trs
+        LEFT JOIN products p ON p.id = trs.product_id
+        WHERE trs.trial_room_id = ?
+        ORDER BY trs.session_end DESC, trs.id DESC
+        LIMIT 10
+      `).all(room.id);
+      const activeEpcs = (() => {
+        try { return JSON.parse(room.active_epcs_json || '[]'); } catch { return []; }
+      })();
+      const latestSess = recentSessions[0] || null;
+      const connectedMirror = mirrorByCode.get(room.mirror_code) || null;
+      return {
+        id: room.id,
+        room_code: room.room_code,
+        name: room.name,
+        mirror_code: room.mirror_code,
+        status: room.status,
+        activeEpcs,
+        totalSessions: Number(sessStats.total_sessions || 0),
+        avgDurationSec: Number(sessStats.avg_duration_sec || 0),
+        currentDurationSec: room.status === 'Occupied' ? Number(latestSess?.duration_sec || 0) : 0,
+        garmentsDetected: Number(sessStats.total_garments_entering || 0),
+        garmentsLeaving: Number(sessStats.total_garments_leaving || 0),
+        recentSessions,
+        connectedMirror,
+      };
+    });
+
+    // Helper: aggregate attribute stats for each of the 5 simplified areas
+    const AREA_SPECS = [
+      { code: 'MEN', name: "Men's Wear", kind: 'department', department: 'men', rawCodes: ['Z01'], deptSql: "p.department = 'men'" },
+      { code: 'WOMEN', name: "Women's Wear", kind: 'department', department: 'women', rawCodes: ['Z02'], deptSql: "p.department = 'women'" },
+      { code: 'KIDS', name: "Kids' Wear", kind: 'department', department: 'kids', rawCodes: ['Z07', 'Z08', 'Z09'], deptSql: "p.department IN ('boys','girls','baby','kids')" },
+      { code: 'TRIAL', name: 'Trial Room', kind: 'trial_room', department: 'trial', rawCodes: ['Z03', 'Z04', 'Z10'], deptSql: null },
+      { code: 'BILLING', name: 'Billing / Checkout', kind: 'billing', department: 'billing', rawCodes: ['Z06'], deptSql: null },
+    ];
+
+    const areaAggregates = AREA_SPECS.map((spec) => {
+      const matchingRaw = rawZoneRows.filter((z) => spec.rawCodes.includes(String(z.code).toUpperCase()));
+      const prevSessions = prevRawRows
+        .filter((r) => spec.rawCodes.includes(String(r.zone_code).toUpperCase()))
+        .reduce((acc, r) => acc + Number(r.prev_sessions || 0), 0);
+      const sessions = matchingRaw.reduce((acc, r) => acc + Number(r.sessions || 0), 0);
+      const qualifiedSessions = matchingRaw.reduce((acc, r) => acc + Number(r.qualified_sessions || 0), 0);
+      const detections = matchingRaw.reduce((acc, r) => acc + Number(r.detections || 0), 0);
+      const totalDur = matchingRaw.reduce((acc, r) => acc + Number(r.total_duration_sec || 0), 0);
+      const avgDurationSec = sessions > 0 ? Number((totalDur / sessions).toFixed(1)) : 0;
+      const activeTags = matchingRaw.reduce((acc, r) => acc + Number(r.active_tags || 0), 0);
+      const uniqueEpcs = matchingRaw.reduce((acc, r) => acc + Number(r.unique_epcs || 0), 0);
+      const soldCount = matchingRaw.reduce((acc, r) => acc + Number(r.sold_count || 0), 0);
+      const triedCount = matchingRaw.reduce((acc, r) => acc + Number(r.tried_count || 0), 0);
+      const returnedCount = matchingRaw.reduce((acc, r) => acc + Number(r.returned_count || 0), 0);
+
+      const zoneFilterSql = `z.code IN (${spec.rawCodes.map(() => '?').join(',')})`;
+      const topProducts = db.prepare(`
+        SELECT p.id, p.sku, p.name, COALESCE(p.color, p.dress_color) AS color, COALESCE(p.size, p.dress_size) AS size,
+               p.department AS demographic, c.name AS category_name, p.selling_price_inr,
+               COUNT(s.id) AS sessions,
+               ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+               SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried_sessions
+        FROM interaction_sessions s
+        JOIN store_zones z ON z.id = s.store_zone_id
+        JOIN products p ON p.id = s.product_id
+        JOIN product_categories c ON c.id = p.category_id
+        WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess})
+        GROUP BY p.id
+        ORDER BY sessions DESC, avg_duration_sec DESC
+        LIMIT 6
+      `).all(...spec.rawCodes, ...curW.params, ...hourParams).map((pr) => {
+        const pos = posByProdMap.get(pr.id);
+        return {
+          ...pr,
+          pos_units_sold: Number(pos?.units || 0),
+          pos_sales_inr: Number(pos?.sales_inr || 0),
+        };
+      });
+
+      const popularColors = db.prepare(`
+        SELECT COALESCE(p.color, p.dress_color) AS label, COUNT(s.id) AS sessions
+        FROM interaction_sessions s
+        JOIN store_zones z ON z.id = s.store_zone_id
+        JOIN products p ON p.id = s.product_id
+        WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess}) AND COALESCE(p.color, p.dress_color) IS NOT NULL
+        GROUP BY 1 ORDER BY sessions DESC LIMIT 5
+      `).all(...spec.rawCodes, ...curW.params, ...hourParams);
+
+      const popularSizes = db.prepare(`
+        SELECT COALESCE(p.size, p.dress_size) AS label, COUNT(s.id) AS sessions
+        FROM interaction_sessions s
+        JOIN store_zones z ON z.id = s.store_zone_id
+        JOIN products p ON p.id = s.product_id
+        WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess}) AND COALESCE(p.size, p.dress_size) IS NOT NULL
+        GROUP BY 1 ORDER BY sessions DESC LIMIT 5
+      `).all(...spec.rawCodes, ...curW.params, ...hourParams);
+
+      const categoryPerformance = db.prepare(`
+        SELECT c.name AS label, COUNT(s.id) AS sessions, ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+        FROM interaction_sessions s
+        JOIN store_zones z ON z.id = s.store_zone_id
+        JOIN products p ON p.id = s.product_id
+        JOIN product_categories c ON c.id = p.category_id
+        WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess})
+        GROUP BY c.id ORDER BY sessions DESC LIMIT 5
+      `).all(...spec.rawCodes, ...curW.params, ...hourParams);
+
+      const repeatStats = db.prepare(`
+        SELECT COUNT(*) AS multi_epcs
+        FROM (
+          SELECT s.rfid_tag_id FROM interaction_sessions s
+          JOIN store_zones z ON z.id = s.store_zone_id
+          WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess}) AND s.rfid_tag_id IS NOT NULL
+          GROUP BY s.rfid_tag_id HAVING COUNT(*) > 1
+        )
+      `).get(...spec.rawCodes, ...curW.params, ...hourParams);
+      const repeatRatePct = activeTags > 0
+        ? Number(((Number(repeatStats?.multi_epcs || 0) / Math.max(1, activeTags)) * 100).toFixed(1))
+        : 0;
+
+      const demographicBreakdowns = spec.code === 'KIDS'
+        ? {
+            boys: rawZoneRows.find((r) => r.code === 'Z07')?.sessions || 0,
+            girls: rawZoneRows.find((r) => r.code === 'Z08')?.sessions || 0,
+            baby: rawZoneRows.find((r) => r.code === 'Z09')?.sessions || 0,
+          }
+        : undefined;
+
+      const readersInArea = db.prepare(`
+        SELECT DISTINCT r.id, r.reader_code, r.name, r.status, r.pipeline, r.is_live_hardware
+        FROM rfid_readers r
+        LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+        JOIN store_zones rz ON rz.id = COALESCE(rza.store_zone_id, r.store_zone_id)
+        WHERE rz.code IN (${spec.rawCodes.map(() => '?').join(',')})
+          AND r.deleted_at IS NULL AND r.is_active = 1
+          AND r.reader_code NOT LIKE 'Mirror%'
+        ORDER BY r.reader_code ASC
+      `).all(...spec.rawCodes);
+
+      return {
+        id: spec.code,
+        code: spec.code,
+        name: spec.name,
+        kind: spec.kind,
+        department: spec.department,
+        mappedRawZones: spec.rawCodes,
+        sessions,
+        qualified_sessions: qualifiedSessions,
+        detections,
+        avg_duration_sec: avgDurationSec,
+        avg_dwell_sec: avgDurationSec,
+        active_tags: activeTags,
+        unique_epcs: uniqueEpcs,
+        sold_count: soldCount,
+        tried_count: triedCount,
+        returned_count: returnedCount,
+        prev_sessions: prevSessions,
+        growthPct: calcGrowthPct(sessions, prevSessions),
+        repeatRatePct,
+        posUnitsSold: spec.code === 'BILLING' ? billing.unitsSold : topProducts.reduce((s, tp) => s + tp.pos_units_sold, 0),
+        readers: readersInArea,
+        topProducts,
+        popularColors,
+        popularSizes,
+        categoryPerformance,
+        ...(demographicBreakdowns ? { demographicBreakdowns } : {}),
+        ...(spec.code === 'TRIAL' ? { trialRooms, smartMirrors } : {}),
+        ...(spec.code === 'BILLING' ? { billing } : {}),
+      };
+    });
+
+    const totalSessions = areaAggregates.reduce((acc, z) => acc + Number(z.sessions || 0), 0);
+    const metricVal = (z) => {
+      if (heatmapMetric === 'qualified') return Number(z.qualified_sessions || 0);
+      if (heatmapMetric === 'avg_duration') return Number(z.avg_duration_sec || 0);
+      if (heatmapMetric === 'unique_epcs') return Number(z.unique_epcs || 0);
+      return Number(z.sessions || 0);
+    };
+    const maxHeatVal = Math.max(1, ...areaAggregates.map(metricVal));
+    const areas = areaAggregates.map((z) => {
+      const heatScore = metricVal(z);
+      return {
+        ...z,
+        engagementSharePct: totalSessions > 0 ? Number(((z.sessions / totalSessions) * 100).toFixed(1)) : 0,
+        intensityRatio: Number((heatScore / maxHeatVal).toFixed(2)),
+        heatmapValue: heatScore,
+      };
+    });
+
+    // Strictly 3 department sessions: Men's Wear, Women's Wear, Kids' Wear
+    const departmentSessions = areas
+      .filter((a) => ['MEN', 'WOMEN', 'KIDS'].includes(a.code))
+      .map((a) => ({
+        department: a.department,
+        areaCode: a.code,
+        label: a.name,
+        sessions: a.sessions,
+        qualifiedSessions: a.qualified_sessions,
+        detections: a.detections,
+        avgDurationSec: a.avg_duration_sec,
+        uniqueProducts: a.topProducts.length,
+        garmentsTakenToTrial: trialRoomRows.length > 0
+          ? db.prepare(`SELECT COUNT(*) AS c FROM trial_room_sessions WHERE department = ?`).get(a.department)?.c || 0
+          : a.tried_count,
+        popularProducts: a.topProducts,
+        popularColors: a.popularColors,
+        popularSizes: a.popularSizes,
+        ...(a.demographicBreakdowns ? { demographicBreakdowns: a.demographicBreakdowns } : {}),
+      }));
+
+    // Readers visible on 5-area floor (exclude Stockroom Z11-only ZXO-03 from floor pins, preserve hardware status)
+    const readerWhere = ['r.deleted_at IS NULL', 'r.is_active = 1', '(r.store_id = ? OR rz_z.store_id = ?)'];
+    const readerParams = [activeStore.id, activeStore.id];
+    if (scopedFilters.dataSource === 'live') readerWhere.push("r.pipeline = 'physical'");
+    else if (scopedFilters.dataSource === 'simulated') readerWhere.push("r.pipeline = 'synthetic'");
+
+    const readers = db.prepare(`
+      SELECT r.id, r.reader_code, r.name, r.model, r.status, r.pipeline, r.is_live_hardware,
+             r.store_zone_id, r.last_heartbeat_at, r.last_event_at, r.total_events, r.config_json,
+             pz.code AS primary_zone_code, pz.name AS primary_zone_name,
+             GROUP_CONCAT(DISTINCT rz_z.code) AS assigned_zone_codes,
+             GROUP_CONCAT(DISTINCT rz_z.name) AS assigned_zone_names,
+             (SELECT COUNT(*) FROM rfid_events ev WHERE ev.rfid_reader_id = r.id AND ev.status = 'processed') AS processed_reads,
+             (SELECT COUNT(*) FROM rfid_events ev WHERE ev.rfid_reader_id = r.id AND (ev.status = 'duplicate' OR ev.raw_event_type = 'TAG_REPEATED')) AS repeated_reads,
+             (SELECT ROUND(AVG(ev.rssi), 1) FROM rfid_events ev WHERE ev.rfid_reader_id = r.id AND ev.rssi IS NOT NULL) AS avg_rssi
+      FROM rfid_readers r
+      LEFT JOIN store_zones pz ON pz.id = r.store_zone_id
+      LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+      LEFT JOIN store_zones rz_z ON rz_z.id = COALESCE(rza.store_zone_id, r.store_zone_id)
+      WHERE ${readerWhere.join(' AND ')}
+        AND r.reader_code NOT LIKE 'Mirror%'
+        AND r.reader_code != 'ZXO-03'
+      GROUP BY r.id
+      ORDER BY r.reader_code ASC
+    `).all(...readerParams).map((r) => {
+      const mappedArea = mapRawZoneCodeToAreaCode(r.primary_zone_code) || 'WOMEN';
+      const recentReaderEvents = db.prepare(`
+        SELECT ev.event_uid, ev.tag_epc, ev.event_timestamp, ev.rssi, ev.status, ev.is_simulated,
+               z.code AS zone_code, z.name AS zone_name, p.name AS product_name, p.sku
+        FROM rfid_events ev
+        LEFT JOIN store_zones z ON z.id = ev.store_zone_id
+        LEFT JOIN products p ON p.id = ev.product_id
+        WHERE ev.rfid_reader_id = ?
+        ORDER BY ev.event_timestamp DESC, ev.id DESC
+        LIMIT 8
+      `).all(r.id);
+      return {
+        ...r,
+        areaCode: mappedArea,
+        coverageNote: 'Illustrative logical zone coverage (simulated) — not verified RF hardware propagation.',
+        recentEvents: recentReaderEvents,
+      };
+    });
+
+    const garmentNodes = db.prepare(`
+      SELECT s.id AS session_id, s.session_code, s.product_id, s.duration_sec, s.detection_count,
+             s.classification, s.outcome, s.pipeline, s.last_detected_at, s.is_simulated,
+             p.sku, p.name, p.unit_price, p.selling_price_inr, p.mrp_inr, p.fabric,
+             c.name AS category_name,
+             COALESCE(NULLIF(p.department, ''), c.department, 'women') AS demographic,
+             CASE WHEN COALESCE(NULLIF(p.department, ''), c.department, 'women') IN ('boys','girls','baby','kids') THEN 'kids'
+                  WHEN COALESCE(NULLIF(p.department, ''), c.department, 'women') = 'men' THEN 'men'
+                  ELSE 'women' END AS department,
+             COALESCE(p.size, p.dress_size) AS size,
+             COALESCE(p.color, p.dress_color) AS color,
+             t.epc,
+             z.id AS zone_id, z.code AS raw_zone_code, z.name AS raw_zone_name,
+             pz.code AS previous_zone_code,
+             (SELECT ev.reader_code FROM rfid_events ev WHERE ev.rfid_tag_id = s.rfid_tag_id ORDER BY ev.event_timestamp DESC, ev.id DESC LIMIT 1) AS last_reader_code,
+             (SELECT ev.rssi FROM rfid_events ev WHERE ev.rfid_tag_id = s.rfid_tag_id ORDER BY ev.event_timestamp DESC, ev.id DESC LIMIT 1) AS last_rssi
+      FROM interaction_sessions s
+      JOIN products p ON p.id = s.product_id
+      JOIN product_categories c ON c.id = p.category_id
+      LEFT JOIN rfid_tags t ON t.id = s.rfid_tag_id
+      LEFT JOIN store_zones z ON z.id = s.store_zone_id
+      LEFT JOIN store_zones pz ON pz.id = s.previous_zone_id
+      WHERE ${curW.where}${hourClauseSess}
+      ORDER BY s.last_detected_at DESC
+      LIMIT 75
+    `).all(...curW.params, ...hourParams).map((g) => {
+      const areaCode = mapRawZoneCodeToAreaCode(g.raw_zone_code, g.demographic);
+      if (!areaCode) return null;
+      return {
+        ...g,
+        zone_code: areaCode,
+        zone_name: areas.find((a) => a.code === areaCode)?.name || g.raw_zone_name,
+      };
+    }).filter(Boolean).slice(0, 50);
+
+    const availableReplayDates = db.prepare(`
+      SELECT substr(event_timestamp, 1, 10) AS date, COUNT(*) AS events
+      FROM rfid_events
+      WHERE store_id = ? AND status = 'processed'
+      GROUP BY 1
+      ORDER BY 1 DESC
+      LIMIT 35
+    `).all(activeStore.id);
+
+    const movementArcs = db.prepare(`
+      SELECT pz.code AS from_raw_code, z.code AS to_raw_code, COUNT(*) AS transition_count
+      FROM interaction_sessions s
+      JOIN store_zones pz ON pz.id = s.previous_zone_id
+      JOIN store_zones z ON z.id = s.store_zone_id
+      WHERE ${curW.where} AND s.previous_zone_id IS NOT NULL AND pz.code != z.code
+      GROUP BY pz.code, z.code
+      ORDER BY transition_count DESC
+      LIMIT 20
+    `).all(...curW.params).map((arc) => {
+      const fromCode = mapRawZoneCodeToAreaCode(arc.from_raw_code);
+      const toCode = mapRawZoneCodeToAreaCode(arc.to_raw_code);
+      if (!fromCode || !toCode || fromCode === toCode) return null;
+      return {
+        from_code: fromCode,
+        from_zone: areas.find((a) => a.code === fromCode)?.name || fromCode,
+        to_code: toCode,
+        to_zone: areas.find((a) => a.code === toCode)?.name || toCode,
+        transition_count: arc.transition_count,
+      };
+    }).filter(Boolean);
+
+    const recentEvents = db.prepare(`
+      SELECT e.id, e.event_uid, e.event_timestamp, e.tag_epc, e.rssi, e.status, e.pipeline, e.is_simulated,
+             z.code AS raw_zone_code, z.name AS zone_name,
+             r.reader_code,
+             p.name AS product_name, p.sku
+      FROM rfid_events e
+      LEFT JOIN store_zones z ON z.id = e.store_zone_id
+      LEFT JOIN rfid_readers r ON r.id = e.rfid_reader_id
+      LEFT JOIN products p ON p.id = e.product_id
+      WHERE ${evW.where}
+      ORDER BY e.event_timestamp DESC
+      LIMIT 25
+    `).all(...evW.params).map((ev) => ({
+      ...ev,
+      zone_code: mapRawZoneCodeToAreaCode(ev.raw_zone_code) || 'WOMEN',
+    }));
+
+    const sigLossOpen = db.prepare(`
+      SELECT COUNT(*) AS cnt
+      FROM signal_loss_events
+      WHERE store_id = ? AND status IN ('inferred', 'confirmed')
+        ${scopedFilters.dataSource === 'live' ? "AND pipeline = 'physical'" : scopedFilters.dataSource === 'simulated' ? "AND pipeline = 'synthetic'" : ''}
+    `).get(activeStore.id).cnt;
+
+    const taggedCount = db.prepare(`
+      SELECT COUNT(DISTINCT p.id) AS cnt
+      FROM products p
+      WHERE p.store_id = ? AND p.deleted_at IS NULL AND p.is_active = 1
+    `).get(activeStore.id).cnt;
+
+    const latestSimRun = db.prepare(`
+      SELECT id, run_code, status, scenario, events_processed, progress_pct, is_baseline
+      FROM simulation_runs
+      ORDER BY id DESC
+      LIMIT 1
+    `).get() || null;
+
+    const summary = {
+      taggedGarments: taggedCount,
+      qualifiedSessions: totalSessions,
+      activeReaders: readers.filter((r) => r.status === 'online' || r.status === 'simulated').length,
+      totalReaders: readers.length,
+      soldCount: billing.unitsSold,
+      triedCount: trialRooms.reduce((acc, tr) => acc + Number(tr.totalSessions || 0), 0),
+      returnedCount: billing.returnsCount,
+      posTransactions: billing.posTransactions,
+      posSalesInr: billing.salesValueInr,
+      signalLossOpenCount: sigLossOpen,
+      inferredTransitions: movementArcs.reduce((acc, a) => acc + Number(a.transition_count || 0), 0),
+    };
+
+    return {
+      range,
+      timezone,
+      store: activeStore,
+      stores: allStores,
+      summary: {
+        ...summary,
+        heatmapMetric,
+        hourFrom,
+        hourTo,
+      },
+      areas,
+      zones: areas,
+      departmentSessions,
+      trialRooms,
+      smartMirrors,
+      billing,
+      readers,
+      garmentNodes,
+      movementArcs,
+      recentEvents,
+      availableReplayDates,
+      simulationRun: latestSimRun,
+      mappingPolicy: {
+        version: '5-area-simplified-v1',
+        preservedHistoricalRows: true,
+        functionalAreas: ['MEN', 'WOMEN', 'KIDS', 'TRIAL', 'BILLING'],
+        rules: [
+          "Z01 (+ Men's items in Z05) -> MEN (Men's Wear)",
+          "Z02 (+ Women's items in Z05) -> WOMEN (Women's Wear)",
+          "Z07 Boys + Z08 Girls + Z09 Baby (+ Kids' items in Z05) -> KIDS (Kids' Wear; demographics preserved internally)",
+          'Z03 + Z04 + Z10 + TR-01..TR-03 + Mirror-01..Mirror-03 -> TRIAL (Smart Mirrors positioned inside Trial Rooms)',
+          'Z06 + pos_transactions -> BILLING (Billing / Checkout)',
+          'Z11 (Stockroom) omitted from 3D floor view and selectors while historical DB rows remain intact.',
+        ],
+      },
+    };
+  }
+
+  function updateTrialRoomStatus(roomCode, { status, activeEpcs = null } = {}) {
+    const allowed = ['Available', 'Occupied', 'Cleaning / Reset', 'Offline'];
+    if (!allowed.includes(status)) return null;
+    const room = db.prepare(`SELECT * FROM trial_rooms WHERE room_code = ?`).get(roomCode);
+    if (!room) return null;
+    const epcsJson = Array.isArray(activeEpcs) ? JSON.stringify(activeEpcs) : room.active_epcs_json;
+    db.prepare(`
+      UPDATE trial_rooms
+      SET status = ?, active_epcs_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE id = ?
+    `).run(status, epcsJson, room.id);
+    return db.prepare(`SELECT * FROM trial_rooms WHERE id = ?`).get(room.id);
+  }
+
+  function recordTwinMirrorInteraction({ mirrorCode, action = 'SIZE_SELECTED', value = '' } = {}) {
+    const mirror = db.prepare(`SELECT id, reader_code, store_id, store_zone_id FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL LIMIT 1`).get(mirrorCode);
+    if (!mirror) return null;
+    const latestSess = db.prepare(`
+      SELECT id, mirror_session_uid, rfid_tag_id, tag_epc, product_id, sku, trial_room_id, trial_room_session_id
+      FROM mirror_sessions
+      WHERE mirror_code = ?
+      ORDER BY session_end DESC, id DESC LIMIT 1
+    `).get(mirrorCode);
+    if (!latestSess) return { ok: false, message: 'No parent mirror session available.' };
+
+    const evtUid = `ME-TWIN-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO mirror_events (
+        mirror_event_uid, mirror_session_id, mirror_session_uid, event_timestamp,
+        mirror_reader_id, mirror_code, rfid_tag_id, tag_epc, product_id, sku,
+        event_type, event_result, store_id, is_simulated, data_source, data_source_label
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'simulated', 'SIMULATED')
+    `).run(
+      evtUid,
+      latestSess.id,
+      latestSess.mirror_session_uid,
+      nowIso,
+      mirror.id,
+      mirror.reader_code,
+      latestSess.rfid_tag_id,
+      latestSess.tag_epc,
+      latestSess.product_id,
+      latestSess.sku,
+      String(action || 'SIZE_SELECTED'),
+      String(value || ''),
+      mirror.store_id
+    );
+    return { ok: true, mirrorEventUid: evtUid, mirrorSessionUid: latestSess.mirror_session_uid, trialRoomSessionId: latestSess.trial_room_session_id };
+  }
+
+  function getDigitalTwinJourneys(rawFilters = {}, authUser = null) {
+    const baseFilters = applyUserStoreScope(rawFilters, authUser);
+    const activeStore = db.prepare(`SELECT id, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`).get();
+    if (!activeStore) return { date: null, availableDates: [], journeys: [] };
+
+    const availableDates = db.prepare(`
+      SELECT substr(event_timestamp, 1, 10) AS date, COUNT(*) AS events
+      FROM rfid_events
+      WHERE store_id = ? AND status = 'processed'
+      GROUP BY 1
+      ORDER BY 1 DESC
+      LIMIT 35
+    `).all(activeStore.id);
+
+    const targetDate = String(rawFilters.date || '').trim() || availableDates[0]?.date || new Date().toISOString().slice(0, 10);
+    const deptFilterRaw = String(baseFilters.department || '').trim().toLowerCase();
+    const deptSqlFilter =
+      deptFilterRaw === 'kids'
+        ? "AND p.department IN ('boys','girls','baby','kids')"
+        : deptFilterRaw
+          ? 'AND p.department = ?'
+          : '';
+    const deptSqlParams = deptFilterRaw && deptFilterRaw !== 'kids' ? [deptFilterRaw] : [];
+    const dayStart = `${targetDate}T00:00:00.000Z`;
+    const dayEnd = `${targetDate}T23:59:59.999Z`;
+
+    // Fetch chronological RFID events on targetDate grouped by EPC to reconstruct actual recorded journeys
+    const dayEvents = db.prepare(`
+      SELECT e.id, e.tag_epc, e.event_timestamp, e.reader_code, e.rssi, e.event_type,
+             e.is_simulated, e.data_source_label,
+             z.code AS zone_code, z.name AS zone_name,
+             p.id AS product_id, p.sku, p.name AS product_name,
+             COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
+             c.name AS category_name,
+             COALESCE(p.color, p.dress_color) AS color,
+             COALESCE(p.size, p.dress_size) AS size
+      FROM rfid_events e
+      JOIN products p ON p.id = e.product_id
+      JOIN product_categories c ON c.id = p.category_id
+      LEFT JOIN store_zones z ON z.id = e.store_zone_id
+      WHERE e.store_id = ?
+        AND e.status = 'processed'
+        AND e.event_timestamp >= ? AND e.event_timestamp <= ?
+        AND p.deleted_at IS NULL
+        ${deptSqlFilter}
+      ORDER BY e.tag_epc ASC, e.event_timestamp ASC, e.id ASC
+    `).all(activeStore.id, dayStart, dayEnd, ...deptSqlParams);
+
+    const mirrorDaySessions = db.prepare(`
+      SELECT ms.tag_epc, ms.mirror_code, ms.session_start, ms.duration_sec, ms.primary_interaction, ms.mirror_outcome
+      FROM mirror_sessions ms
+      WHERE ms.store_id = ? AND ms.session_start >= ? AND ms.session_start <= ?
+    `).all(activeStore.id, dayStart, dayEnd);
+    const mirrorByEpc = new Map();
+    for (const ms of mirrorDaySessions) {
+      if (!mirrorByEpc.has(ms.tag_epc)) mirrorByEpc.set(ms.tag_epc, []);
+      mirrorByEpc.get(ms.tag_epc).push(ms);
+    }
+
+    const posDayRows = db.prepare(`
+      SELECT pt.product_id, pt.purchased_at, pt.amount, pt.transaction_ref, pt.is_simulated
+      FROM pos_transactions pt
+      WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ? AND pt.product_id IS NOT NULL
+    `).all(activeStore.id, dayStart, dayEnd);
+    const posByProd = new Map();
+    for (const pr of posDayRows) {
+      if (!posByProd.has(pr.product_id)) posByProd.set(pr.product_id, pr);
+    }
+
+    const byEpc = new Map();
+    for (const ev of dayEvents) {
+      if (!ev.zone_code) continue;
+      if (!byEpc.has(ev.tag_epc)) byEpc.set(ev.tag_epc, []);
+      byEpc.get(ev.tag_epc).push(ev);
+    }
+
+    const journeys = [];
+    for (const [epc, evList] of byEpc.entries()) {
+      const steps = [];
+      for (const ev of evList) {
+        const mappedCode = mapRawZoneCodeToAreaCode(ev.zone_code, ev.department);
+        if (!mappedCode) continue;
+        const AREA_NAMES = { MEN: "Men's Wear", WOMEN: "Women's Wear", KIDS: "Kids' Wear", TRIAL: 'Trial Room', BILLING: 'Billing / Checkout' };
+        const last = steps[steps.length - 1];
+        if (!last || last.zoneCode !== mappedCode) {
+          steps.push({
+            seq: steps.length + 1,
+            zoneCode: mappedCode,
+            zoneName: AREA_NAMES[mappedCode] || mappedCode,
+            timestamp: ev.event_timestamp,
+            readerCode: ev.reader_code || 'ZXO-01',
+            rssi: ev.rssi ?? -56,
+            eventType: ev.event_type || 'detection',
+            isSimulated: Boolean(ev.is_simulated),
+            dataSourceLabel: ev.data_source_label || (ev.is_simulated ? 'SIMULATED' : 'LIVE'),
+          });
+        }
+      }
+      if (steps.length < 1) continue;
+      const head = evList[0];
+      const mList = mirrorByEpc.get(epc) || [];
+      const posHit = posByProd.get(head.product_id) || null;
+      const startMs = Date.parse(evList[0].event_timestamp) || 0;
+      const endMs = Date.parse(evList[evList.length - 1].event_timestamp) || startMs;
+      const durationSec = Math.max(15, Math.round((endMs - startMs) / 1000));
+
+      journeys.push({
+        journeyId: `JRN-${targetDate}-${epc.slice(-6)}`,
+        epc,
+        productId: head.product_id,
+        sku: head.sku,
+        productName: head.product_name,
+        department: head.department,
+        categoryName: head.category_name,
+        color: head.color,
+        size: head.size,
+        durationSec,
+        eventCount: evList.length,
+        distinctZonesCount: new Set(steps.map((s) => s.zoneCode)).size,
+        hasMirrorInteraction: mList.length > 0,
+        mirrorInteractions: mList,
+        hasPosCheckout: Boolean(posHit),
+        posTransaction: posHit,
+        isSimulated: Boolean(head.is_simulated),
+        steps,
+      });
+    }
+
+    // Prioritize rich multi-zone & Smart Mirror / POS journeys first, limited cleanly to 25
+    journeys.sort((a, b) => (
+      (b.distinctZonesCount - a.distinctZonesCount) ||
+      (Number(b.hasMirrorInteraction) - Number(a.hasMirrorInteraction)) ||
+      (b.eventCount - a.eventCount)
+    ));
+
+    return {
+      date: targetDate,
+      availableDates,
+      totalJourneys: journeys.length,
+      journeys: journeys.slice(0, Math.min(40, Math.max(5, Number(rawFilters.limit || 25)))),
+    };
+  }
+
+  function getDigitalTwinGarmentDetail(idOrEpc, _authUser = null) {
+    const raw = String(idOrEpc || '').trim();
+    if (!raw) return null;
+
+    const tagRow = db.prepare(`
+      SELECT t.id AS tag_id, t.epc, t.product_id, t.variant_id
+      FROM rfid_tags t
+      WHERE t.epc = ? OR CAST(t.product_id AS TEXT) = ?
+      ORDER BY t.id ASC LIMIT 1
+    `).get(raw, raw);
+
+    const productId = tagRow?.product_id || (Number.isInteger(Number(raw)) ? Number(raw) : null);
+    const product = productId
+      ? db.prepare(`
+          SELECT p.id, p.sku, p.name, p.unit_price, p.selling_price_inr, p.mrp_inr,
+                 COALESCE(p.fabric, p.material) AS fabric, p.pattern, p.stock_status, p.image_url,
+                 COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
+                 c.name AS category_name, p.subcategory,
+                 COALESCE(p.color, p.dress_color) AS color,
+                 COALESCE(p.size, p.dress_size) AS size
+          FROM products p
+          LEFT JOIN product_categories c ON c.id = p.category_id
+          WHERE p.id = ? AND p.deleted_at IS NULL
+        `).get(productId)
+      : db.prepare(`
+          SELECT p.id, p.sku, p.name, p.unit_price, p.selling_price_inr, p.mrp_inr,
+                 COALESCE(p.fabric, p.material) AS fabric, p.pattern, p.stock_status, p.image_url,
+                 COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
+                 c.name AS category_name, p.subcategory,
+                 COALESCE(p.color, p.dress_color) AS color,
+                 COALESCE(p.size, p.dress_size) AS size
+          FROM products p
+          LEFT JOIN product_categories c ON c.id = p.category_id
+          WHERE p.sku = ? AND p.deleted_at IS NULL
+        `).get(raw);
+
+    if (!product) return null;
+
+    const epcs = db.prepare(`SELECT epc FROM rfid_tags WHERE product_id = ? AND status != 'retired' ORDER BY id ASC`).all(product.id).map((r) => r.epc);
+    const activeEpc = tagRow?.epc || epcs[0] || null;
+
+    const chronologicalEvents = db.prepare(`
+      SELECT e.id, e.event_uid, e.tag_epc, e.event_timestamp, e.reader_code, e.rssi, e.event_type, e.status,
+             e.is_simulated, z.code AS zone_code, z.name AS zone_name
+      FROM rfid_events e
+      LEFT JOIN store_zones z ON z.id = e.store_zone_id
+      WHERE (e.product_id = ? ${tagRow?.tag_id ? 'OR e.rfid_tag_id = ?' : ''}) AND e.status = 'processed'
+      ORDER BY e.event_timestamp ASC, e.id ASC
+      LIMIT 60
+    `).all(product.id, ...(tagRow?.tag_id ? [tagRow.tag_id] : []));
+
+    const AREA_NAMES = { MEN: "Men's Wear", WOMEN: "Women's Wear", KIDS: "Kids' Wear", TRIAL: 'Trial Room', BILLING: 'Billing / Checkout' };
+    const movementTrail = [];
+    for (const ev of chronologicalEvents) {
+      const mappedCode = mapRawZoneCodeToAreaCode(ev.zone_code, product.department);
+      if (!mappedCode) continue;
+      const last = movementTrail[movementTrail.length - 1];
+      if (!last || last.zoneCode !== mappedCode) {
+        movementTrail.push({
+          seq: movementTrail.length + 1,
+          zoneCode: mappedCode,
+          zoneName: AREA_NAMES[mappedCode] || mappedCode,
+          timestamp: ev.event_timestamp,
+          readerCode: ev.reader_code || 'ZXO-01',
+          rssi: ev.rssi ?? -56,
+          isSimulated: Boolean(ev.is_simulated),
+        });
+      }
+    }
+
+    const latestEvent = chronologicalEvents[chronologicalEvents.length - 1] || null;
+
+    const mirrorSessions = db.prepare(`
+      SELECT mirror_session_uid, mirror_code, session_start, session_end, duration_sec,
+             primary_interaction, mirror_outcome, data_source_label
+      FROM mirror_sessions
+      WHERE product_id = ?
+      ORDER BY session_end DESC
+      LIMIT 8
+    `).all(product.id);
+
+    const posTransactions = db.prepare(`
+      SELECT transaction_ref, quantity, amount, purchased_at, is_simulated, payment_method
+      FROM pos_transactions
+      WHERE product_id = ?
+      ORDER BY purchased_at DESC
+      LIMIT 8
+    `).all(product.id);
+
+    return {
+      product: {
+        ...product,
+        epc: activeEpc,
+        allEpcs: epcs,
+        lastZoneCode: latestEvent?.zone_code || null,
+        lastZoneName: latestEvent?.zone_name || null,
+        lastReaderCode: latestEvent?.reader_code || null,
+        lastDetectedAt: latestEvent?.event_timestamp || null,
+        lastRssi: latestEvent?.rssi ?? null,
+      },
+      chronologicalEvents: chronologicalEvents.slice().reverse(),
+      movementTrail,
+      mirrorSessions,
+      posTransactions,
+    };
+  }
+
   return {
     applyUserStoreScope,
     getExecutiveDashboard,
     getInteractionAnalytics,
+    getSessionDetail,
     getProductIntelligence,
     getStoreZoneIntelligence,
     getBusinessIntelligence,
+    getPowerBiWorkspaceData,
+    getBiDrillThrough,
+    getDigitalTwinState,
+    getDigitalTwinJourneys,
+    getDigitalTwinGarmentDetail,
+    updateTrialRoomStatus,
+    recordTwinMirrorInteraction,
   };
 }

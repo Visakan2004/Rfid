@@ -4,6 +4,7 @@ import { apiRequest, buildQuery } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useFilters } from '../context/FilterContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
+import { DEPARTMENT_LABELS } from '../utils/catalogueTaxonomy.js';
 import {
   Button,
   Card,
@@ -22,6 +23,7 @@ const MODE_TO_TYPE = {
   monthly: 'monthly_interaction',
   product: 'product_performance',
   store: 'zone_performance',
+  simulation: 'interaction_outcomes',
   custom: 'executive_summary',
 };
 
@@ -108,20 +110,19 @@ export default function ReportsPage({ mode = 'custom' }) {
                 onChange={(e) => setReportType(e.target.value)}
                 className="h-9 px-3 text-[13px] font-medium bg-white border border-[#E2E8F0] rounded-lg text-[#172033] hover:border-[#2563EB] focus:outline-none focus:border-[#2563EB] transition-colors"
               >
-                <option value="executive_summary">Fashion Interaction Summary</option>
-                <option value="department_comparison">Men&apos;s vs Women&apos;s Comparison Report</option>
-                <option value="daily_interaction">Daily Fashion Report</option>
-                <option value="weekly_interaction">Weekly Fashion Report</option>
-                <option value="monthly_interaction">Monthly Fashion Report</option>
-                <option value="product_performance">Product Performance &amp; Attribute Report</option>
-                <option value="zone_performance">Boutique Zone Report</option>
-                <option value="reader_performance">RFID Reader Performance Report</option>
-                <option value="duration_report">Interaction Duration Report</option>
-                <option value="peak_hour">Peak Shopping Hour Report</option>
-                <option value="overhead_zone_activity">Overhead RFID — Zone Activity Report</option>
-                <option value="overhead_product_movement">Overhead RFID — Product Movement Report</option>
-                <option value="overhead_fitting_room">Overhead RFID — Fitting Room Report</option>
-                <option value="overhead_detection_summary">Overhead RFID — Reader Summary Report</option>
+                <option value="executive_summary">Executive Overview Summary</option>
+                <option value="department_comparison">Men&apos;s vs Women&apos;s Comparison</option>
+                <option value="daily_interaction">Daily Interaction Report</option>
+                <option value="weekly_interaction">Weekly Interaction Report</option>
+                <option value="monthly_interaction">Monthly Interaction Report</option>
+                <option value="product_performance">Product Performance &amp; Attributes</option>
+                <option value="zone_performance">Logical Zone Performance</option>
+                <option value="interaction_outcomes">Interaction Outcomes (SOLD / TRIED / RETURNED)</option>
+                <option value="rfid_events">RFID Detection Events Log</option>
+                <option value="simulation_report">Simulation Runs &amp; Baseline Report</option>
+                <option value="reader_performance">RFID Reader Fleet Report</option>
+                <option value="duration_report">Interaction Duration Distribution</option>
+                <option value="peak_hour">Peak Activity Hour Report</option>
               </select>
               {canExport && (
                 <>
@@ -174,7 +175,7 @@ export default function ReportsPage({ mode = 'custom' }) {
                 <div>
                   <h2 className="text-[18px] font-semibold text-[#172033]">{preview.title}</h2>
                   <p className="text-[12px] text-[#64748B] mt-0.5">
-                    Reporting period: {preview.range.startIso.slice(0, 10)} to {preview.range.endIso.slice(0, 10)} • Collection: {filters.department === 'men' ? "Men's Wear" : filters.department === 'women' ? "Women's Wear" : "All Men's & Women's Wear"}
+                    Reporting period: {preview.range.startIso.slice(0, 10)} to {preview.range.endIso.slice(0, 10)} • Collection: {DEPARTMENT_LABELS[filters.department] || "All StyleHub Departments (Men's, Women's & Kids')"}
                   </p>
                 </div>
                 <span className="text-[12px] text-[#94A3B8]">
