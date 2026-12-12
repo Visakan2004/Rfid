@@ -65,9 +65,9 @@ test('Backend API, RFID Sessionization, Analytics, RBAC & Reports Suite', async 
   const ctx = await setupApiContext();
   t.after(() => ctx.close());
 
-  const admin = await ctx.loginAs('admin@retailpulse.io', 'Admin@1234');
-  const staff = await ctx.loginAs('staff@retailpulse.io', 'Staff@1234');
-  const analyst = await ctx.loginAs('analyst@retailpulse.io', 'Analyst@1234');
+  const admin = await ctx.loginAs('admin@stylehub.in', 'Admin@1234');
+  const staff = await ctx.loginAs('staff@stylehub.in', 'Staff@1234');
+  const analyst = await ctx.loginAs('analyst@stylehub.in', 'Analyst@1234');
 
   await t.test('enforces RBAC permissions on protected routes', async () => {
     const unauth = await fetch(`${ctx.baseUrl}/api/analytics/executive`);

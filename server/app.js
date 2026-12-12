@@ -24,6 +24,8 @@ import { createAdminRoutes } from './routes/adminRoutes.js';
 import { createSettingsRoutes } from './routes/settingsRoutes.js';
 import { createDatasetService } from './services/datasetService.js';
 import { createDatasetRoutes } from './routes/datasetRoutes.js';
+import { createHardwareUidService } from './services/hardwareUidService.js';
+import { createHardwareUidRoutes } from './routes/hardwareUidRoutes.js';
 
 export function createApp({ db, config, logger, wsService = null }) {
   const app = express();
@@ -84,6 +86,7 @@ export function createApp({ db, config, logger, wsService = null }) {
   const reportService = createReportService(db, analyticsService, overheadRfidService);
   const posService = createPosIntegrationService(db);
   const datasetService = createDatasetService(db, logger);
+  const hardwareUidService = createHardwareUidService(db, { wsService, logger });
 
   app.get('/api/health', (req, res) => {
     res.json({
@@ -96,6 +99,8 @@ export function createApp({ db, config, logger, wsService = null }) {
   app.use('/api/auth', createAuthRoutes({ authService, authMiddleware, loginRateLimiter, config }));
   app.use('/api/rfid/ingest', ingestRateLimiter);
   app.use('/api/rfid/physical/ingest', ingestRateLimiter);
+  app.use('/api/rfid/hardware/uid-scan', ingestRateLimiter);
+  app.use('/api/rfid/hardware', createHardwareUidRoutes({ db, config, authMiddleware, hardwareUidService }));
   app.use('/api/rfid', createRfidRoutes({ db, config, authMiddleware, rfidService, simulationService, physicalAdapterService }));
   app.use('/api/analytics', createAnalyticsRoutes({ db, authMiddleware, analyticsService, overheadRfidService }));
   app.use('/api/catalog', createProductStoreRoutes({ db, config, authMiddleware }));

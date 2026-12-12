@@ -7,3 +7,4 @@ data/
 .env
 logs/
 coverage/
+esp32_stylehub_rfid_firmware/

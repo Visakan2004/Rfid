@@ -633,16 +633,16 @@ export function seedDemoRetailData(db, { bcryptRounds = 10, includeEvents = true
         SELECT ?, id FROM roles WHERE slug = ?
       `);
 
-      const uAdmin = Number(insertUser.run('superadmin', 'admin@retailpulse.io', 'Elena Vance', bcrypt.hashSync('Admin@1234', bcryptRounds), null).lastInsertRowid);
+      const uAdmin = Number(insertUser.run('superadmin', 'admin@stylehub.in', 'Elena Vance', bcrypt.hashSync('Admin@1234', bcryptRounds), null).lastInsertRowid);
       assignRole.run(uAdmin, 'super_admin');
 
-      const uMgr = Number(insertUser.run('storemanager', 'manager@retailpulse.io', 'Marcus Chen', bcrypt.hashSync('Manager@1234', bcryptRounds), s1).lastInsertRowid);
+      const uMgr = Number(insertUser.run('storemanager', 'manager@stylehub.in', 'Marcus Chen', bcrypt.hashSync('Manager@1234', bcryptRounds), s1).lastInsertRowid);
       assignRole.run(uMgr, 'store_manager');
 
-      const uAnalyst = Number(insertUser.run('analyst', 'analyst@retailpulse.io', 'Priya Nair', bcrypt.hashSync('Analyst@1234', bcryptRounds), null).lastInsertRowid);
+      const uAnalyst = Number(insertUser.run('analyst', 'analyst@stylehub.in', 'Priya Nair', bcrypt.hashSync('Analyst@1234', bcryptRounds), null).lastInsertRowid);
       assignRole.run(uAnalyst, 'analyst');
 
-      const uStaff = Number(insertUser.run('staff', 'staff@retailpulse.io', 'Jordan Brooks', bcrypt.hashSync('Staff@1234', bcryptRounds), s1).lastInsertRowid);
+      const uStaff = Number(insertUser.run('staff', 'staff@stylehub.in', 'Jordan Brooks', bcrypt.hashSync('Staff@1234', bcryptRounds), s1).lastInsertRowid);
       assignRole.run(uStaff, 'staff');
 
       db.prepare(`

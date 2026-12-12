@@ -13,42 +13,52 @@ import {
   normalizeColourName,
 } from '../utils/catalogueTaxonomy.js';
 
+const optionalText = (max) => z.string().trim().max(max).nullish().transform((v) => (v === null ? undefined : v));
+const optionalPositiveInt = z.preprocess(
+  (v) => (v === '' || v === null || v === undefined ? null : v),
+  z.coerce.number().int().positive().nullable().optional()
+);
+const optionalNonNegNum = z.preprocess(
+  (v) => (v === '' || v === null || v === undefined ? undefined : v),
+  z.coerce.number().min(0).optional()
+);
+
 const productSchema = z.object({
-  product_code: z.string().trim().max(64).optional(),
+  product_code: optionalText(64),
   sku: z.string().trim().min(2).max(60),
   name: z.string().trim().min(2).max(160),
-  department: z.enum(['men', 'women', 'kids', 'boys', 'girls', 'baby']).optional(),
-  demographic_group: z.enum(['men', 'women', 'boys', 'girls', 'baby']).optional(),
-  age_group: z.string().trim().max(40).optional(),
-  category_id: z.coerce.number().int().positive().nullable().optional(),
-  store_id: z.coerce.number().int().positive().nullable().optional(),
-  default_zone_id: z.coerce.number().int().positive().nullable().optional(),
-  subcategory: z.string().trim().max(80).optional(),
-  garment_type: z.string().trim().max(80).optional(),
-  style: z.string().trim().max(80).optional(),
-  occasion: z.string().trim().max(80).optional(),
-  region: z.string().trim().max(80).optional(),
-  barcode: z.string().trim().max(64).nullable().optional(),
-  brand: z.string().trim().max(80).optional(),
-  material: z.string().trim().max(120).optional(),
-  fabric: z.string().trim().max(120).optional(),
-  pattern: z.string().trim().max(80).optional(),
-  available_sizes: z.string().trim().max(120).optional(),
-  size: z.string().trim().max(30).optional(),
-  color: z.string().trim().max(60).optional(),
+  department: z.enum(['men', 'women', 'kids', 'boys', 'girls', 'baby']).nullish().transform((v) => v ?? undefined),
+  demographic_group: z.enum(['men', 'women', 'boys', 'girls', 'baby']).nullish().transform((v) => v ?? undefined),
+  age_group: optionalText(40),
+  category_id: optionalPositiveInt,
+  store_id: optionalPositiveInt,
+  default_zone_id: optionalPositiveInt,
+  subcategory: optionalText(80),
+  garment_type: optionalText(80),
+  style: optionalText(80),
+  occasion: optionalText(80),
+  region: optionalText(80),
+  barcode: z.string().trim().max(64).nullish(),
+  brand: optionalText(80),
+  material: optionalText(120),
+  fabric: optionalText(120),
+  pattern: optionalText(80),
+  available_sizes: optionalText(120),
+  size: optionalText(30),
+  color: optionalText(60),
   stock_status: z.enum(['in_stock', 'low_stock', 'out_of_stock', 'discontinued']).default('in_stock'),
-  image_url: z.string().trim().max(500).nullable().optional(),
-  dress_type: z.string().trim().max(80).optional(),
-  dress_size: z.string().trim().max(30).optional(),
-  dress_color: z.string().trim().max(60).optional(),
+  image_url: z.string().trim().max(500).nullish(),
+  dress_type: optionalText(80),
+  dress_size: optionalText(30),
+  dress_color: optionalText(60),
   unit_price: z.coerce.number().min(0).default(0),
-  price_inr: z.coerce.number().min(0).optional(),
-  mrp_inr: z.coerce.number().min(0).optional(),
-  selling_price_inr: z.coerce.number().min(0).optional(),
+  price_inr: optionalNonNegNum,
+  mrp_inr: optionalNonNegNum,
+  selling_price_inr: optionalNonNegNum,
   currency: z.string().trim().max(8).default('INR'),
-  description: z.string().max(1000).default(''),
+  description: z.string().max(1000).nullish().transform((v) => v ?? ''),
   is_active: z.boolean().default(true),
-  tag_epc: z.string().trim().max(64).optional(),
+  tag_epc: optionalText(64),
 });
 
 const categorySchema = z.object({
@@ -538,9 +548,9 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
       params.push(maxPrice);
     }
     if (rfidStatus === 'assigned') {
-      clauses.push("EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired')");
+      clauses.push("(EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') OR EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned'))");
     } else if (rfidStatus === 'unassigned') {
-      clauses.push("NOT EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired')");
+      clauses.push("(NOT EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') AND NOT EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned'))");
     }
     if (stockStatus) {
       clauses.push('p.stock_status = ?');
@@ -553,9 +563,10 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
         OR p.barcode LIKE ? OR p.dress_type LIKE ? OR p.color LIKE ? OR p.dress_color LIKE ?
         OR p.brand LIKE ? OR p.fabric LIKE ? OR p.material LIKE ? OR p.description LIKE ? OR c.name LIKE ?
         OR EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.epc LIKE ?)
+        OR EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' AND h.uid LIKE ?)
         OR EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id AND (pv.sku LIKE ? OR pv.variant_id LIKE ?))
       )`);
-      params.push(q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q);
+      params.push(q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q);
     }
 
     const whereSql = clauses.join(' AND ');
@@ -571,6 +582,8 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
              s.name AS store_name, z.name AS default_zone_name,
              (SELECT GROUP_CONCAT(t.epc, ', ') FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') AS tag_epcs,
              (SELECT COUNT(*) FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') AS tag_count,
+             (SELECT h.uid FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid,
+             (SELECT h.assigned_at FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_assigned_at,
              (SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id) AS variant_count,
              (SELECT COALESCE(SUM(pv.store_stock_qty), 0) FROM product_variants pv WHERE pv.product_id = p.id) AS variant_stock_qty,
              CASE
@@ -782,6 +795,9 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
              COALESCE(NULLIF(p.selling_price_inr, 0), NULLIF(p.price_inr, 0), ROUND(p.unit_price * 84)) AS effective_price_inr,
              c.name AS category_name, c.slug AS category_slug,
              s.name AS store_name, z.name AS default_zone_name,
+             (SELECT h.uid FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid,
+             (SELECT h.assigned_at FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_assigned_at,
+             (SELECT h.reader_device_id FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_device_id,
              CASE
                WHEN COALESCE((SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id), 0) > 0
                  THEN (SELECT COALESCE(SUM(pv.store_stock_qty), 0) FROM product_variants pv WHERE pv.product_id = p.id)

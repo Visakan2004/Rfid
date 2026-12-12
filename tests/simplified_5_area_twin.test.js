@@ -43,7 +43,7 @@ test('Simplified 5-Area 3D Store, Trial Rooms, Embedded Smart Mirrors & POS Bill
   const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'Admin@1234' }),
+    body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'Admin@1234' }),
   });
   assert.equal(loginRes.status, 200);
   const jar = parseCookies(loginRes.headers.getSetCookie());

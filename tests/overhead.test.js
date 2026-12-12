@@ -53,8 +53,8 @@ test('Overhead RFID Intelligence (SkaniXa ZX-OH) & Simplified 8-Item Navigation 
 
   t.after(() => new Promise((resolve) => server.close(() => { db.close(); resolve(); })));
 
-  const admin = await loginAs('admin@retailpulse.io', 'Admin@1234');
-  const staff = await loginAs('staff@retailpulse.io', 'Staff@1234');
+  const admin = await loginAs('admin@stylehub.in', 'Admin@1234');
+  const staff = await loginAs('staff@stylehub.in', 'Staff@1234');
 
   await t.test('Navigation configuration exposes strictly 6 simplified top-level items, collapsible sidebar, and clean route coverage', async () => {
     const nav = await import('../src/config/navigation.js');

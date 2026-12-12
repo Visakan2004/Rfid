@@ -87,7 +87,7 @@ test('Phase 2 Authentication & Security Suite', async (t) => {
     const res = await fetch(`${ctx.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'WrongPassword1!' }),
+      body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'WrongPassword1!' }),
     });
     assert.equal(res.status, 401);
     const body = await res.json();
@@ -99,7 +99,7 @@ test('Phase 2 Authentication & Security Suite', async (t) => {
     const res = await fetch(`${ctx.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'Admin@1234', rememberMe: true }),
+      body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'Admin@1234', rememberMe: true }),
     });
     assert.equal(res.status, 200);
     const setCookies = res.headers.getSetCookie();
@@ -108,7 +108,7 @@ test('Phase 2 Authentication & Security Suite', async (t) => {
 
     const jar = parseCookies(setCookies);
     const body = await res.json();
-    assert.equal(body.user.email, 'admin@retailpulse.io');
+    assert.equal(body.user.email, 'admin@stylehub.in');
     assert.ok(body.user.roleSlugs.includes('super_admin'));
     assert.ok(body.user.permissions.includes('admin.users'));
     assert.equal(body.user.password_hash, undefined);
@@ -161,7 +161,7 @@ test('Phase 2 Authentication & Security Suite', async (t) => {
     const res = await fetch(`${ctx.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'analyst@retailpulse.io', password: 'Analyst@1234' }),
+      body: JSON.stringify({ identifier: 'analyst@stylehub.in', password: 'Analyst@1234' }),
     });
     assert.equal(res.status, 403);
     const body = await res.json();
@@ -210,7 +210,7 @@ test('Phase 2 Authentication & Security Suite', async (t) => {
     const forgotRes = await fetch(`${ctx.baseUrl}/api/auth/forgot-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'manager@retailpulse.io' }),
+      body: JSON.stringify({ email: 'manager@stylehub.in' }),
     });
     assert.equal(forgotRes.status, 200);
     const forgotBody = await forgotRes.json();
@@ -230,14 +230,14 @@ test('Phase 2 Authentication & Security Suite', async (t) => {
     const oldLogin = await fetch(`${ctx.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'manager@retailpulse.io', password: 'Manager@1234' }),
+      body: JSON.stringify({ identifier: 'manager@stylehub.in', password: 'Manager@1234' }),
     });
     assert.equal(oldLogin.status, 401);
 
     const newLogin = await fetch(`${ctx.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'manager@retailpulse.io', password: 'NewManager@2026' }),
+      body: JSON.stringify({ identifier: 'manager@stylehub.in', password: 'NewManager@2026' }),
     });
     assert.equal(newLogin.status, 200);
   });
@@ -248,17 +248,17 @@ test('Phase 2 Authentication & Security Suite', async (t) => {
       await fetch(`${rlCtx.baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'bad' }),
+        body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'bad' }),
       });
       await fetch(`${rlCtx.baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'bad' }),
+        body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'bad' }),
       });
       const third = await fetch(`${rlCtx.baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'bad' }),
+        body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'bad' }),
       });
       assert.equal(third.status, 429);
     } finally {

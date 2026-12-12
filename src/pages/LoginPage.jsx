@@ -177,7 +177,7 @@ export default function LoginPage() {
                       autoComplete="username"
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder="name@retailpulse.io"
+                      placeholder="name@stylehub.in"
                       className={`${INPUT_CLASS} h-10 pl-9 ${fieldErrors.identifier ? 'border-[#DC2626]' : ''}`}
                     />
                   </div>

@@ -78,9 +78,9 @@ test('StyleHub Dataset Management & Excel Import Suite', async (t) => {
     });
   }
 
-  const admin = await loginAs('admin@retailpulse.io', 'Admin@1234');
-  const analyst = await loginAs('analyst@retailpulse.io', 'Analyst@1234');
-  const staff = await loginAs('staff@retailpulse.io', 'Staff@1234');
+  const admin = await loginAs('admin@stylehub.in', 'Admin@1234');
+  const analyst = await loginAs('analyst@stylehub.in', 'Analyst@1234');
+  const staff = await loginAs('staff@stylehub.in', 'Staff@1234');
 
   await t.test('exposes all 10 independent datasets and enforces RBAC on import/export', async () => {
     const sumRes = await fetch(`${baseUrl}/api/datasets/summary`, {

@@ -300,6 +300,26 @@ export default function DressDetailDrawer({ productId, onClose, allowImageUpload
             </div>
           )}
 
+          {/* Assigned Hardware RC522 UID */}
+          <div>
+            <h4 className="text-[13px] font-semibold text-[#172033] mb-2">
+              Hardware RC522 RFID Tag (HF UID)
+            </h4>
+            {!product.hardware_uid ? (
+              <p className="text-[12px] text-[#64748B] p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0]">
+                No RC522 hardware RFID UID assigned to this product yet.
+              </p>
+            ) : (
+              <div className="px-3 py-2 rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] inline-flex items-center gap-2 text-[12px]">
+                <span className="font-mono font-semibold text-[#065F46]">{product.hardware_uid}</span>
+                {product.hardware_uid_device_id && (
+                  <span className="text-[11px] text-[#047857]">{product.hardware_uid_device_id}</span>
+                )}
+                <StatusBadge status="online" label="Registered" />
+              </div>
+            )}
+          </div>
+
           {/* Assigned RFID Tags */}
           <div>
             <h4 className="text-[13px] font-semibold text-[#172033] mb-2">

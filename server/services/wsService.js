@@ -63,8 +63,22 @@ export function createWsService(server, authService, logger) {
     }
   }
 
+  function sendToSession(sessionId, type, payload) {
+    if (!sessionId) return 0;
+    const msg = JSON.stringify({ type, payload, timestamp: new Date().toISOString() });
+    let delivered = 0;
+    for (const client of clients) {
+      if (client.readyState === 1 && client.auth?.session?.id === sessionId) {
+        client.send(msg);
+        delivered += 1;
+      }
+    }
+    return delivered;
+  }
+
   return {
     broadcast,
+    sendToSession,
     getClientCount: () => clients.size,
     close: () => wss.close(),
   };

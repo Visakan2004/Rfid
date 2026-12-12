@@ -40,7 +40,7 @@ test('End-to-End Administration, Reader Health, CSV Import & Recalculation Suite
   const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'Admin@1234' }),
+    body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'Admin@1234' }),
   });
   const jar = parseCookies(loginRes.headers.getSetCookie());
   const headers = {
@@ -141,7 +141,7 @@ test('End-to-End Administration, Reader Health, CSV Import & Recalculation Suite
       headers,
       body: JSON.stringify({
         username: 'qa_analyst',
-        email: 'qa@retailpulse.io',
+        email: 'qa@stylehub.in',
         full_name: 'QA Analyst',
         password: 'QaPassword@123',
         role_id: analystRole.id,

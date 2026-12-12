@@ -44,6 +44,7 @@ import {
   StatusBadge,
 } from '../components/ui.jsx';
 import DressDetailDrawer from '../components/DressDetailDrawer.jsx';
+import RfidScanModal from '../components/RfidScanModal.jsx';
 import SimulationStudioPanel from '../components/SimulationStudioPanel.jsx';
 import {
   COLOUR_PALETTE,
@@ -176,8 +177,10 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
   // Product modal, detail drawer & confirm archive
   const [dressModal, setDressModal] = useState(false);
   const [editingDress, setEditingDress] = useState(null);
+  const [savingDress, setSavingDress] = useState(false);
   const [confirmArchiveDress, setConfirmArchiveDress] = useState(null);
   const [selectedProductId, setSelectedProductId] = useState(null);
+  const [hwScanModal, setHwScanModal] = useState({ open: false, mode: 'identify', intent: null, product: null });
   const [dressForm, setDressForm] = useState({
     sku: '',
     name: '',
@@ -421,51 +424,117 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
     setDressModal(true);
   }
 
-  async function saveDress(e) {
-    e.preventDefault();
+  async function startHardwareScan(scanMode, targetProduct = null) {
     try {
-      const priceVal = Number(dressForm.unit_price || 0);
-      const mrpVal = Number(dressForm.mrp_inr || 0) || Math.ceil((priceVal * 1.15) / 10) * 10;
+      const res = await apiRequest('/api/rfid/hardware/scan-intent', {
+        method: 'POST',
+        body: {
+          mode: scanMode,
+          productId: scanMode === 'register' ? targetProduct?.id : null,
+          ttlSec: 120,
+        },
+      });
+      setHwScanModal({
+        open: true,
+        mode: scanMode,
+        intent: res.intent,
+        product: targetProduct,
+      });
+    } catch (err) {
+      toast.error('RFID scan failed', err.message);
+    }
+  }
+
+  async function saveDress(e, assignHardwareTag = false) {
+    if (e?.preventDefault) e.preventDefault();
+    if (savingDress) return;
+    const formEl = e?.currentTarget?.form || (e?.currentTarget?.tagName === 'FORM' ? e.currentTarget : null);
+    if (formEl && typeof formEl.reportValidity === 'function' && !formEl.reportValidity()) {
+      console.warn('[StyleHub Product] HTML form validation blocked submission.');
+      toast.error('Missing required fields', 'Please fill in SKU, Product Name, and Colour before saving.');
+      return;
+    }
+    setSavingDress(true);
+    try {
+      const parsedPrice = Number(dressForm.unit_price || 0);
+      const priceVal = Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 0;
+      const parsedMrp = Number(dressForm.mrp_inr || 0);
+      const mrpVal = Number.isFinite(parsedMrp) && parsedMrp > 0 ? parsedMrp : Math.ceil((priceVal * 1.15) / 10) * 10;
+      const parsedCatId = dressForm.category_id ? Number(dressForm.category_id) : null;
+      const parsedStoreId = dressForm.store_id ? Number(dressForm.store_id) : (catalog.stores[0]?.id || 1);
+      const parsedZoneId = dressForm.default_zone_id ? Number(dressForm.default_zone_id) : null;
       const payload = {
-        sku: dressForm.sku,
-        name: dressForm.name,
-        department: dressForm.department,
-        category_id: dressForm.category_id ? Number(dressForm.category_id) : null,
-        subcategory: dressForm.subcategory,
-        garment_type: dressForm.garment_type || dressForm.subcategory,
+        sku: String(dressForm.sku || '').trim(),
+        name: String(dressForm.name || '').trim(),
+        department: dressForm.department || 'women',
+        category_id: Number.isInteger(parsedCatId) && parsedCatId > 0 ? parsedCatId : null,
+        subcategory: dressForm.subcategory || '',
+        garment_type: dressForm.garment_type || dressForm.subcategory || '',
         style: dressForm.style || 'Contemporary',
         pattern: dressForm.pattern || 'Solid',
-        barcode: dressForm.barcode || undefined,
-        brand: dressForm.brand,
-        material: dressForm.material,
-        fabric: dressForm.material,
-        available_sizes: dressForm.available_sizes,
-        size: dressForm.size,
-        color: dressForm.color,
-        stock_status: dressForm.stock_status,
-        store_id: dressForm.store_id ? Number(dressForm.store_id) : (catalog.stores[0]?.id || 1),
-        default_zone_id: dressForm.default_zone_id ? Number(dressForm.default_zone_id) : null,
+        barcode: dressForm.barcode?.trim() ? dressForm.barcode.trim() : undefined,
+        brand: dressForm.brand || 'StyleHub Studio',
+        material: dressForm.material || '',
+        fabric: dressForm.material || '',
+        available_sizes: dressForm.available_sizes || '',
+        size: dressForm.size || '',
+        color: dressForm.color || '',
+        stock_status: dressForm.stock_status || 'in_stock',
+        store_id: Number.isInteger(parsedStoreId) && parsedStoreId > 0 ? parsedStoreId : 1,
+        default_zone_id: Number.isInteger(parsedZoneId) && parsedZoneId > 0 ? parsedZoneId : null,
         unit_price: priceVal,
         selling_price_inr: priceVal,
         price_inr: priceVal,
         mrp_inr: mrpVal,
         currency: 'INR',
-        tag_epc: dressForm.tag_epc || undefined,
+        tag_epc: dressForm.tag_epc?.trim() ? dressForm.tag_epc.trim() : undefined,
         is_active: Boolean(dressForm.is_active),
-        description: dressForm.description,
+        description: dressForm.description || '',
       };
+
+      console.info('[StyleHub Product] Submitting product payload:', {
+        mode: editingDress ? 'update' : 'create',
+        assignHardwareTag,
+        sku: payload.sku,
+        name: payload.name,
+        department: payload.department,
+        category_id: payload.category_id,
+        selling_price_inr: payload.selling_price_inr,
+      });
+
+      let savedProduct = null;
       if (editingDress) {
-        await apiRequest(`/api/catalog/products/${editingDress.id}`, { method: 'PUT', body: payload });
-        toast.success('Product updated', `${dressForm.name} saved.`);
+        const res = await apiRequest(`/api/catalog/products/${editingDress.id}`, { method: 'PUT', body: payload });
+        savedProduct = res.product || editingDress;
+        console.info('[StyleHub Product] Update API response:', { id: savedProduct?.id, sku: savedProduct?.sku });
+        toast.success('Product updated', `${payload.name} saved.`);
       } else {
-        await apiRequest('/api/catalog/products', { method: 'POST', body: payload });
-        toast.success('Product added', `${dressForm.name} added to StyleHub catalogue.`);
+        const res = await apiRequest('/api/catalog/products', { method: 'POST', body: payload });
+        savedProduct = res.product;
+        console.info('[StyleHub Product] Create API response:', { id: savedProduct?.id, sku: savedProduct?.sku });
+        toast.success('Product added', `${payload.name} added to StyleHub catalogue.`);
       }
+
       setDressModal(false);
+      const savedMainDept = getMainDepartment(savedProduct?.department || payload.department);
+      if (deptTab && savedMainDept && deptTab !== savedMainDept) {
+        setDeptTab(savedMainDept);
+      }
+      setPage(1);
       refreshCatalog();
-      loadData();
+      await loadData();
+      if (assignHardwareTag && savedProduct?.id) {
+        console.info('[StyleHub Product] Starting hardware RFID register intent for product:', savedProduct.id);
+        await startHardwareScan('register', savedProduct);
+      }
     } catch (err) {
-      toast.error('Product save failed', err.message);
+      const detailMsg = Array.isArray(err.details) && err.details.length
+        ? ` (${err.details.map((i) => `${i.path || 'field'}: ${i.message}`).join('; ')})`
+        : '';
+      console.error('[StyleHub Product] Save failed:', err.status, err.code, err.message, err.details);
+      toast.error('Product save failed', `${err.message}${detailMsg}`);
+    } finally {
+      setSavingDress(false);
     }
   }
 
@@ -673,6 +742,9 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
             )}
             {mode === 'products' && (
               <>
+                <Button variant="secondary" icon={Radio} onClick={() => startHardwareScan('identify')}>
+                  Scan RFID Tag
+                </Button>
                 <Button variant="secondary" icon={Upload} onClick={() => setImportModal(true)}>
                   Import CSV
                 </Button>
@@ -1251,7 +1323,11 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                             {DEPARTMENT_LABELS[mainDept] || mainDept}{demoLabel}
                           </span>
                           <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full text-[10px] font-mono border bg-white/95 border-[#E2E8F0] text-[#475569]">
-                            {d.tag_count > 0 ? `${d.tag_count} EPC` : 'Unassigned'}
+                            {d.hardware_uid
+                              ? `UID: ${d.hardware_uid}`
+                              : d.tag_count > 0
+                                ? `${d.tag_count} EPC`
+                                : 'Unassigned'}
                           </span>
                         </div>
                         <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
@@ -1376,10 +1452,20 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                     key: 'tag_epcs',
                     label: 'RFID Status',
                     render: (d) => (
-                      <StatusBadge
-                        status={d.tag_count > 0 ? 'online' : 'neutral'}
-                        label={d.tag_count > 0 ? `${d.tag_count} EPC${d.tag_count > 1 ? 's' : ''}` : 'Unassigned'}
-                      />
+                      <div className="flex flex-wrap items-center gap-1">
+                        {d.hardware_uid && (
+                          <StatusBadge status="online" label={`UID: ${d.hardware_uid}`} />
+                        )}
+                        {d.tag_count > 0 && (
+                          <StatusBadge
+                            status="online"
+                            label={`${d.tag_count} EPC${d.tag_count > 1 ? 's' : ''}`}
+                          />
+                        )}
+                        {!d.hardware_uid && !(d.tag_count > 0) && (
+                          <StatusBadge status="neutral" label="Unassigned" />
+                        )}
+                      </div>
                     ),
                   },
                   {
@@ -1387,6 +1473,15 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                     label: 'Actions',
                     render: (d) => (
                       <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label="Assign RFID Tag"
+                          title="Assign Hardware RFID Tag"
+                          onClick={() => startHardwareScan('register', d)}
+                        >
+                          <Radio className="w-4 h-4 text-[#2864DC]" />
+                        </Button>
                         <label className="w-8 h-8 rounded-lg hover:bg-[#EFF6FF] text-[#64748B] hover:text-[#2563EB] cursor-pointer flex items-center justify-center transition-colors" title="Upload product image">
                           <Upload className="w-4 h-4" />
                           <input
@@ -1677,12 +1772,35 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
             <textarea id="pr-desc" rows={2} value={dressForm.description} onChange={(e) => setDressForm({ ...dressForm, description: e.target.value })} className="w-full p-3 text-[13px] border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/20" />
           </FormField>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-[#F1F5F9]">
-            <Button variant="secondary" onClick={() => setDressModal(false)}>Cancel</Button>
-            <Button type="submit">Save Product</Button>
+          <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[#F1F5F9]">
+            <Button variant="secondary" disabled={savingDress} onClick={() => setDressModal(false)}>Cancel</Button>
+            <Button
+              type="button"
+              variant="secondary"
+              icon={Radio}
+              loading={savingDress}
+              onClick={(e) => saveDress(e, true)}
+            >
+              Save &amp; Assign RFID Tag
+            </Button>
+            <Button type="submit" loading={savingDress}>Save Product</Button>
           </div>
         </form>
       </Modal>
+
+      <RfidScanModal
+        open={hwScanModal.open}
+        mode={hwScanModal.mode}
+        intent={hwScanModal.intent}
+        targetProduct={hwScanModal.product}
+        onClose={() => setHwScanModal((prev) => ({ ...prev, open: false }))}
+        onRegistered={() => {
+          refreshCatalog();
+          loadData();
+        }}
+        onViewProduct={(productId) => setSelectedProductId(productId)}
+        onRetryScan={() => startHardwareScan(hwScanModal.mode, hwScanModal.product)}
+      />
 
       {/* Add/Edit Category Modal */}
       <Modal open={catModal} onClose={() => setCatModal(false)} title={editingCat ? 'Edit Category' : 'Add Product Category'}>

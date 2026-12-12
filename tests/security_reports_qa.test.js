@@ -36,21 +36,27 @@ function walkFiles(dir) {
 
 test('Phase 9 & 10 Security, Product CRUD, Reports Consistency, Privacy & UI Compliance Suite', async (t) => {
   await t.test('Production config fails safely when secrets are missing or placeholders', () => {
-    assert.throws(
-      () => loadConfig({ nodeEnv: 'production', sessionSecret: 'change-this-to-a-64-char-random-secret-in-production', rfidApiKey: 'valid-production-rfid-key-12345' }),
-      /SESSION_SECRET/
-    );
-    assert.throws(
-      () => loadConfig({ nodeEnv: 'production', sessionSecret: 'a'.repeat(40), rfidApiKey: 'change-this-device-ingestion-api-key' }),
-      /RFID_API_KEY/
-    );
-    const okProd = loadConfig({
-      nodeEnv: 'production',
-      sessionSecret: 'prod-9f8e7d6c5b4a3928172635445566778899',
-      rfidApiKey: 'prod-rfid-gateway-key-998877',
-    });
-    assert.equal(okProd.isProduction, true);
-    assert.equal(okProd.cookieSecure, true);
+    const prevCookieSecure = process.env.COOKIE_SECURE;
+    delete process.env.COOKIE_SECURE;
+    try {
+      assert.throws(
+        () => loadConfig({ nodeEnv: 'production', sessionSecret: 'change-this-to-a-64-char-random-secret-in-production', rfidApiKey: 'valid-production-rfid-key-12345' }),
+        /SESSION_SECRET/
+      );
+      assert.throws(
+        () => loadConfig({ nodeEnv: 'production', sessionSecret: 'a'.repeat(40), rfidApiKey: 'change-this-device-ingestion-api-key' }),
+        /RFID_API_KEY/
+      );
+      const okProd = loadConfig({
+        nodeEnv: 'production',
+        sessionSecret: 'prod-9f8e7d6c5b4a3928172635445566778899',
+        rfidApiKey: 'prod-rfid-gateway-key-998877',
+      });
+      assert.equal(okProd.isProduction, true);
+      assert.equal(okProd.cookieSecure, true);
+    } finally {
+      if (prevCookieSecure !== undefined) process.env.COOKIE_SECURE = prevCookieSecure;
+    }
   });
 
   await t.test('Frontend source exposes zero demo credentials and zero customer-tracking terminology', () => {
@@ -95,7 +101,7 @@ test('Phase 9 & 10 Security, Product CRUD, Reports Consistency, Privacy & UI Com
   const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identifier: 'admin@retailpulse.io', password: 'Admin@1234' }),
+    body: JSON.stringify({ identifier: 'admin@stylehub.in', password: 'Admin@1234' }),
   });
   assert.equal(loginRes.status, 200);
   const loginBody = await loginRes.json();
