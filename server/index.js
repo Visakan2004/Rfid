@@ -7,12 +7,14 @@ import { seedDemoRetailData } from './db/seed.js';
 import { createApp } from './app.js';
 import { createWsService } from './services/wsService.js';
 import { createAuthService } from './services/authService.js';
+import { provisionInitialAdmin } from './services/adminBootstrapService.js';
 
 const logger = createLogger(config.logLevel);
 const db = openDatabase(config.dbPath);
 
 runMigrations(db);
 seedDemoRetailData(db);
+provisionInitialAdmin(db, { logger });
 
 const server = http.createServer();
 const authService = createAuthService(db, config, logger);

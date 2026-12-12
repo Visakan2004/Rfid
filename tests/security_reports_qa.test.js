@@ -7,8 +7,9 @@ import { loadConfig } from '../server/config.js';
 import { createLogger } from '../server/logger.js';
 import { openDatabase } from '../server/db/connection.js';
 import { runMigrations } from '../server/db/migrate.js';
-import { seedDemoRetailData } from '../server/db/seed.js';
+import { seedCoreAuthAndSettings, seedDemoRetailData } from '../server/db/seed.js';
 import { createApp } from '../server/app.js';
+import { provisionInitialAdmin } from '../server/services/adminBootstrapService.js';
 
 function parseCookies(setCookieHeaders = []) {
   const jar = {};
@@ -191,6 +192,56 @@ test('Phase 9 & 10 Security, Product CRUD, Reports Consistency, Privacy & UI Com
       assert.equal(expRes.status, 200);
       const csvText = await expRes.text();
       assert.ok(csvText.length > 50);
+    }
+  });
+
+  await t.test('One-time admin provisioning creates missing admin securely and never overwrites existing users', () => {
+    const isoDb = openDatabase(':memory:');
+    try {
+      runMigrations(isoDb);
+      seedCoreAuthAndSettings(isoDb, { bcryptRounds: 4 });
+
+      // Missing password does not create a hardcoded fallback admin
+      const missingRes = provisionInitialAdmin(isoDb, {
+        email: 'owner@stylehub.in',
+        username: 'owner_test',
+        password: '',
+        bcryptRounds: 4,
+      });
+      assert.equal(missingRes.provisioned, false);
+      assert.equal(missingRes.reason, 'bootstrap_password_not_set');
+
+      // Weak password is rejected
+      const weakRes = provisionInitialAdmin(isoDb, {
+        email: 'owner@stylehub.in',
+        username: 'owner_test',
+        password: 'Admin@1234',
+        bcryptRounds: 4,
+      });
+      assert.equal(weakRes.provisioned, false);
+      assert.equal(weakRes.reason, 'weak_bootstrap_password');
+
+      // Strong password provisions the admin once
+      const okRes = provisionInitialAdmin(isoDb, {
+        email: 'owner@stylehub.in',
+        username: 'owner_test',
+        password: 'StyleHub#SecureAdmin2026!',
+        bcryptRounds: 4,
+      });
+      assert.equal(okRes.provisioned, true);
+      assert.equal(okRes.email, 'owner@stylehub.in');
+
+      // Re-running never overwrites existing user
+      const dupRes = provisionInitialAdmin(isoDb, {
+        email: 'owner@stylehub.in',
+        username: 'owner_test',
+        password: 'Another#StrongPassword99',
+        bcryptRounds: 4,
+      });
+      assert.equal(dupRes.provisioned, false);
+      assert.equal(dupRes.reason, 'user_already_exists');
+    } finally {
+      isoDb.close();
     }
   });
 });
