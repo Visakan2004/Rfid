@@ -62,6 +62,14 @@ export function loadConfig(overrides = {}) {
     rfidApiKey: rawRfidApiKey && !isPlaceholderSecret(rawRfidApiKey) ? rawRfidApiKey : EPHEMERAL_DEV_RFID_KEY,
     mqttEnabled: toBool(overrides.mqttEnabled ?? process.env.MQTT_ENABLED, false),
     mqttBrokerUrl: overrides.mqttBrokerUrl ?? process.env.MQTT_BROKER_URL ?? '',
+    supabaseUrl: String(overrides.supabaseUrl ?? process.env.SUPABASE_URL ?? '').trim().replace(/\/+$/, ''),
+    supabaseSecretKey: String(overrides.supabaseSecretKey ?? process.env.SUPABASE_SECRET_KEY ?? '').trim(),
+    supabaseBuckets: {
+      productImages: overrides.supabaseBucketProductImages ?? process.env.SUPABASE_BUCKET_PRODUCT_IMAGES ?? 'product-images',
+      datasets: overrides.supabaseBucketDatasets ?? process.env.SUPABASE_BUCKET_DATASETS ?? 'datasets',
+      reports: overrides.supabaseBucketReports ?? process.env.SUPABASE_BUCKET_REPORTS ?? 'reports',
+      backups: overrides.supabaseBucketBackups ?? process.env.SUPABASE_BUCKET_BACKUPS ?? 'backups',
+    },
     logLevel: overrides.logLevel ?? process.env.LOG_LEVEL ?? 'info',
   };
 }

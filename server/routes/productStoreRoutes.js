@@ -94,20 +94,14 @@ const zoneSchema = z.object({
   description: z.string().max(500).default(''),
 });
 
-export function createProductStoreRoutes({ db, config, authMiddleware }) {
+export function createProductStoreRoutes({ db, config, authMiddleware, storageService = null }) {
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
+  const productImagesBucket = config?.supabaseBuckets?.productImages || 'product-images';
 
   fs.mkdirSync(config.uploadDir, { recursive: true });
   const upload = multer({
-    storage: multer.diskStorage({
-      destination: (req, file, cb) => cb(null, config.uploadDir),
-      filename: (req, file, cb) => {
-        const ext = path.extname(file.originalname).toLowerCase();
-        const safeExt = ['.png', '.jpg', '.jpeg', '.webp'].includes(ext) ? ext : '.png';
-        cb(null, `dress_${crypto.randomBytes(10).toString('hex')}${safeExt}`);
-      },
-    }),
+    storage: multer.memoryStorage(),
     limits: { fileSize: 2 * 1024 * 1024 },
     fileFilter: (req, file, cb) => {
       const allowed = ['image/png', 'image/jpeg', 'image/webp'];
@@ -1092,17 +1086,13 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
     }
   });
 
-  function isSupportedImageSignature(filePath) {
+  function isSupportedImageSignature(buf) {
     try {
-      const fd = fs.openSync(filePath, 'r');
-      const buf = Buffer.alloc(12);
-      const bytesRead = fs.readSync(fd, buf, 0, 12, 0);
-      fs.closeSync(fd);
-      if (bytesRead < 4) return false;
+      if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
       const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
       const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
       const isWebp =
-        bytesRead >= 12 &&
+        buf.length >= 12 &&
         buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
         buf.subarray(8, 12).toString('ascii') === 'WEBP';
       return isPng || isJpeg || isWebp;
@@ -1111,16 +1101,60 @@ export function createProductStoreRoutes({ db, config, authMiddleware }) {
     }
   }
 
-  router.post('/products/:id/image', authenticate, verifyCsrf, requirePermission('products.manage'), upload.single('image'), (req, res) => {
-    const id = Number(req.params.id);
-    if (!req.file) return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Image file is required.' });
-    if (!isSupportedImageSignature(req.file.path)) {
-      try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
-      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Uploaded file signature is not a valid PNG, JPEG, or WEBP image.' });
+  router.post('/products/:id/image', authenticate, verifyCsrf, requirePermission('products.manage'), upload.single('image'), async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      const product = db.prepare('SELECT id FROM products WHERE id = ? AND deleted_at IS NULL').get(id);
+      if (!product) return res.status(404).json({ error: 'NOT_FOUND', message: 'Product not found.' });
+      if (!req.file) return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Image file is required.' });
+      if (!isSupportedImageSignature(req.file.buffer)) {
+        return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Uploaded file signature is not a valid PNG, JPEG, or WEBP image.' });
+      }
+
+      const ext = path.extname(req.file.originalname || '').toLowerCase();
+      const safeExt = ['.png', '.jpg', '.jpeg', '.webp'].includes(ext) ? ext : '.png';
+      const safeFilename = `dress_${crypto.randomBytes(10).toString('hex')}${safeExt}`;
+      let imageUrl;
+
+      if (storageService && (storageService.isConfigured() || config.isProduction)) {
+        const objectPath = `products/${id}/${safeFilename}`;
+        await storageService.uploadObject({
+          bucket: productImagesBucket,
+          objectPath,
+          buffer: req.file.buffer,
+          contentType: req.file.mimetype,
+        });
+        imageUrl = `/api/catalog/media/product-images/${objectPath}`;
+      } else {
+        fs.mkdirSync(config.uploadDir, { recursive: true });
+        fs.writeFileSync(path.join(config.uploadDir, safeFilename), req.file.buffer);
+        imageUrl = `/uploads/${safeFilename}`;
+      }
+
+      db.prepare(`UPDATE products SET image_url = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(imageUrl, id);
+      return res.json({ imageUrl });
+    } catch (err) {
+      return next(err);
     }
-    const imageUrl = `/uploads/${req.file.filename}`;
-    db.prepare(`UPDATE products SET image_url = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(imageUrl, id);
-    return res.json({ imageUrl });
+  });
+
+  // Backend-proxied access for private product-images bucket
+  router.get(/^\/media\/product-images\/(.+)$/, authenticate, requirePermission('products.view'), async (req, res, next) => {
+    try {
+      const objectPath = String(req.params[0] || '').replace(/^\/+/, '');
+      if (!objectPath || objectPath.includes('..') || !storageService) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Image not found.' });
+      }
+      const downloaded = await storageService.downloadObject({
+        bucket: productImagesBucket,
+        objectPath,
+      });
+      res.setHeader('Content-Type', downloaded.contentType || 'image/png');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.send(downloaded.buffer);
+    } catch (err) {
+      return next(err);
+    }
   });
 
   router.delete('/products/:id', authenticate, verifyCsrf, requirePermission('products.manage'), (req, res) => {

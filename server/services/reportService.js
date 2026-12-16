@@ -264,7 +264,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
     ];
 
     const fileName = `${dataset.reportType}_${Date.now()}.csv`;
-    recordReportHistory({
+    const reportId = recordReportHistory({
       title: dataset.title,
       reportType: dataset.reportType,
       format: 'csv',
@@ -283,7 +283,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       metadata: { reportType: dataset.reportType, format: 'csv', rows: dataset.rows.length },
     });
 
-    return { fileName, buffer: Buffer.from(lines.join('\r\n'), 'utf8') };
+    return { reportId, fileName, buffer: Buffer.from(lines.join('\r\n'), 'utf8') };
   }
 
   async function exportExcel(dataset, { user, ipAddress }) {
@@ -322,7 +322,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
     const fileName = `${dataset.reportType}_${Date.now()}.xlsx`;
     const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
 
-    recordReportHistory({
+    const reportId = recordReportHistory({
       title: dataset.title,
       reportType: dataset.reportType,
       format: 'xlsx',
@@ -341,7 +341,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       metadata: { reportType: dataset.reportType, format: 'xlsx', rows: dataset.rows.length },
     });
 
-    return { fileName, buffer };
+    return { reportId, fileName, buffer };
   }
 
   async function exportPdf(dataset, { user, ipAddress }) {
@@ -394,7 +394,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       doc.end();
     });
 
-    recordReportHistory({
+    const reportId = recordReportHistory({
       title: dataset.title,
       reportType: dataset.reportType,
       format: 'pdf',
@@ -413,7 +413,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       metadata: { reportType: dataset.reportType, format: 'pdf', rows: dataset.rows.length },
     });
 
-    return { fileName, buffer };
+    return { reportId, fileName, buffer };
   }
 
   return {

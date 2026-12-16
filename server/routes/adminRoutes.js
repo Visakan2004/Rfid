@@ -20,7 +20,7 @@ const updateUserSchema = z.object({
   role_id: z.coerce.number().int().positive().optional(),
 });
 
-export function createAdminRoutes({ db, authService, authMiddleware }) {
+export function createAdminRoutes({ db, authService, authMiddleware, backupService = null }) {
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
 
@@ -263,6 +263,42 @@ export function createAdminRoutes({ db, authService, authMiddleware }) {
     `).all(...params, pageSize, offset);
 
     res.json({ items, total, page, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)) });
+  });
+
+  // Database Backups (Authorized Administrators only)
+  router.get('/backups', authenticate, requirePermission('settings.manage'), (req, res) => {
+    if (!backupService) return res.json({ items: [] });
+    return res.json({ items: backupService.listBackups(req.query.limit) });
+  });
+
+  router.post('/backups', authenticate, verifyCsrf, requirePermission('settings.manage'), async (req, res, next) => {
+    try {
+      if (!backupService) {
+        return res.status(503).json({ error: 'SERVICE_UNAVAILABLE', message: 'Backup service is unavailable.' });
+      }
+      const backup = await backupService.createBackup({
+        actorUser: req.auth.user,
+        triggerType: 'manual',
+        ipAddress: req.ip,
+      });
+      return res.status(201).json({ backup });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  router.get('/backups/:id/download', authenticate, requirePermission('settings.manage'), async (req, res, next) => {
+    try {
+      if (!backupService) {
+        return res.status(503).json({ error: 'SERVICE_UNAVAILABLE', message: 'Backup service is unavailable.' });
+      }
+      const { record, buffer, contentType } = await backupService.downloadBackup(req.params.id);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${record.file_name}"`);
+      return res.send(buffer);
+    } catch (err) {
+      return next(err);
+    }
   });
 
   return router;

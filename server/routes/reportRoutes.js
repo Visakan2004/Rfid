@@ -1,8 +1,26 @@
 import { Router } from 'express';
 
-export function createReportRoutes({ db, authMiddleware, reportService }) {
+export function createReportRoutes({ db, config = {}, authMiddleware, reportService, storageService = null }) {
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
+  const reportsBucket = config?.supabaseBuckets?.reports || 'reports';
+
+  async function persistReportToStorage({ reportId, fileName, buffer, contentType }) {
+    if (!storageService || !reportId) return;
+    const ym = new Date().toISOString().slice(0, 7);
+    const objectPath = `${ym}/${fileName}`;
+    const stored = await storageService.uploadObject({
+      bucket: reportsBucket,
+      objectPath,
+      buffer,
+      contentType,
+    });
+    db.prepare(`UPDATE reports SET storage_bucket = ?, storage_path = ? WHERE id = ?`).run(
+      stored.bucket,
+      stored.objectPath,
+      reportId
+    );
+  }
 
   router.get('/preview', authenticate, requirePermission('reports.view'), (req, res) => {
     const reportType = String(req.query.reportType || 'executive_summary');
@@ -26,21 +44,29 @@ export function createReportRoutes({ db, authMiddleware, reportService }) {
       const ctx = { user: req.auth.user, ipAddress: req.ip };
 
       if (format === 'csv') {
-        const { fileName, buffer } = reportService.exportCsv(dataset, ctx);
+        const { reportId, fileName, buffer } = reportService.exportCsv(dataset, ctx);
+        await persistReportToStorage({ reportId, fileName, buffer, contentType: 'text/csv; charset=utf-8' });
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
         return res.send(buffer);
       }
 
       if (format === 'xlsx') {
-        const { fileName, buffer } = await reportService.exportExcel(dataset, ctx);
+        const { reportId, fileName, buffer } = await reportService.exportExcel(dataset, ctx);
+        await persistReportToStorage({
+          reportId,
+          fileName,
+          buffer,
+          contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        });
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
         return res.send(buffer);
       }
 
       if (format === 'pdf') {
-        const { fileName, buffer } = await reportService.exportPdf(dataset, ctx);
+        const { reportId, fileName, buffer } = await reportService.exportPdf(dataset, ctx);
+        await persistReportToStorage({ reportId, fileName, buffer, contentType: 'application/pdf' });
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
         return res.send(buffer);
@@ -61,6 +87,27 @@ export function createReportRoutes({ db, authMiddleware, reportService }) {
       LIMIT 50
     `).all();
     res.json({ items });
+  });
+
+  router.get('/:id/download', authenticate, requirePermission('reports.view'), async (req, res, next) => {
+    try {
+      const row = db.prepare('SELECT * FROM reports WHERE id = ?').get(Number(req.params.id));
+      if (!row) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Report not found.' });
+      }
+      if (!row.storage_path || !storageService) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Report file is not stored in object storage.' });
+      }
+      const downloaded = await storageService.downloadObject({
+        bucket: row.storage_bucket || reportsBucket,
+        objectPath: row.storage_path,
+      });
+      res.setHeader('Content-Type', downloaded.contentType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${row.file_name}"`);
+      return res.send(downloaded.buffer);
+    } catch (err) {
+      return next(err);
+    }
   });
 
   return router;

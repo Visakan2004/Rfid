@@ -3,9 +3,11 @@ import multer from 'multer';
 import { MAX_UPLOAD_BYTES } from '../services/datasetService.js';
 import { recordAudit } from '../services/auditService.js';
 
-export function createDatasetRoutes({ db, authMiddleware, datasetService }) {
+export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetService, storageService = null }) {
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
+  const datasetsBucket = config?.supabaseBuckets?.datasets || 'datasets';
+  const pendingFiles = new Map();
 
   const upload = multer({
     storage: multer.memoryStorage(),
@@ -153,6 +155,14 @@ export function createDatasetRoutes({ db, authMiddleware, datasetService }) {
         columnMappings,
         importMode,
       });
+      if (preview?.previewId) {
+        pendingFiles.set(preview.previewId, {
+          buffer: req.file.buffer,
+          fileName: req.file.originalname,
+          mimeType: req.file.mimetype || 'application/octet-stream',
+          expiresAt: Date.now() + 30 * 60 * 1000,
+        });
+      }
       res.json(preview);
     } catch (err) {
       res.status(400).json({ error: 'IMPORT_VALIDATION_ERROR', message: err.message });
@@ -173,7 +183,7 @@ export function createDatasetRoutes({ db, authMiddleware, datasetService }) {
     }
   });
 
-  router.post('/confirm', authenticate, verifyCsrf, requirePermission('datasets.import'), (req, res) => {
+  router.post('/confirm', authenticate, verifyCsrf, requirePermission('datasets.import'), async (req, res, next) => {
     try {
       const { previewId, selectedWorksheets, overwriteConfirmed = false, simulateFailure = false } = req.body || {};
       if (!previewId) {
@@ -187,10 +197,53 @@ export function createDatasetRoutes({ db, authMiddleware, datasetService }) {
         ipAddress: req.ip,
         simulateFailure: Boolean(simulateFailure),
       });
-      res.status(201).json(result);
+
+      const pending = pendingFiles.get(previewId);
+      pendingFiles.delete(previewId);
+      if (pending && storageService && Array.isArray(result.batches) && result.batches.length > 0) {
+        const safeName = String(pending.fileName || 'dataset.xlsx').replace(/[^a-zA-Z0-9._-]/g, '_');
+        const primaryCode = result.batches[0].batchCode || `IMP-${Date.now()}`;
+        const objectPath = `${primaryCode}/${safeName}`;
+        const stored = await storageService.uploadObject({
+          bucket: datasetsBucket,
+          objectPath,
+          buffer: pending.buffer,
+          contentType: pending.mimeType,
+        });
+        const updStmt = db.prepare(`UPDATE dataset_imports SET storage_bucket = ?, storage_path = ? WHERE id = ?`);
+        for (const b of result.batches) {
+          if (b.batchId) updStmt.run(stored.bucket, stored.objectPath, b.batchId);
+        }
+        result.storageBucket = stored.bucket;
+        result.storagePath = stored.objectPath;
+      }
+
+      return res.status(201).json(result);
     } catch (err) {
-      const status = err.statusCode || 400;
-      res.status(status).json({ error: err.code || 'IMPORT_CONFIRM_ERROR', message: err.message });
+      if (err?.status >= 500) return next(err);
+      const status = err.statusCode || err.status || 400;
+      return res.status(status).json({ error: err.code || 'IMPORT_CONFIRM_ERROR', message: err.message });
+    }
+  });
+
+  router.get('/history/:batchId/download', authenticate, requirePermission('datasets.view'), async (req, res, next) => {
+    try {
+      const batch = db.prepare('SELECT * FROM dataset_imports WHERE id = ?').get(Number(req.params.batchId));
+      if (!batch) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Import batch not found.' });
+      }
+      if (!batch.storage_path || !storageService) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Original dataset file is not stored in object storage.' });
+      }
+      const downloaded = await storageService.downloadObject({
+        bucket: batch.storage_bucket || datasetsBucket,
+        objectPath: batch.storage_path,
+      });
+      res.setHeader('Content-Type', downloaded.contentType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${batch.file_name}"`);
+      return res.send(downloaded.buffer);
+    } catch (err) {
+      return next(err);
     }
   });
 

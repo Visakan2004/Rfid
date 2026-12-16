@@ -26,8 +26,10 @@ import { createDatasetService } from './services/datasetService.js';
 import { createDatasetRoutes } from './routes/datasetRoutes.js';
 import { createHardwareUidService } from './services/hardwareUidService.js';
 import { createHardwareUidRoutes } from './routes/hardwareUidRoutes.js';
+import { createSupabaseStorageService } from './services/supabaseStorageService.js';
+import { createBackupService } from './services/backupService.js';
 
-export function createApp({ db, config, logger, wsService = null }) {
+export function createApp({ db, config, logger, wsService = null, storageService: customStorageService = null }) {
   const app = express();
 
   app.set('trust proxy', 1);
@@ -87,6 +89,8 @@ export function createApp({ db, config, logger, wsService = null }) {
   const posService = createPosIntegrationService(db);
   const datasetService = createDatasetService(db, logger);
   const hardwareUidService = createHardwareUidService(db, { wsService, logger });
+  const storageService = customStorageService || createSupabaseStorageService({ config, logger });
+  const backupService = createBackupService({ db, config, storageService, logger });
 
   app.get('/api/health', (req, res) => {
     res.json({
@@ -103,12 +107,12 @@ export function createApp({ db, config, logger, wsService = null }) {
   app.use('/api/rfid/hardware', createHardwareUidRoutes({ db, config, authMiddleware, hardwareUidService }));
   app.use('/api/rfid', createRfidRoutes({ db, config, authMiddleware, rfidService, simulationService, physicalAdapterService }));
   app.use('/api/analytics', createAnalyticsRoutes({ db, authMiddleware, analyticsService, overheadRfidService }));
-  app.use('/api/catalog', createProductStoreRoutes({ db, config, authMiddleware }));
+  app.use('/api/catalog', createProductStoreRoutes({ db, config, authMiddleware, storageService }));
   app.use('/api/reports/export', exportRateLimiter);
-  app.use('/api/reports', createReportRoutes({ db, authMiddleware, reportService }));
-  app.use('/api/admin', createAdminRoutes({ db, authService, authMiddleware }));
+  app.use('/api/reports', createReportRoutes({ db, config, authMiddleware, reportService, storageService }));
+  app.use('/api/admin', createAdminRoutes({ db, authService, authMiddleware, backupService }));
   app.use('/api/pos', createPosRoutes({ authMiddleware, posService }));
-  app.use('/api/datasets', createDatasetRoutes({ db, authMiddleware, datasetService }));
+  app.use('/api/datasets', createDatasetRoutes({ db, config, authMiddleware, datasetService, storageService }));
   app.use('/api', createSettingsRoutes({ db, authMiddleware }));
 
   const distDir = path.join(config.rootDir, 'dist');
