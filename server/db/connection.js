@@ -272,6 +272,7 @@ export function openAsyncDatabase(options = {}) {
     databaseUrl = '',
     maxPool = 10,
     connectionTimeoutMillis = 30000,
+    queryTimeoutMs = 20000,
   } = options;
   if (dbClient === 'postgres') {
     if (!databaseUrl) {
@@ -281,6 +282,7 @@ export function openAsyncDatabase(options = {}) {
       connectionString: databaseUrl,
       max: maxPool,
       connectionTimeoutMillis,
+      query_timeout: queryTimeoutMs,
       idleTimeoutMillis: 30000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,

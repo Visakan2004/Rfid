@@ -46,10 +46,10 @@ export default function RfidDevicesPage() {
     else setLoading(true);
     setError('');
     try {
-      const res = await apiRequest('/api/rfid/devices/overview');
+      const res = await apiRequest('/api/rfid/devices/overview', { timeoutMs: 25000 });
       setData(res);
     } catch (err) {
-      setError(err.message);
+      setError(err?.message || 'Unable to load RFID devices. Please retry.');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -126,6 +126,9 @@ export default function RfidDevicesPage() {
 
       {loading && <SkeletonDashboard />}
       {!loading && error && <ErrorState message={error} onRetry={() => loadOverview(false)} />}
+      {!loading && !error && !data && (
+        <ErrorState message="RFID device overview is currently unavailable." onRetry={() => loadOverview(false)} />
+      )}
 
       {!loading && !error && data && (
         <div className="space-y-6">

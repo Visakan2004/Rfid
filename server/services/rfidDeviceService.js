@@ -128,61 +128,73 @@ export function createRfidDeviceService(db, logger) {
   }
 
   async function getDevicesOverview() {
-    const store = await getDefaultStore();
-    const zxReader = await getZxOhReader();
+    // Batch 1: Core store, ZX-OH reader, and Smart Mirror config (3 queries)
+    const [store, zxReader, smConfig] = await Promise.all([
+      getDefaultStore(),
+      getZxOhReader(),
+      getSmartMirrorConfig(),
+    ]);
     const zxConfig = safeParseJson(zxReader?.config_json, {});
 
-    const zxAssignedZones = zxReader
-      ? await adb.all(
-          `
-          SELECT z.id, z.code, z.name
-          FROM reader_zone_assignments rza
-          JOIN store_zones z ON z.id = rza.store_zone_id
-          WHERE rza.reader_id = ? AND rza.is_active = 1 AND z.deleted_at IS NULL
-          ORDER BY rza.priority ASC, z.code ASC
-        `,
-          [zxReader.id]
-        )
-      : [];
-
-    let zxStats = zxReader
-      ? await adb.get(
-          `
-          SELECT
-            COUNT(*) AS total_reads,
-            COUNT(DISTINCT tag_epc) AS unique_epcs,
-            MAX(event_timestamp) AS last_event_at
-          FROM rfid_events
-          WHERE rfid_reader_id = ? AND status = 'processed'
-        `,
-          [zxReader.id]
-        )
-      : { total_reads: 0, unique_epcs: 0, last_event_at: null };
-
-    if (!Number(zxStats?.total_reads)) {
-      zxStats = (await adb.get(
-        `
+    // Batch 2: Reader/zone metadata & health summary (up to 6 queries)
+    const [zxAssignedZones, zxReaderStatsRaw, smZone, smReader, frZoneRows, readerHealthRawRows] = await Promise.all([
+      zxReader
+        ? adb.all(
+            `
+            SELECT z.id, z.code, z.name
+            FROM reader_zone_assignments rza
+            JOIN store_zones z ON z.id = rza.store_zone_id
+            WHERE rza.reader_id = ? AND rza.is_active = 1 AND z.deleted_at IS NULL
+            ORDER BY rza.priority ASC, z.code ASC
+          `,
+            [zxReader.id]
+          )
+        : Promise.resolve([]),
+      zxReader
+        ? adb.get(
+            `
+            SELECT
+              COUNT(*) AS total_reads,
+              COUNT(DISTINCT tag_epc) AS unique_epcs,
+              MAX(event_timestamp) AS last_event_at
+            FROM rfid_events
+            WHERE rfid_reader_id = ? AND status = 'processed'
+          `,
+            [zxReader.id]
+          )
+        : Promise.resolve({ total_reads: 0, unique_epcs: 0, last_event_at: null }),
+      smConfig.assignedFittingRoomZoneId
+        ? adb.get(`SELECT id, code, name FROM store_zones WHERE id = ? AND deleted_at IS NULL`, [
+            smConfig.assignedFittingRoomZoneId,
+          ])
+        : Promise.resolve(null),
+      getSmartMirrorReader(smConfig),
+      adb.all(
+        `SELECT id FROM store_zones WHERE deleted_at IS NULL AND (zone_type = 'fitting_room' OR id = ?)`,
+        [smConfig.assignedFittingRoomZoneId || -1]
+      ),
+      adb.all(`
         SELECT
-          COUNT(*) AS total_reads,
-          COUNT(DISTINCT tag_epc) AS unique_epcs,
-          MAX(event_timestamp) AS last_event_at
-        FROM rfid_events
-        WHERE store_id = ? AND status = 'processed'
-      `,
-        [store.id]
-      )) || { total_reads: 0, unique_epcs: 0, last_event_at: null };
-    }
+          r.id, r.reader_code, r.name, r.status, r.is_live_hardware, r.integration_mode, r.pipeline, r.is_active,
+          r.last_heartbeat_at, r.ip_address,
+          z.name AS zone_name,
+          COUNT(e.id) AS total_events,
+          SUM(CASE WHEN e.status = 'processed' THEN 1 ELSE 0 END) AS processed_events,
+          SUM(CASE WHEN e.status IN ('error', 'ignored') THEN 1 ELSE 0 END) AS missed_events,
+          MAX(CASE WHEN e.status = 'processed' THEN e.event_timestamp ELSE NULL END) AS last_successful_read,
+          ${round1("AVG(CASE WHEN e.status = 'processed' AND e.rssi IS NOT NULL THEN e.rssi ELSE NULL END)")} AS avg_rssi
+        FROM rfid_readers r
+        LEFT JOIN store_zones z ON z.id = r.store_zone_id
+        LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id
+        WHERE r.deleted_at IS NULL AND r.is_active = 1
+        GROUP BY r.id, z.name
+        ORDER BY r.is_live_hardware DESC, r.reader_code ASC
+      `),
+    ]);
 
     const zxHardwareStatus = mapHardwareStatus(zxReader);
     const zxNetworkStatus = mapNetworkStatus(zxReader);
 
-    const smConfig = await getSmartMirrorConfig();
-    const smZone = smConfig.assignedFittingRoomZoneId
-      ? await adb.get(`SELECT id, code, name FROM store_zones WHERE id = ? AND deleted_at IS NULL`, [
-          smConfig.assignedFittingRoomZoneId,
-        ])
-      : null;
-    const smReader = await getSmartMirrorReader(smConfig);
     const smHardwareStatus = mapHardwareStatus(smReader);
     const smNetworkStatus = smConfig.displayEnabled ? (smReader ? mapNetworkStatus(smReader) : 'disconnected') : 'maintenance';
     const smDisplayStatus = !smConfig.displayEnabled
@@ -193,49 +205,130 @@ export function createRfidDeviceService(db, logger) {
           ? 'warning'
           : 'disconnected';
 
-    const frZoneIds = (
-      await adb.all(
-        `SELECT id FROM store_zones WHERE deleted_at IS NULL AND (zone_type = 'fitting_room' OR id = ?)`,
-        [smConfig.assignedFittingRoomZoneId || -1]
-      )
-    ).map((r) => r.id);
+    const frZoneIds = frZoneRows.map((r) => r.id);
+    const cutoff10m = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 
-    let frStats = { items_detected: 0, active_sessions: 0, last_activity_at: null };
-    if (frZoneIds.length > 0) {
-      const ph = frZoneIds.map(() => '?').join(',');
-      const cutoff10m = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-      frStats = await adb.get(
+    // Batch 3: Store-wide KPIs, fitting room stats, diagnostics, and recent activity (up to 7 queries)
+    const [
+      zxStatsFallback,
+      frStats,
+      recentDeviceErrorRows,
+      detectionsCount,
+      mirrorAgg,
+      recentReaderActivity,
+      recentMirrorActivity,
+    ] = await Promise.all([
+      !Number(zxReaderStatsRaw?.total_reads)
+        ? adb.get(
+            `
+            SELECT
+              COUNT(*) AS total_reads,
+              COUNT(DISTINCT tag_epc) AS unique_epcs,
+              MAX(event_timestamp) AS last_event_at
+            FROM rfid_events
+            WHERE store_id = ? AND status = 'processed'
+          `,
+            [store.id]
+          )
+        : Promise.resolve(null),
+      frZoneIds.length > 0
+        ? adb.get(
+            `
+            SELECT
+              COUNT(DISTINCT s.rfid_tag_id) AS items_detected,
+              SUM(CASE WHEN s.last_detected_at >= ? THEN 1 ELSE 0 END) AS active_sessions,
+              MAX(s.last_detected_at) AS last_activity_at
+            FROM interaction_sessions s
+            WHERE s.store_zone_id IN (${frZoneIds.map(() => '?').join(',')}) AND s.is_qualified = 1
+          `,
+            [cutoff10m, ...frZoneIds]
+          )
+        : Promise.resolve({ items_detected: 0, active_sessions: 0, last_activity_at: null }),
+      adb.all(`
+        SELECT id, action, metadata_json, created_at
+        FROM audit_logs
+        WHERE resource_type IN ('rfid_device', 'rfid_reader')
+        ORDER BY created_at DESC
+        LIMIT 10
+      `),
+      adb.get(
         `
         SELECT
-          COUNT(DISTINCT s.rfid_tag_id) AS items_detected,
-          SUM(CASE WHEN s.last_detected_at >= ? THEN 1 ELSE 0 END) AS active_sessions,
-          MAX(s.last_detected_at) AS last_activity_at
-        FROM interaction_sessions s
-        WHERE s.store_zone_id IN (${ph}) AND s.is_qualified = 1
+          SUM(CASE WHEN status = 'processed' THEN 1 ELSE 0 END) AS total_detections,
+          SUM(CASE WHEN status = 'processed' AND is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_detections,
+          SUM(CASE WHEN status = 'processed' AND is_simulated = 0 THEN 1 ELSE 0 END) AS live_detections,
+          ${round1("AVG(CASE WHEN status = 'processed' AND rssi IS NOT NULL THEN rssi END)")} AS avg_rssi
+        FROM rfid_events
+        WHERE store_id = ?
       `,
-        [cutoff10m, ...frZoneIds]
-      );
-    }
+        [store.id]
+      ),
+      adb.get(
+        `
+        SELECT
+          COUNT(*) AS mirror_sessions,
+          COUNT(DISTINCT rfid_tag_id) AS mirror_garments,
+          ${round1('COALESCE(AVG(duration_sec), 0)')} AS avg_duration_sec
+        FROM mirror_sessions
+        WHERE store_id = ?
+      `,
+        [store.id]
+      ),
+      adb.all(
+        `
+        SELECT
+          e.event_timestamp AS ts,
+          'Skanixa ZX-O' AS device_name,
+          COALESCE(e.reader_code, 'ZXO-01') AS device_code,
+          COALESCE(p.name, e.sku, e.tag_epc) AS garment_name,
+          COALESCE(p.department, '') AS department,
+          CASE
+            WHEN z.zone_type = 'fitting_room' THEN 'Fitting Room Detection'
+            WHEN z.zone_type = 'storage' THEN 'Stockroom Movement'
+            WHEN z.zone_type = 'checkout' THEN 'Checkout Area Detection'
+            ELSE 'Sales Floor Detection'
+          END AS activity,
+          e.is_simulated
+        FROM rfid_events e
+        LEFT JOIN products p ON p.id = e.product_id
+        LEFT JOIN store_zones z ON z.id = e.store_zone_id
+        WHERE e.store_id = ? AND e.status = 'processed'
+        ORDER BY e.event_timestamp DESC, e.id DESC
+        LIMIT 12
+      `,
+        [store.id]
+      ),
+      adb.all(
+        `
+        SELECT
+          ms.session_start AS ts,
+          'RFID Smart Mirror' AS device_name,
+          ms.mirror_code AS device_code,
+          COALESCE(p.name, ms.sku, ms.tag_epc) AS garment_name,
+          COALESCE(NULLIF(ms.department, ''), p.department, '') AS department,
+          CASE ms.primary_interaction
+            WHEN 'SIZE_CHECK' THEN 'Size Availability Check'
+            WHEN 'COLOUR_BROWSE' THEN 'Colour Option Browsed'
+            WHEN 'SIMILAR_ITEMS' THEN 'Similar Styles Viewed'
+            WHEN 'OUTFIT_VIEW' THEN 'Outfit Pairing Viewed'
+            ELSE 'Garment Identified on Mirror'
+          END AS activity,
+          ms.is_simulated
+        FROM mirror_sessions ms
+        LEFT JOIN products p ON p.id = ms.product_id
+        WHERE ms.store_id = ?
+        ORDER BY ms.session_start DESC, ms.id DESC
+        LIMIT 8
+      `,
+        [store.id]
+      ),
+    ]);
 
-    const readerHealthRows = (
-      await adb.all(`
-      SELECT
-        r.id, r.reader_code, r.name, r.status, r.is_live_hardware, r.integration_mode, r.pipeline, r.is_active,
-        r.last_heartbeat_at, r.ip_address,
-        z.name AS zone_name,
-        COUNT(e.id) AS total_events,
-        SUM(CASE WHEN e.status = 'processed' THEN 1 ELSE 0 END) AS processed_events,
-        SUM(CASE WHEN e.status IN ('error', 'ignored') THEN 1 ELSE 0 END) AS missed_events,
-        MAX(CASE WHEN e.status = 'processed' THEN e.event_timestamp ELSE NULL END) AS last_successful_read,
-        ${round1("AVG(CASE WHEN e.status = 'processed' AND e.rssi IS NOT NULL THEN e.rssi ELSE NULL END)")} AS avg_rssi
-      FROM rfid_readers r
-      LEFT JOIN store_zones z ON z.id = r.store_zone_id
-      LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id
-      WHERE r.deleted_at IS NULL AND r.is_active = 1
-      GROUP BY r.id, z.name
-      ORDER BY r.is_live_hardware DESC, r.reader_code ASC
-    `)
-    ).map((r) => {
+    const zxStats = Number(zxReaderStatsRaw?.total_reads)
+      ? zxReaderStatsRaw
+      : zxStatsFallback || { total_reads: 0, unique_epcs: 0, last_event_at: null };
+
+    const readerHealthRows = readerHealthRawRows.map((r) => {
       const total = Number(r.total_events || 0);
       const processed = Number(r.processed_events || 0);
       const missed = Number(r.missed_events || 0);
@@ -266,15 +359,7 @@ export function createRfidDeviceService(db, logger) {
       };
     });
 
-    const recentDeviceErrors = (
-      await adb.all(`
-      SELECT id, action, metadata_json, created_at
-      FROM audit_logs
-      WHERE resource_type IN ('rfid_device', 'rfid_reader')
-      ORDER BY created_at DESC
-      LIMIT 10
-    `)
-    ).map((row) => ({
+    const recentDeviceErrors = recentDeviceErrorRows.map((row) => ({
       id: row.id,
       action: row.action,
       details: row.metadata_json || '',
@@ -283,32 +368,6 @@ export function createRfidDeviceService(db, logger) {
 
     const physicalReaders = readerHealthRows.filter((r) => !r.isSimulated);
     const simulatedReaders = readerHealthRows.filter((r) => r.isSimulated);
-
-    // Real DB counts for simplified RFID Device Center KPIs
-    const detectionsCount = await adb.get(
-      `
-      SELECT
-        SUM(CASE WHEN status = 'processed' THEN 1 ELSE 0 END) AS total_detections,
-        SUM(CASE WHEN status = 'processed' AND is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_detections,
-        SUM(CASE WHEN status = 'processed' AND is_simulated = 0 THEN 1 ELSE 0 END) AS live_detections,
-        ${round1("AVG(CASE WHEN status = 'processed' AND rssi IS NOT NULL THEN rssi END)")} AS avg_rssi
-      FROM rfid_events
-      WHERE store_id = ?
-    `,
-      [store.id]
-    );
-
-    const mirrorAgg = await adb.get(
-      `
-      SELECT
-        COUNT(*) AS mirror_sessions,
-        COUNT(DISTINCT rfid_tag_id) AS mirror_garments,
-        ${round1('COALESCE(AVG(duration_sec), 0)')} AS avg_duration_sec
-      FROM mirror_sessions
-      WHERE store_id = ?
-    `,
-      [store.id]
-    );
 
     const fittingFallbackAgg = (!mirrorAgg || !Number(mirrorAgg.mirror_sessions))
       ? await adb.get(
@@ -330,57 +389,6 @@ export function createRfidDeviceService(db, logger) {
     const simCount = simDeviceList.length > 0 ? simDeviceList.length : simulatedReaders.length;
     const readySimCount = (simDeviceList.length > 0 ? simDeviceList : simulatedReaders).filter((r) => r.status === 'simulated' || r.status === 'online').length;
     const deviceAvailabilityPct = simCount > 0 ? Math.round((readySimCount / simCount) * 100) : 0;
-
-    // Clean, non-technical Recent Activity combining RFID reader detections and Smart Mirror interactions
-    const recentReaderActivity = await adb.all(
-      `
-      SELECT
-        e.event_timestamp AS ts,
-        'Skanixa ZX-O' AS device_name,
-        COALESCE(e.reader_code, 'ZXO-01') AS device_code,
-        COALESCE(p.name, e.sku, e.tag_epc) AS garment_name,
-        COALESCE(p.department, '') AS department,
-        CASE
-          WHEN z.zone_type = 'fitting_room' THEN 'Fitting Room Detection'
-          WHEN z.zone_type = 'storage' THEN 'Stockroom Movement'
-          WHEN z.zone_type = 'checkout' THEN 'Checkout Area Detection'
-          ELSE 'Sales Floor Detection'
-        END AS activity,
-        e.is_simulated
-      FROM rfid_events e
-      LEFT JOIN products p ON p.id = e.product_id
-      LEFT JOIN store_zones z ON z.id = e.store_zone_id
-      WHERE e.store_id = ? AND e.status = 'processed'
-      ORDER BY e.event_timestamp DESC, e.id DESC
-      LIMIT 12
-    `,
-      [store.id]
-    );
-
-    const recentMirrorActivity = await adb.all(
-      `
-      SELECT
-        ms.session_start AS ts,
-        'RFID Smart Mirror' AS device_name,
-        ms.mirror_code AS device_code,
-        COALESCE(p.name, ms.sku, ms.tag_epc) AS garment_name,
-        COALESCE(NULLIF(ms.department, ''), p.department, '') AS department,
-        CASE ms.primary_interaction
-          WHEN 'SIZE_CHECK' THEN 'Size Availability Check'
-          WHEN 'COLOUR_BROWSE' THEN 'Colour Option Browsed'
-          WHEN 'SIMILAR_ITEMS' THEN 'Similar Styles Viewed'
-          WHEN 'OUTFIT_VIEW' THEN 'Outfit Pairing Viewed'
-          ELSE 'Garment Identified on Mirror'
-        END AS activity,
-        ms.is_simulated
-      FROM mirror_sessions ms
-      LEFT JOIN products p ON p.id = ms.product_id
-      WHERE ms.store_id = ?
-      ORDER BY ms.session_start DESC, ms.id DESC
-      LIMIT 8
-    `,
-      [store.id]
-    );
 
     const DEPT_HUMAN = {
       men: "Men's Wear",
