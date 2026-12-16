@@ -66,6 +66,9 @@ process.on('SIGTERM', () => {
 
 try {
   db = await openAsyncDatabase(config);
+  if (typeof db.ensureConnectionReady === 'function') {
+    await db.ensureConnectionReady({ retries: 3, delayMs: 2000, logger });
+  }
   await runAsyncMigrations(db);
   if (db.dialect !== 'postgres') {
     seedDemoRetailData(db.raw || db);

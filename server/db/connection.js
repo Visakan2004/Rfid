@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import dns from 'node:dns';
 import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
+
+// Prefer IPv4 in containerized runtimes (e.g., Render Docker) to avoid IPv6 blackhole timeouts
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
 
 const { Pool } = pg;
 
@@ -162,6 +168,9 @@ export function createSqliteAsyncAdapter(sqliteDb, { ownsDb = false } = {}) {
         throw err;
       }
     },
+    async ensureConnectionReady() {
+      sqliteDb.prepare('SELECT 1').get();
+    },
     async close() {
       if (ownsDb && typeof sqliteDb.close === 'function') {
         sqliteDb.close();
@@ -223,6 +232,31 @@ export function createPostgresAsyncAdapter(pool, { ownsPool = true } = {}) {
         client.release();
       }
     },
+    async ensureConnectionReady({ retries = 3, delayMs = 2000, logger = null } = {}) {
+      const nonRetryableCodes = new Set(['28P01', '28000', '3D000']);
+      let lastErr = null;
+      for (let attempt = 1; attempt <= retries; attempt += 1) {
+        try {
+          await pool.query('SELECT 1');
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (nonRetryableCodes.has(err?.code) || attempt === retries) {
+            throw err;
+          }
+          const waitMs = delayMs * attempt;
+          logger?.warn('PostgreSQL readiness check failed; retrying', {
+            attempt,
+            maxAttempts: retries,
+            waitMs,
+            code: err?.code || null,
+            message: err?.message,
+          });
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      }
+      throw lastErr;
+    },
     async close() {
       if (ownsPool && typeof pool.end === 'function') {
         await pool.end();
@@ -232,7 +266,13 @@ export function createPostgresAsyncAdapter(pool, { ownsPool = true } = {}) {
 }
 
 export function openAsyncDatabase(options = {}) {
-  const { dbClient = 'sqlite', dbPath = ':memory:', databaseUrl = '', maxPool = 10 } = options;
+  const {
+    dbClient = 'sqlite',
+    dbPath = ':memory:',
+    databaseUrl = '',
+    maxPool = 10,
+    connectionTimeoutMillis = 30000,
+  } = options;
   if (dbClient === 'postgres') {
     if (!databaseUrl) {
       throw new Error('DATABASE_URL is required when dbClient is postgres.');
@@ -240,9 +280,14 @@ export function openAsyncDatabase(options = {}) {
     const pool = new Pool({
       connectionString: databaseUrl,
       max: maxPool,
-      connectionTimeoutMillis: 15000,
+      connectionTimeoutMillis,
       idleTimeoutMillis: 30000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
       ssl: resolvePostgresSslConfig(databaseUrl),
+    });
+    pool.on('error', (err) => {
+      console.error('Unexpected idle PostgreSQL client error:', err?.message || err);
     });
     return createPostgresAsyncAdapter(pool, { ownsPool: true });
   }
