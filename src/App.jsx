@@ -127,6 +127,7 @@ export default function App() {
               <Route path="/admin/stores" element={<ProtectedShell perm="stores.manage"><AdminPage mode="stores" /></ProtectedShell>} />
               <Route path="/admin/devices" element={<Navigate to="/rfid" replace />} />
               <Route path="/admin/audit-logs" element={<ProtectedShell perm="admin.audit"><AdminPage mode="audit-logs" /></ProtectedShell>} />
+              <Route path="/admin/backups" element={<ProtectedShell perm="settings.manage"><AdminPage mode="backups" /></ProtectedShell>} />
               <Route path="/admin/data-quality" element={<ProtectedShell perm="rfid.view"><AdminPage mode="data-quality" /></ProtectedShell>} />
               <Route path="/admin/simulation" element={<ProtectedShell perm="rfid.ingest"><AdminPage mode="simulation" /></ProtectedShell>} />
 

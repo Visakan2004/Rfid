@@ -357,6 +357,24 @@ export default function DatasetManagementPage() {
     }
   }
 
+  async function handleDownloadSourceFile(batch) {
+    try {
+      const res = await apiRequest(`/api/datasets/history/${batch.id}/download`, { rawResponse: true });
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = batch.file_name || `${batch.batch_code}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      addToast('Source dataset file downloaded', 'success');
+    } catch (err) {
+      addToast(err.message || 'Source file download failed', 'error');
+    }
+  }
+
   async function handleDownloadErrorReport(errors, format = 'xlsx') {
     try {
       const res = await apiRequest('/api/datasets/errors/export', {
@@ -688,6 +706,7 @@ export default function DatasetManagementPage() {
                   <th className="px-3 py-2.5 text-left font-semibold text-slate-600">Worksheet</th>
                   <th className="px-3 py-2.5 text-left font-semibold text-slate-600">Inserted / Updated / Rejected</th>
                   <th className="px-3 py-2.5 text-left font-semibold text-slate-600">Status</th>
+                  <th className="px-3 py-2.5 text-left font-semibold text-slate-600">Import Date (UTC)</th>
                   <th className="px-3 py-2.5 text-left font-semibold text-slate-600">Imported By</th>
                   <th className="px-3 py-2.5 text-left font-semibold text-slate-600">Actions</th>
                 </tr>
@@ -695,7 +714,7 @@ export default function DatasetManagementPage() {
               <tbody className="divide-y divide-slate-100 bg-white">
                 {historyRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                    <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                       No import batches recorded for this dataset yet.
                     </td>
                   </tr>
@@ -723,8 +742,21 @@ export default function DatasetManagementPage() {
                           {h.status}
                         </span>
                       </td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-500">
+                        {h.created_at?.slice(0, 19).replace('T', ' ') || '-'}
+                      </td>
                       <td className="px-3 py-2 text-slate-600">{h.imported_by_email || 'System'}</td>
                       <td className="px-3 py-2 flex items-center gap-2">
+                        {h.storage_path && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleDownloadSourceFile(h)}
+                          >
+                            <Download className="w-3 h-3 mr-1" />
+                            Download Source File
+                          </Button>
+                        )}
                         {h.rejected_rows > 0 && (
                           <Button
                             variant="secondary"

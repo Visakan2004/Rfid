@@ -106,6 +106,7 @@ export const SECTION_TABS = {
     { label: 'Roles & Permissions', path: '/admin/roles', perm: 'admin.roles' },
     { label: 'Stores & Zones', path: '/admin/stores', perm: 'stores.manage' },
     { label: 'Audit Logs', path: '/admin/audit-logs', perm: 'admin.audit' },
+    { label: 'Database Backups', path: '/admin/backups', perm: 'settings.manage' },
     { label: 'Data Quality', path: '/admin/data-quality', perm: 'rfid.view' },
     { label: 'Dataset Management', path: '/admin/datasets', perm: 'datasets.view' },
     { label: 'Simulation Studio', path: '/admin/simulation', perm: 'rfid.ingest' },

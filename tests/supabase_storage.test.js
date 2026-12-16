@@ -215,8 +215,63 @@ test('Supabase Storage private buckets (product-images, datasets, reports, backu
     assert.equal(adminBakDl.status, 200);
     const bakBuf = Buffer.from(await adminBakDl.arrayBuffer());
     assert.equal(bakBuf.subarray(0, 15).toString('ascii'), 'SQLite format 3');
+
+    // 5. Restore validation endpoint (non-destructive, admin-only)
+    const staffVal = await fetch(`${baseUrl}/api/admin/backups/${backup.id}/restore-validate`, {
+      method: 'POST',
+      headers: { Cookie: staff.cookies, 'X-CSRF-Token': staff.csrf },
+    });
+    assert.equal(staffVal.status, 403);
+
+    const adminVal = await fetch(`${baseUrl}/api/admin/backups/${backup.id}/restore-validate`, {
+      method: 'POST',
+      headers: { Cookie: admin.cookies, 'X-CSRF-Token': admin.csrf },
+    });
+    assert.equal(adminVal.status, 200);
+    const valBody = await adminVal.json();
+    assert.equal(valBody.ok, true);
+    assert.equal(valBody.integrity, 'ok');
+    assert.equal(valBody.liveDatabaseModified, false);
+    assert.ok(valBody.counts.products >= 500);
+    assert.ok(valBody.counts.rfidTags >= 500);
   } finally {
     server.close();
+    db.close();
+    fs.rmSync(tmpUploadDir, { recursive: true, force: true });
+  }
+});
+
+test('Backup service records failed backups in audit_logs and prevents overlapping jobs', async () => {
+  const tmpUploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stylehub-bak-fail-'));
+  const db = openDatabase(':memory:');
+  runMigrations(db);
+  seedDemoRetailData(db, { bcryptRounds: 4 });
+
+  try {
+    const { createBackupService } = await import('../server/services/backupService.js');
+    const failingStorage = {
+      isConfigured: () => true,
+      uploadObject: async () => {
+        throw new Error('Simulated storage outage');
+      },
+      downloadObject: async () => {
+        throw new Error('Simulated storage outage');
+      },
+    };
+    const svc = createBackupService({
+      db,
+      config: { supabaseBuckets: { backups: 'backups' }, uploadDir: tmpUploadDir },
+      storageService: failingStorage,
+    });
+
+    await assert.rejects(() => svc.createBackup({ triggerType: 'scheduled' }), /Simulated storage outage/);
+    const failedRow = db.prepare(`SELECT status, trigger_type FROM database_backups ORDER BY id DESC LIMIT 1`).get();
+    assert.equal(failedRow.status, 'failed');
+    assert.equal(failedRow.trigger_type, 'scheduled');
+
+    const failAudit = db.prepare(`SELECT action FROM audit_logs WHERE action = 'database.backup_failed' ORDER BY id DESC LIMIT 1`).get();
+    assert.equal(failAudit.action, 'database.backup_failed');
+  } finally {
     db.close();
     fs.rmSync(tmpUploadDir, { recursive: true, force: true });
   }

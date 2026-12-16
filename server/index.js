@@ -19,9 +19,11 @@ provisionInitialAdmin(db, { logger });
 const server = http.createServer();
 const authService = createAuthService(db, config, logger);
 const wsService = createWsService(server, authService, logger);
-const { app, rfidService, simulationService } = createApp({ db, config, logger, wsService });
+const { app, rfidService, simulationService, backupService } = createApp({ db, config, logger, wsService });
 
 server.on('request', app);
+
+backupService.startScheduledBackups();
 
 // Periodic reader health evaluation (every 60s)
 const healthInterval = setInterval(() => {
@@ -41,6 +43,7 @@ server.listen(config.port, () => {
 function shutdown(signal) {
   logger.info(`Received ${signal}, shutting down gracefully`);
   clearInterval(healthInterval);
+  backupService.stopScheduledBackups();
   simulationService.shutdown();
   wsService.close();
   server.close(() => {

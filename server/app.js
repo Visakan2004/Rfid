@@ -129,5 +129,5 @@ export function createApp({ db, config, logger, wsService = null, storageService
 
   app.use(createErrorHandler(logger, config.isProduction));
 
-  return { app, authService, authMiddleware, rfidService, simulationService, physicalAdapterService, analyticsService, overheadRfidService, reportService };
+  return { app, authService, authMiddleware, rfidService, simulationService, physicalAdapterService, analyticsService, overheadRfidService, reportService, backupService };
 }

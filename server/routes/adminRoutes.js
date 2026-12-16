@@ -301,5 +301,20 @@ export function createAdminRoutes({ db, authService, authMiddleware, backupServi
     }
   });
 
+  router.post('/backups/:id/restore-validate', authenticate, verifyCsrf, requirePermission('settings.manage'), async (req, res, next) => {
+    try {
+      if (!backupService) {
+        return res.status(503).json({ error: 'SERVICE_UNAVAILABLE', message: 'Backup service is unavailable.' });
+      }
+      const result = await backupService.validateRestore(req.params.id, {
+        actorUser: req.auth.user,
+        ipAddress: req.ip,
+      });
+      return res.json(result);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   return router;
 }

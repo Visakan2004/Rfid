@@ -97,6 +97,11 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
   const [categoriesList, setCategoriesList] = useState([]);
   const [auditLogs, setAuditLogs] = useState({ items: [], total: 0, page: 1, totalPages: 1 });
   const [dqData, setDqData] = useState(null);
+  const [backups, setBackups] = useState([]);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [validatingBackupId, setValidatingBackupId] = useState(null);
+  const [confirmValidateBackup, setConfirmValidateBackup] = useState(null);
+  const [restoreValidationResult, setRestoreValidationResult] = useState(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -290,6 +295,9 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
       } else if (mode === 'data-quality' || mode === 'simulation') {
         const dqRes = await apiRequest('/api/rfid/data-quality');
         setDqData(dqRes);
+      } else if (mode === 'backups') {
+        const bRes = await apiRequest('/api/admin/backups');
+        setBackups(bRes.items || []);
       }
     } catch (err) {
       setError(err.message);
@@ -651,6 +659,53 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
     }
   }
 
+  async function handleCreateBackup() {
+    setCreatingBackup(true);
+    try {
+      const res = await apiRequest('/api/admin/backups', { method: 'POST' });
+      toast.success('Backup created', `${res.backup?.file_name || 'SQLite backup'} stored in backups bucket.`);
+      loadData();
+    } catch (err) {
+      toast.error('Backup failed', err.message);
+    } finally {
+      setCreatingBackup(false);
+    }
+  }
+
+  async function handleDownloadBackup(b) {
+    try {
+      const res = await apiRequest(`/api/admin/backups/${b.id}/download`, { rawResponse: true });
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = b.file_name || `stylehub_backup_${b.id}.sqlite`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success('Backup downloaded', b.file_name);
+    } catch (err) {
+      toast.error('Backup download failed', err.message);
+    }
+  }
+
+  async function handleValidateRestore() {
+    if (!confirmValidateBackup) return;
+    const target = confirmValidateBackup;
+    setConfirmValidateBackup(null);
+    setValidatingBackupId(target.id);
+    try {
+      const res = await apiRequest(`/api/admin/backups/${target.id}/restore-validate`, { method: 'POST' });
+      setRestoreValidationResult(res);
+      toast.success('Backup integrity verified', `${res.fileName} passed PRAGMA integrity_check.`);
+    } catch (err) {
+      toast.error('Restore validation failed', err.message);
+    } finally {
+      setValidatingBackupId(null);
+    }
+  }
+
   const pageMeta = {
     users: { title: 'User Management', subtitle: 'Manage enterprise user accounts, store scoping, and account status.' },
     roles: { title: 'Roles and Permissions', subtitle: 'Configure granular capabilities across platform roles.' },
@@ -661,6 +716,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
     },
     categories: { title: 'Product Categories', subtitle: "Configure Men's Wear, Women's Wear, and Kids' Wear merchandising categories." },
     'audit-logs': { title: 'Audit Logs', subtitle: 'Immutable ledger of authentication, configuration, and report actions.' },
+    backups: { title: 'Database Backups', subtitle: 'Create, download, and validate SQLite snapshots stored in the private Supabase backups bucket.' },
     'data-quality': { title: 'Data Quality', subtitle: 'Monitor unmapped RFID tags, unknown readers, burst deduplication, and ingestion integrity.' },
     simulation: { title: 'Simulation Management', subtitle: "Generate or clear simulated fashion telemetry separately from live hardware data." },
   }[mode] || { title: 'Administration', subtitle: '' };
@@ -766,6 +822,11 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                 }}
               >
                 Add Category
+              </Button>
+            )}
+            {mode === 'backups' && (
+              <Button icon={Database} loading={creatingBackup} onClick={handleCreateBackup}>
+                Create Backup
               </Button>
             )}
           </>
@@ -1575,6 +1636,78 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
             />
           )}
         </Card>
+      )}
+
+      {mode === 'backups' && (
+        <div className="space-y-4">
+          {restoreValidationResult && (
+            <Card
+              title={`Restore Validation Passed: ${restoreValidationResult.fileName}`}
+              subtitle="Verified in an isolated temporary SQLite instance. Live production database was not modified."
+              action={<Button variant="ghost" size="sm" onClick={() => setRestoreValidationResult(null)}>Dismiss</Button>}
+            >
+              <div className="space-y-2 text-[12.5px]">
+                <div className="flex flex-wrap gap-2">
+                  <StatusBadge status="online" label={`Integrity: ${restoreValidationResult.integrity}`} />
+                  <StatusBadge status="info" label={`${restoreValidationResult.tableCount} Tables`} />
+                  <StatusBadge status="info" label={`Products: ${restoreValidationResult.counts?.products ?? 0}`} />
+                  <StatusBadge status="info" label={`RFID Tags: ${restoreValidationResult.counts?.rfidTags ?? 0}`} />
+                  <StatusBadge status="info" label={`RFID Events: ${restoreValidationResult.counts?.rfidEvents ?? 0}`} />
+                </div>
+                <p className="text-[#475569]">{restoreValidationResult.restoreInstructions}</p>
+              </div>
+            </Card>
+          )}
+
+          <Card
+            title="Database Backup History"
+            subtitle="Automated daily snapshots and manual administrator backups stored in the private Supabase backups bucket"
+          >
+            {loading ? <LoadingState message="Loading database backup history..." /> : (
+              <DataTable
+                rows={backups}
+                columns={[
+                  { key: 'file_name', label: 'Backup File', render: (b) => <span className="font-mono text-[12px] font-medium text-[#172033]">{b.file_name}</span> },
+                  { key: 'trigger_type', label: 'Trigger', render: (b) => <StatusBadge status="info" label={b.trigger_type || 'manual'} /> },
+                  { key: 'created_at', label: 'Date & Time (UTC)', render: (b) => <span className="font-mono text-[12px] text-[#64748B]">{b.created_at?.slice(0, 19).replace('T', ' ')}</span> },
+                  { key: 'size_bytes', label: 'File Size', align: 'right', render: (b) => <span className="tabular-nums text-[12px]">{b.size_bytes >= 1048576 ? `${(b.size_bytes / 1048576).toFixed(2)} MB` : `${Math.round((b.size_bytes || 0) / 1024)} KB`}</span> },
+                  { key: 'status', label: 'Status', render: (b) => <StatusBadge status={b.status === 'completed' ? 'online' : 'error'} label={b.status} /> },
+                  {
+                    key: 'actions',
+                    label: 'Actions',
+                    render: (b) => b.status === 'completed' ? (
+                      <div className="flex items-center gap-2">
+                        <Button variant="secondary" size="sm" icon={Download} onClick={() => handleDownloadBackup(b)}>
+                          Download
+                        </Button>
+                        <Button
+                          variant="tertiary"
+                          size="sm"
+                          icon={Shield}
+                          loading={validatingBackupId === b.id}
+                          onClick={() => setConfirmValidateBackup(b)}
+                        >
+                          Validate Restore
+                        </Button>
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-[#94A3B8]">Unavailable</span>
+                    ),
+                  },
+                ]}
+              />
+            )}
+          </Card>
+
+          <ConfirmDialog
+            open={Boolean(confirmValidateBackup)}
+            onClose={() => setConfirmValidateBackup(null)}
+            onConfirm={handleValidateRestore}
+            title="Validate Backup Restore?"
+            description={`Download "${confirmValidateBackup?.file_name || ''}" and run SQLite PRAGMA integrity_check in an isolated temporary environment? Your live production database will NOT be overwritten.`}
+            confirmLabel="Run Restore Validation"
+          />
+        </div>
       )}
 
       {mode === 'data-quality' && (
