@@ -2,10 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AppError } from '../middleware/errorHandler.js';
 
-function encodeStoragePath(objectPath) {
+export function normalizeSupabaseOrigin(rawUrl) {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin;
+  } catch {
+    return trimmed.replace(/\/(rest|storage)\/v1.*$/i, '').replace(/\/+$/, '');
+  }
+}
+
+export function encodeStoragePath(objectPath) {
   return String(objectPath || '')
+    .replace(/\\/g, '/')
     .split('/')
-    .filter(Boolean)
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
 }
@@ -35,7 +47,7 @@ function guessContentType(filePath) {
 }
 
 export function createSupabaseStorageService({ config, logger = null, fetchImpl = null }) {
-  const supabaseUrl = String(config?.supabaseUrl || '').trim().replace(/\/+$/, '');
+  const supabaseUrl = normalizeSupabaseOrigin(config?.supabaseUrl);
   const supabaseSecretKey = String(config?.supabaseSecretKey || '').trim();
   const isProduction = Boolean(config?.isProduction);
   const localBucketRoot = path.join(config?.uploadDir || path.resolve(process.cwd(), 'data', 'uploads'), '_local_buckets');

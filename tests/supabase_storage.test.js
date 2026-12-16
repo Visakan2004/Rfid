@@ -222,6 +222,34 @@ test('Supabase Storage private buckets (product-images, datasets, reports, backu
   }
 });
 
+test('Supabase Storage normalizes SUPABASE_URL origin and encodes object path segments cleanly', async () => {
+  const requestedUrls = [];
+  const storage = createSupabaseStorageService({
+    config: {
+      isProduction: true,
+      supabaseUrl: 'https://example-project.supabase.co/rest/v1/',
+      supabaseSecretKey: 'sb_secret_test_key_1234567890',
+      uploadDir: os.tmpdir(),
+    },
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      return new Response(JSON.stringify({ Key: 'ok' }), { status: 200 });
+    },
+  });
+
+  await storage.uploadObject({
+    bucket: 'product-images',
+    objectPath: 'products/42/summer dress #1.png',
+    buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    contentType: 'image/png',
+  });
+
+  assert.equal(
+    requestedUrls[0],
+    'https://example-project.supabase.co/storage/v1/object/product-images/products/42/summer%20dress%20%231.png'
+  );
+});
+
 test('Supabase Storage refuses silent local fallback in production when unconfigured', async () => {
   const prodStorage = createSupabaseStorageService({
     config: {
