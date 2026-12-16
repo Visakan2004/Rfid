@@ -38,6 +38,20 @@ export function createErrorHandler(logger, isProduction = false) {
       });
     }
 
+    if (err?.code === '23505') {
+      return res.status(409).json({
+        error: 'CONFLICT',
+        message: 'A record with the same unique value already exists.',
+      });
+    }
+
+    if (err?.code === '23503') {
+      return res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'Referenced record does not exist or cannot be removed while in use.',
+      });
+    }
+
     logger?.error('Unhandled API error', {
       method: req.method,
       path: req.originalUrl,

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
-import { withTransaction } from '../db/connection.js';
+import { ensureAsyncDb } from '../db/connection.js';
 import { recordAudit } from './auditService.js';
 
 function cellScalar(rawVal) {
@@ -86,13 +86,17 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
     variantsByProductId.get(pid).push(v);
   }
 
-  const result = withTransaction(db, () => {
-    const store = db.prepare('SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1').get();
+  const adb = ensureAsyncDb(db);
+  const nowIso = new Date().toISOString();
+
+  const result = await adb.transaction(async (tx) => {
+    const retId = tx.dialect === 'postgres' ? ' RETURNING id' : '';
+    const store = await tx.get('SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1');
     if (!store) {
       throw new Error('No active store found in database.');
     }
 
-    const zoneRows = db.prepare('SELECT id, code, name FROM store_zones WHERE store_id = ? AND deleted_at IS NULL').all(store.id);
+    const zoneRows = await tx.all('SELECT id, code, name FROM store_zones WHERE store_id = ? AND deleted_at IS NULL', [store.id]);
     const zoneByCode = Object.fromEntries(zoneRows.map((z) => [String(z.code).toUpperCase(), z.id]));
     const deptZoneCode = {
       men: 'Z01',
@@ -113,39 +117,44 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
 
     const batchCode = `SH-PH-A-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const totalRows = productSheet.rows.length + variantSheet.rows.length + epcSheet.rows.length;
-    const batchInfo = db.prepare(`
+    const batchInfo = await tx.run(
+      `
       INSERT INTO dataset_imports (
         batch_code, dataset_key, worksheet_name, file_name, file_format, file_size_bytes,
         import_mode, status, total_rows, inserted_rows, updated_rows, rejected_rows,
         imported_by, imported_by_email
-      ) VALUES (?, 'stylehub_master_catalogue', ?, ?, 'xlsx', ?, 'upsert', 'committed', ?, 0, 0, 0, ?, ?)
-    `).run(
-      batchCode,
-      `${productSheet.sheetName},${variantSheet.sheetName},${epcSheet.sheetName}`,
-      path.basename(resolvedPath),
-      stat.size,
-      totalRows,
-      user?.id ?? null,
-      user?.email ?? 'cli-importer'
+      ) VALUES (?, 'stylehub_master_catalogue', ?, ?, 'xlsx', ?, 'upsert', 'committed', ?, 0, 0, 0, ?, ?)${retId}
+    `,
+      [
+        batchCode,
+        `${productSheet.sheetName},${variantSheet.sheetName},${epcSheet.sheetName}`,
+        path.basename(resolvedPath),
+        stat.size,
+        totalRows,
+        user?.id ?? null,
+        user?.email ?? 'cli-importer',
+      ]
     );
     const batchId = Number(batchInfo.lastInsertRowid);
 
-    const findCategory = db.prepare('SELECT id FROM product_categories WHERE department = ? AND LOWER(name) = LOWER(?)');
-    const findCategorySlug = db.prepare('SELECT id FROM product_categories WHERE slug = ?');
-    const insertCategory = db.prepare(`
-      INSERT INTO product_categories (department, name, slug, description, sort_order, is_active)
-      VALUES (?, ?, ?, ?, 60, 1)
-    `);
-
-    const ensureCategory = (dept, catName) => {
+    const ensureCategory = async (dept, catName) => {
       const cleanName = String(catName || 'Apparel').trim();
-      const existing = findCategory.get(dept, cleanName);
+      const existing = await tx.get('SELECT id FROM product_categories WHERE department = ? AND LOWER(name) = LOWER(?)', [
+        dept,
+        cleanName,
+      ]);
       if (existing) return existing.id;
       let slug = `${dept}-${slugify(cleanName)}`;
-      if (findCategorySlug.get(slug)) {
+      if (await tx.get('SELECT id FROM product_categories WHERE slug = ?', [slug])) {
         slug = `${slug}-${crypto.randomBytes(2).toString('hex')}`;
       }
-      const info = insertCategory.run(dept, cleanName, slug, `${cleanName} (${dept}) imported from StyleHub Master Catalogue`);
+      const info = await tx.run(
+        `
+        INSERT INTO product_categories (department, name, slug, description, sort_order, is_active)
+        VALUES (?, ?, ?, ?, 60, 1)${retId}
+      `,
+        [dept, cleanName, slug, `${cleanName} (${dept}) imported from StyleHub Master Catalogue`]
+      );
       return Number(info.lastInsertRowid);
     };
 
@@ -165,17 +174,16 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
     const productIdMap = new Map();
 
     // 1. Import Product_Master (125 parent products)
-    const findProduct = db.prepare('SELECT id, is_baseline FROM products WHERE product_code = ? OR sku = ? LIMIT 1');
-    const insertProduct = db.prepare(`
+    const insertProductSql = `
       INSERT INTO products (
         product_code, sku, name, category_id, store_id, default_zone_id,
         unit_price, price_inr, mrp_inr, selling_price_inr, currency, description,
         department, age_group, subcategory, brand, region, market, material, fabric,
         pattern, season_tag, available_sizes, size, color, occasion, stock_status,
         style, garment_type, is_active, is_baseline, source_dataset, data_source, import_batch_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, 'StyleHub', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'stylehub_master', 'imported', ?)
-    `);
-    const updateProduct = db.prepare(`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, 'StyleHub', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'stylehub_master', 'imported', ?)${retId}
+    `;
+    const updateProductSql = `
       UPDATE products
       SET product_code = ?, name = ?, category_id = ?, store_id = ?, default_zone_id = ?,
           unit_price = ?, price_inr = ?, mrp_inr = ?, selling_price_inr = ?, currency = 'INR',
@@ -184,15 +192,15 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
           available_sizes = ?, size = ?, color = ?, occasion = ?, stock_status = ?,
           style = ?, garment_type = ?, is_active = 1, deleted_at = NULL,
           is_baseline = 0, source_dataset = 'stylehub_master', data_source = 'imported',
-          import_batch_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          import_batch_id = ?, updated_at = ?
       WHERE id = ?
-    `);
+    `;
 
-    const upsertInventory = db.prepare(`
+    const upsertInventorySql = `
       INSERT INTO inventory_records (
         inventory_code, product_id, store_id, zone_id, quantity_on_hand, reserved_qty,
         reorder_level, stock_status, last_counted_at, data_source, import_batch_id
-      ) VALUES (?, ?, ?, ?, ?, 0, 10, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'imported', ?)
+      ) VALUES (?, ?, ?, ?, ?, 0, 10, ?, ?, 'imported', ?)
       ON CONFLICT(product_id, store_id) DO UPDATE SET
         zone_id = excluded.zone_id,
         quantity_on_hand = excluded.quantity_on_hand,
@@ -200,8 +208,8 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
         last_counted_at = excluded.last_counted_at,
         data_source = 'imported',
         import_batch_id = excluded.import_batch_id,
-        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    `);
+        updated_at = excluded.updated_at
+    `;
 
     for (const p of productSheet.rows) {
       const productCode = String(p.Product_ID || '').trim();
@@ -210,7 +218,7 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
         throw new Error(`Invalid Product_Master row: Product_ID="${p.Product_ID}", Department="${p.Department}"`);
       }
       const catName = String(p.Category || 'Apparel').trim();
-      const categoryId = ensureCategory(dept, catName);
+      const categoryId = await ensureCategory(dept, catName);
       const zoneId = resolveZoneId('Sales Floor', dept);
       const mrp = Number(p.MRP_INR || 0);
       const selling = Number(p.Selling_Price_INR || mrp || 0);
@@ -231,55 +239,57 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
       const primaryColor = uniqColors[0] || '';
       const desc = `${style} (${fabric}${pattern ? `, ${pattern}` : ''}) — ${seasonTag}`;
 
-      const existing = findProduct.get(productCode, productCode);
+      const existing = await tx.get('SELECT id, is_baseline FROM products WHERE product_code = ? OR sku = ? LIMIT 1', [
+        productCode,
+        productCode,
+      ]);
       if (existing?.is_baseline === 1) {
         throw new Error(`Identifier collision with 500-garment simulation baseline for Product_ID "${productCode}"`);
       }
 
       let dbProductId;
       if (existing) {
-        updateProduct.run(
+        await tx.run(updateProductSql, [
           productCode, String(p.Product_Name || style).trim(), categoryId, store.id, zoneId,
           selling, selling, mrp, selling, desc,
           dept, ageGroup, catName, market, market, fabric, fabric, pattern, seasonTag,
           availableSizes, primarySize, primaryColor, seasonTag, stockStatus, style, catName,
-          batchId, existing.id
-        );
+          batchId, nowIso, existing.id,
+        ]);
         dbProductId = existing.id;
         stats.productsUpdated += 1;
       } else {
-        const info = insertProduct.run(
+        const info = await tx.run(insertProductSql, [
           productCode, productCode, String(p.Product_Name || style).trim(), categoryId, store.id, zoneId,
           selling, selling, mrp, selling, desc,
           dept, ageGroup, catName, market, market, fabric, fabric, pattern, seasonTag,
           availableSizes, primarySize, primaryColor, seasonTag, stockStatus, style, catName,
-          batchId
-        );
+          batchId,
+        ]);
         dbProductId = Number(info.lastInsertRowid);
         stats.productsInserted += 1;
       }
 
       productIdMap.set(productCode, { id: dbProductId, dept });
-      upsertInventory.run(`INV-${productCode}`, dbProductId, store.id, zoneId, totalStock, stockStatus, batchId);
+      await tx.run(upsertInventorySql, [`INV-${productCode}`, dbProductId, store.id, zoneId, totalStock, stockStatus, nowIso, batchId]);
       stats.inventoryUpserted += 1;
     }
 
     // 2. Import Variant_Master (1,125 variants)
-    const findVariant = db.prepare('SELECT id FROM product_variants WHERE variant_id = ? OR sku = ? LIMIT 1');
-    const insertVariant = db.prepare(`
+    const insertVariantSql = `
       INSERT INTO product_variants (
         variant_id, product_id, sku, color, size, fabric, pattern,
         mrp_inr, selling_price_inr, store_stock_qty, variant_status, store_id, data_source, import_batch_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', ?)
-    `);
-    const updateVariant = db.prepare(`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', ?)${retId}
+    `;
+    const updateVariantSql = `
       UPDATE product_variants
       SET variant_id = ?, product_id = ?, sku = ?, color = ?, size = ?, fabric = ?, pattern = ?,
           mrp_inr = ?, selling_price_inr = ?, store_stock_qty = ?, variant_status = ?,
           store_id = ?, data_source = 'imported', import_batch_id = ?,
-          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          updated_at = ?
       WHERE id = ?
-    `);
+    `;
 
     const variantMap = new Map();
     const variantBySku = new Map();
@@ -301,20 +311,23 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
       const stockQty = Number.parseInt(v.Store_Stock_Qty, 10) || 0;
       const vStatus = String(v.Variant_Status || 'Active').trim();
 
-      const existing = findVariant.get(variantCode, sku);
+      const existing = await tx.get('SELECT id FROM product_variants WHERE variant_id = ? OR sku = ? LIMIT 1', [
+        variantCode,
+        sku,
+      ]);
       let dbVariantId;
       if (existing) {
-        updateVariant.run(
+        await tx.run(updateVariantSql, [
           variantCode, parent.id, sku, color, size, fabric, pattern,
-          mrp, selling, stockQty, vStatus, store.id, batchId, existing.id
-        );
+          mrp, selling, stockQty, vStatus, store.id, batchId, nowIso, existing.id,
+        ]);
         dbVariantId = existing.id;
         stats.variantsUpdated += 1;
       } else {
-        const info = insertVariant.run(
+        const info = await tx.run(insertVariantSql, [
           variantCode, parent.id, sku, color, size, fabric, pattern,
-          mrp, selling, stockQty, vStatus, store.id, batchId
-        );
+          mrp, selling, stockQty, vStatus, store.id, batchId,
+        ]);
         dbVariantId = Number(info.lastInsertRowid);
         stats.variantsInserted += 1;
       }
@@ -325,21 +338,20 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
     }
 
     // 3. Import EPC_Inventory (2,250 RFID EPC mappings)
-    const findTag = db.prepare('SELECT id, data_source FROM rfid_tags WHERE epc = ? LIMIT 1');
-    const insertTag = db.prepare(`
+    const insertTagSql = `
       INSERT INTO rfid_tags (
         epc, product_id, variant_id, variant_code, sku, store_id, zone_id,
         size, color, status, tag_type, notes, data_source, import_batch_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'assigned', ?, ?, 'imported', ?)
-    `);
-    const updateTag = db.prepare(`
+    `;
+    const updateTagSql = `
       UPDATE rfid_tags
       SET product_id = ?, variant_id = ?, variant_code = ?, sku = ?, store_id = ?, zone_id = ?,
           size = ?, color = ?, status = 'assigned', tag_type = ?, notes = ?,
           data_source = 'imported', import_batch_id = ?,
-          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          updated_at = ?
       WHERE id = ?
-    `);
+    `;
 
     for (const e of epcSheet.rows) {
       const epc = String(e.RFID_EPC || '').trim().toUpperCase();
@@ -354,31 +366,35 @@ export async function importStyleHubMasterCatalogue(db, filePath, { user = null,
       const tagType = String(e.Tag_Type || 'SIMULATED_TAG').trim();
       const notes = String(e.EPC_Status || '').trim();
 
-      const existing = findTag.get(epc);
+      const existing = await tx.get('SELECT id, data_source FROM rfid_tags WHERE epc = ? LIMIT 1', [epc]);
       if (existing?.data_source === 'simulated') {
         throw new Error(`EPC collision with simulation baseline tag "${epc}"`);
       }
 
       if (existing) {
-        updateTag.run(
+        await tx.run(updateTagSql, [
           vMeta.productId, vMeta.id, vMeta.variantCode, vMeta.sku, store.id, zoneId,
-          vMeta.size, vMeta.color, tagType, notes, batchId, existing.id
-        );
+          vMeta.size, vMeta.color, tagType, notes, batchId, nowIso, existing.id,
+        ]);
         stats.epcsUpdated += 1;
       } else {
-        insertTag.run(
+        await tx.run(insertTagSql, [
           epc, vMeta.productId, vMeta.id, vMeta.variantCode, vMeta.sku, store.id, zoneId,
-          vMeta.size, vMeta.color, tagType, notes, batchId
-        );
+          vMeta.size, vMeta.color, tagType, notes, batchId,
+        ]);
         stats.epcsInserted += 1;
       }
     }
 
     const insertedTotal = stats.productsInserted + stats.variantsInserted + stats.epcsInserted;
     const updatedTotal = stats.productsUpdated + stats.variantsUpdated + stats.epcsUpdated;
-    db.prepare('UPDATE dataset_imports SET inserted_rows = ?, updated_rows = ? WHERE id = ?').run(insertedTotal, updatedTotal, batchId);
+    await tx.run('UPDATE dataset_imports SET inserted_rows = ?, updated_rows = ? WHERE id = ?', [
+      insertedTotal,
+      updatedTotal,
+      batchId,
+    ]);
 
-    recordAudit(db, {
+    await recordAudit(tx, {
       actorUserId: user?.id ?? null,
       actorEmail: user?.email ?? 'cli-importer',
       action: 'STYLEHUB_PHASE_A_IMPORT',

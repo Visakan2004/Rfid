@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
-import { withTransaction } from '../db/connection.js';
+import { ensureAsyncDb } from '../db/connection.js';
 import { recordAudit } from './auditService.js';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -481,6 +481,12 @@ export function suggestColumnMapping(headers, datasetKey) {
 }
 
 export function createDatasetService(db, logger = null) {
+  const adb = ensureAsyncDb(db);
+  const likeOp = adb.dialect === 'postgres' ? 'ILIKE' : 'LIKE';
+  const nowUtcExpr =
+    adb.dialect === 'postgres'
+      ? `to_char(timezone('UTC', NOW()), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+      : `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
   const previewCache = new Map();
   const PREVIEW_TTL_MS = 30 * 60 * 1000;
 
@@ -493,33 +499,33 @@ export function createDatasetService(db, logger = null) {
     }
   }
 
-  function resolveStoreId(val) {
+  async function resolveStoreId(val, txOrDb = adb) {
     if (val === undefined || val === null || val === '') return null;
     const str = String(val).trim();
     if (/^\d+$/.test(str)) {
-      const row = db.prepare('SELECT id FROM stores WHERE id = ? AND deleted_at IS NULL').get(Number(str));
+      const row = await txOrDb.get('SELECT id FROM stores WHERE id = ? AND deleted_at IS NULL', [Number(str)]);
       return row ? row.id : null;
     }
-    const row = db.prepare('SELECT id FROM stores WHERE LOWER(code) = LOWER(?) OR LOWER(name) = LOWER(?) AND deleted_at IS NULL').get(str, str);
+    const row = await txOrDb.get('SELECT id FROM stores WHERE (LOWER(code) = LOWER(?) OR LOWER(name) = LOWER(?)) AND deleted_at IS NULL', [str, str]);
     return row ? row.id : null;
   }
 
-  function resolveZoneId(storeId, zoneVal) {
+  async function resolveZoneId(storeId, zoneVal, txOrDb = adb) {
     if (!zoneVal) return null;
     const str = String(zoneVal).trim();
     if (/^\d+$/.test(str)) {
-      const row = db.prepare('SELECT id FROM store_zones WHERE id = ? AND deleted_at IS NULL').get(Number(str));
+      const row = await txOrDb.get('SELECT id FROM store_zones WHERE id = ? AND deleted_at IS NULL', [Number(str)]);
       return row ? row.id : null;
     }
     if (storeId) {
-      const row = db.prepare('SELECT id FROM store_zones WHERE store_id = ? AND (LOWER(code) = LOWER(?) OR LOWER(name) = LOWER(?)) AND deleted_at IS NULL').get(storeId, str, str);
+      const row = await txOrDb.get('SELECT id FROM store_zones WHERE store_id = ? AND (LOWER(code) = LOWER(?) OR LOWER(name) = LOWER(?)) AND deleted_at IS NULL', [storeId, str, str]);
       if (row) return row.id;
     }
-    const fallback = db.prepare('SELECT id FROM store_zones WHERE LOWER(code) = LOWER(?) AND deleted_at IS NULL LIMIT 1').get(str);
+    const fallback = await txOrDb.get('SELECT id FROM store_zones WHERE LOWER(code) = LOWER(?) AND deleted_at IS NULL LIMIT 1', [str]);
     return fallback ? fallback.id : null;
   }
 
-  function validateWorksheetRows({ datasetKey, headers, rawRows, customMapping = null, importMode = 'insert_only' }) {
+  async function validateWorksheetRows({ datasetKey, headers, rawRows, customMapping = null, importMode = 'insert_only' }) {
     const dataset = DATASET_MAP[datasetKey];
     if (!dataset) throw new Error(`Unknown dataset: ${datasetKey}`);
     const fields = DATASET_FIELDS[datasetKey];
@@ -533,10 +539,10 @@ export function createDatasetService(db, logger = null) {
     let willOverwriteCount = 0;
 
     // Preload lookup sets for fast validation
-    const existingSkus = new Set(db.prepare('SELECT LOWER(sku) AS k FROM products WHERE deleted_at IS NULL').all().map((r) => r.k));
-    const existingEpcs = new Set(db.prepare('SELECT LOWER(epc) AS k FROM rfid_tags').all().map((r) => r.k));
-    const existingTxRefs = new Set(db.prepare('SELECT LOWER(transaction_ref) AS k FROM pos_transactions').all().map((r) => r.k));
-    const existingReaders = new Set(db.prepare('SELECT LOWER(reader_code) AS k FROM rfid_readers WHERE deleted_at IS NULL').all().map((r) => r.k));
+    const existingSkus = new Set((await adb.all('SELECT LOWER(sku) AS k FROM products WHERE deleted_at IS NULL')).map((r) => r.k));
+    const existingEpcs = new Set((await adb.all('SELECT LOWER(epc) AS k FROM rfid_tags')).map((r) => r.k));
+    const existingTxRefs = new Set((await adb.all('SELECT LOWER(transaction_ref) AS k FROM pos_transactions')).map((r) => r.k));
+    const existingReaders = new Set((await adb.all('SELECT LOWER(reader_code) AS k FROM rfid_readers WHERE deleted_at IS NULL')).map((r) => r.k));
 
     for (let idx = 0; idx < rawRows.length; idx += 1) {
       const rowObj = rawRows[idx];
@@ -602,7 +608,7 @@ export function createDatasetService(db, logger = null) {
             record[field.key] = dt.toISOString();
           }
         } else if (field.type === 'store') {
-          const resolved = resolveStoreId(strVal);
+          const resolved = await resolveStoreId(strVal);
           if (!resolved) {
             errors.push(`Store not found for ${field.label}: "${strVal}"`);
           } else {
@@ -788,21 +794,22 @@ export function createDatasetService(db, logger = null) {
       }
     }
 
-    const worksheets = parsedSheets.map((sheet) => {
+    const worksheets = [];
+    for (const sheet of parsedSheets) {
       const customMap = columnMappings?.[sheet.worksheetName] || columnMappings?.[sheet.targetDatasetKey] || null;
-      const validated = validateWorksheetRows({
+      const validated = await validateWorksheetRows({
         datasetKey: sheet.targetDatasetKey,
         headers: sheet.headers,
         rawRows: sheet.rawRows,
         customMapping: customMap,
         importMode,
       });
-      return {
+      worksheets.push({
         worksheetName: sheet.worksheetName,
         ...validated,
         previewRows: validated.validRecords.slice(0, 50),
-      };
-    });
+      });
+    }
 
     const previewId = crypto.randomUUID();
     previewCache.set(previewId, {
@@ -828,29 +835,30 @@ export function createDatasetService(db, logger = null) {
     };
   }
 
-  function revalidatePreview({ previewId, sheetMappings, columnMappings, importMode }) {
+  async function revalidatePreview({ previewId, sheetMappings, columnMappings, importMode }) {
     const cached = previewCache.get(previewId);
     if (!cached) {
       throw new Error('Import preview session expired or not found. Please re-upload the file.');
     }
     const mode = importMode || cached.importMode;
-    const worksheets = cached.parsedSheets.map((sheet) => {
+    const worksheets = [];
+    for (const sheet of cached.parsedSheets) {
       const targetKey = (sheetMappings && sheetMappings[sheet.worksheetName]) || sheet.targetDatasetKey;
       sheet.targetDatasetKey = targetKey;
       const customMap = columnMappings?.[sheet.worksheetName] || columnMappings?.[targetKey] || null;
-      const validated = validateWorksheetRows({
+      const validated = await validateWorksheetRows({
         datasetKey: targetKey,
         headers: sheet.headers,
         rawRows: sheet.rawRows,
         customMapping: customMap,
         importMode: mode,
       });
-      return {
+      worksheets.push({
         worksheetName: sheet.worksheetName,
         ...validated,
         previewRows: validated.validRecords.slice(0, 50),
-      };
-    });
+      });
+    }
 
     cached.importMode = mode;
     cached.worksheets = worksheets;
@@ -868,25 +876,24 @@ export function createDatasetService(db, logger = null) {
     };
   }
 
-  function ensureCategory(department, categoryName) {
+  async function ensureCategory(department, categoryName, txOrDb = adb) {
     const cleanName = String(categoryName || 'General').trim() || 'General';
-    const existing = db
-      .prepare('SELECT id FROM product_categories WHERE department = ? AND LOWER(name) = LOWER(?)')
-      .get(department, cleanName);
+    const existing = await txOrDb.get('SELECT id FROM product_categories WHERE department = ? AND LOWER(name) = LOWER(?)', [department, cleanName]);
     if (existing) return existing.id;
     const baseSlug = `${department}-${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'cat'}`;
     let slug = baseSlug;
     let suffix = 1;
-    while (db.prepare('SELECT 1 FROM product_categories WHERE slug = ?').get(slug)) {
+    while (await txOrDb.get('SELECT 1 FROM product_categories WHERE slug = ?', [slug])) {
       slug = `${baseSlug}-${suffix++}`;
     }
-    const info = db
-      .prepare('INSERT INTO product_categories (department, name, slug, description, sort_order) VALUES (?, ?, ?, ?, 100)')
-      .run(department, cleanName, slug, `${cleanName} in ${department} collection`);
-    return Number(info.lastInsertRowid);
+    const row = await txOrDb.get(
+      'INSERT INTO product_categories (department, name, slug, description, sort_order) VALUES (?, ?, ?, ?, 100) RETURNING id',
+      [department, cleanName, slug, `${cleanName} in ${department} collection`]
+    );
+    return Number(row.id);
   }
 
-  function confirmImport({ previewId, selectedWorksheets = null, overwriteConfirmed = false, user, ipAddress = null, simulateFailure = false }) {
+  async function confirmImport({ previewId, selectedWorksheets = null, overwriteConfirmed = false, user, ipAddress = null, simulateFailure = false }) {
     const cached = previewCache.get(previewId);
     if (!cached) {
       throw new Error('Import preview session expired or not found. Please re-upload the file.');
@@ -910,48 +917,47 @@ export function createDatasetService(db, logger = null) {
 
     const committedBatches = [];
 
-    withTransaction(db, () => {
+    await adb.transaction(async (tx) => {
       for (const sheet of targets) {
         if (sheet.validRecords.length === 0) continue;
 
         const batchCode = `IMP-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-        const batchInfo = db
-          .prepare(`
-            INSERT INTO dataset_imports (
-              batch_code, dataset_key, worksheet_name, file_name, file_format, file_size_bytes,
-              import_mode, status, total_rows, inserted_rows, updated_rows, rejected_rows,
-              errors_json, column_mapping_json, imported_by, imported_by_email
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', ?, 0, 0, ?, ?, ?, ?, ?)
-          `)
-          .run(
-            batchCode,
-            sheet.datasetKey,
-            sheet.worksheetName,
-            cached.fileName,
-            cached.fileFormat,
-            cached.fileSizeBytes,
-            cached.importMode,
-            sheet.totalRows,
-            sheet.rejectedRowsCount,
-            JSON.stringify(sheet.rejectedRows.slice(0, 200)),
-            JSON.stringify(sheet.mapping),
-            user?.id || null,
-            user?.email || null
-          );
-        const batchId = Number(batchInfo.lastInsertRowid);
+        const batchRow = await tx.get(`
+          INSERT INTO dataset_imports (
+            batch_code, dataset_key, worksheet_name, file_name, file_format, file_size_bytes,
+            import_mode, status, total_rows, inserted_rows, updated_rows, rejected_rows,
+            errors_json, column_mapping_json, imported_by, imported_by_email
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', ?, 0, 0, ?, ?, ?, ?, ?)
+          RETURNING id
+        `, [
+          batchCode,
+          sheet.datasetKey,
+          sheet.worksheetName,
+          cached.fileName,
+          cached.fileFormat,
+          cached.fileSizeBytes,
+          cached.importMode,
+          sheet.totalRows,
+          sheet.rejectedRowsCount,
+          JSON.stringify(sheet.rejectedRows.slice(0, 200)),
+          JSON.stringify(sheet.mapping),
+          user?.id || null,
+          user?.email || null
+        ]);
+        const batchId = Number(batchRow.id);
         let inserted = 0;
         let updated = 0;
 
         for (const row of sheet.validRecords) {
           if (DATASET_MAP[sheet.datasetKey].table === 'products') {
-            const catId = ensureCategory(row.department, row.category);
-            const existing = db.prepare('SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL').get(row.sku);
+            const catId = await ensureCategory(row.department, row.category, tx);
+            const existing = await tx.get('SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL', [row.sku]);
             const priceInr = Number(row.price_inr ?? 0);
             const fabric = row.fabric || '';
             const stockStatus = row.stock_status || 'in_stock';
 
             if (existing) {
-              db.prepare(`
+              await tx.run(`
                 UPDATE products
                 SET product_code = COALESCE(?, product_code),
                     name = ?,
@@ -977,9 +983,9 @@ export function createDatasetService(db, logger = null) {
                     source_dataset = 'imported',
                     data_source = 'imported',
                     import_batch_id = ?,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    updated_at = ${nowUtcExpr}
                 WHERE id = ?
-              `).run(
+              `, [
                 row.product_code,
                 row.name,
                 catId,
@@ -1002,17 +1008,17 @@ export function createDatasetService(db, logger = null) {
                 row.subcategory || row.category,
                 batchId,
                 existing.id
-              );
+              ]);
               updated += 1;
             } else {
-              db.prepare(`
+              await tx.run(`
                 INSERT INTO products (
                   product_code, sku, name, category_id, store_id, unit_price, price_inr, currency,
                   image_url, department, age_group, subcategory, brand, region, material, fabric,
                   available_sizes, size, color, style, occasion, stock_status, garment_type,
                   is_baseline, source_dataset, data_source, import_batch_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'imported', 'imported', ?)
-              `).run(
+              `, [
                 row.product_code || `PRD-${Date.now().toString().slice(-5)}`,
                 row.sku,
                 row.name,
@@ -1036,30 +1042,30 @@ export function createDatasetService(db, logger = null) {
                 stockStatus,
                 row.subcategory || row.category,
                 batchId
-              );
+              ]);
               inserted += 1;
             }
           } else if (sheet.datasetKey === 'rfid_tag_mapping') {
-            const prod = db.prepare('SELECT id, store_id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL').get(row.sku);
+            const prod = await tx.get('SELECT id, store_id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL', [row.sku]);
             const storeId = row.store_id || prod?.store_id || 1;
-            const zoneId = resolveZoneId(storeId, row.zone_code);
-            const existing = db.prepare('SELECT id FROM rfid_tags WHERE LOWER(epc) = LOWER(?)').get(row.epc);
+            const zoneId = await resolveZoneId(storeId, row.zone_code, tx);
+            const existing = await tx.get('SELECT id FROM rfid_tags WHERE LOWER(epc) = LOWER(?)', [row.epc]);
             if (existing) {
-              db.prepare(`
+              await tx.run(`
                 UPDATE rfid_tags
                 SET product_id = ?, store_id = ?, zone_id = ?, garment_unit_code = COALESCE(?, garment_unit_code),
                     size = COALESCE(?, size), color = COALESCE(?, color), status = COALESCE(?, status),
                     notes = COALESCE(?, notes), data_source = 'imported', import_batch_id = ?,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    updated_at = ${nowUtcExpr}
                 WHERE id = ?
-              `).run(prod.id, storeId, zoneId, row.garment_unit_code, row.size, row.color, row.status, row.notes, batchId, existing.id);
+              `, [prod.id, storeId, zoneId, row.garment_unit_code, row.size, row.color, row.status, row.notes, batchId, existing.id]);
               updated += 1;
             } else {
-              db.prepare(`
+              await tx.run(`
                 INSERT INTO rfid_tags (
                   epc, product_id, store_id, zone_id, garment_unit_code, size, color, status, notes, data_source, import_batch_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', ?)
-              `).run(
+              `, [
                 row.epc,
                 prod.id,
                 storeId,
@@ -1070,33 +1076,33 @@ export function createDatasetService(db, logger = null) {
                 row.status || 'assigned',
                 row.notes || '',
                 batchId
-              );
+              ]);
               inserted += 1;
             }
           } else if (sheet.datasetKey === 'inventory') {
-            const prod = db.prepare('SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL').get(row.sku);
-            const zoneId = resolveZoneId(row.store_id, row.zone_code);
-            const existing = db.prepare('SELECT id FROM inventory_records WHERE product_id = ? AND store_id = ?').get(prod.id, row.store_id);
+            const prod = await tx.get('SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL', [row.sku]);
+            const zoneId = await resolveZoneId(row.store_id, row.zone_code, tx);
+            const existing = await tx.get('SELECT id FROM inventory_records WHERE product_id = ? AND store_id = ?', [prod.id, row.store_id]);
             const qty = row.quantity_on_hand ?? 0;
             const reorder = row.reorder_level ?? 5;
             const status = row.stock_status || (qty === 0 ? 'out_of_stock' : qty <= reorder ? 'low_stock' : 'in_stock');
 
             if (existing) {
-              db.prepare(`
+              await tx.run(`
                 UPDATE inventory_records
                 SET zone_id = COALESCE(?, zone_id), quantity_on_hand = ?, reserved_qty = COALESCE(?, reserved_qty),
                     reorder_level = ?, stock_status = ?, last_counted_at = COALESCE(?, last_counted_at),
-                    data_source = 'imported', import_batch_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    data_source = 'imported', import_batch_id = ?, updated_at = ${nowUtcExpr}
                 WHERE id = ?
-              `).run(zoneId, qty, row.reserved_qty, reorder, status, row.last_counted_at, batchId, existing.id);
+              `, [zoneId, qty, row.reserved_qty, reorder, status, row.last_counted_at, batchId, existing.id]);
               updated += 1;
             } else {
-              db.prepare(`
+              await tx.run(`
                 INSERT INTO inventory_records (
                   inventory_code, product_id, store_id, zone_id, quantity_on_hand, reserved_qty,
                   reorder_level, stock_status, last_counted_at, data_source, import_batch_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', ?)
-              `).run(
+              `, [
                 row.inventory_code || `INV-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
                 prod.id,
                 row.store_id,
@@ -1107,22 +1113,22 @@ export function createDatasetService(db, logger = null) {
                 status,
                 row.last_counted_at || new Date().toISOString(),
                 batchId
-              );
+              ]);
               inserted += 1;
             }
           } else if (sheet.datasetKey === 'rfid_events') {
-            const reader = db.prepare('SELECT id, store_id, store_zone_id FROM rfid_readers WHERE LOWER(reader_code) = LOWER(?) AND deleted_at IS NULL').get(row.reader_code);
-            const tag = db.prepare('SELECT id, product_id FROM rfid_tags WHERE LOWER(epc) = LOWER(?)').get(row.tag_epc);
+            const reader = await tx.get('SELECT id, store_id, store_zone_id FROM rfid_readers WHERE LOWER(reader_code) = LOWER(?) AND deleted_at IS NULL', [row.reader_code]);
+            const tag = await tx.get('SELECT id, product_id FROM rfid_tags WHERE LOWER(epc) = LOWER(?)', [row.tag_epc]);
             const storeId = row.store_id || reader?.store_id || 1;
-            const zoneId = resolveZoneId(storeId, row.zone_code) || reader?.store_zone_id || null;
+            const zoneId = (await resolveZoneId(storeId, row.zone_code, tx)) || reader?.store_zone_id || null;
             const uid = row.event_uid || `IMP-${crypto.randomUUID().slice(0, 12)}`;
-            db.prepare(`
+            await tx.run(`
               INSERT INTO rfid_events (
                 event_uid, rfid_tag_id, tag_epc, rfid_reader_id, reader_code, store_id, store_zone_id,
                 product_id, rssi, antenna_port, event_timestamp, status, is_simulated, source_type,
                 event_type, pipeline, is_baseline, data_source_label, data_source, import_batch_id
               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'csv', ?, 'physical', 0, 'IMPORTED', 'imported', ?)
-            `).run(
+            `, [
               uid,
               tag?.id || null,
               row.tag_epc,
@@ -1137,21 +1143,21 @@ export function createDatasetService(db, logger = null) {
               tag ? 'processed' : 'unmapped_tag',
               row.event_type || 'detection',
               batchId
-            );
+            ]);
             inserted += 1;
           } else if (sheet.datasetKey === 'sales_transactions') {
-            const prod = db.prepare('SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL').get(row.sku);
-            const tag = row.tag_epc ? db.prepare('SELECT id FROM rfid_tags WHERE LOWER(epc) = LOWER(?)').get(row.tag_epc) : null;
-            const existing = db.prepare('SELECT id FROM pos_transactions WHERE LOWER(transaction_ref) = LOWER(?)').get(row.transaction_ref);
+            const prod = await tx.get('SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND deleted_at IS NULL', [row.sku]);
+            const tag = row.tag_epc ? await tx.get('SELECT id FROM rfid_tags WHERE LOWER(epc) = LOWER(?)', [row.tag_epc]) : null;
+            const existing = await tx.get('SELECT id FROM pos_transactions WHERE LOWER(transaction_ref) = LOWER(?)', [row.transaction_ref]);
             if (existing) {
-              db.prepare(`
+              await tx.run(`
                 UPDATE pos_transactions
                 SET store_id = ?, product_id = ?, rfid_tag_id = COALESCE(?, rfid_tag_id),
                     quantity = ?, amount = ?, currency = COALESCE(?, currency),
                     payment_method = COALESCE(?, payment_method), purchased_at = ?,
                     is_simulated = 0, pipeline = 'physical', data_source = 'imported', import_batch_id = ?
                 WHERE id = ?
-              `).run(
+              `, [
                 row.store_id,
                 prod.id,
                 tag?.id || null,
@@ -1162,15 +1168,15 @@ export function createDatasetService(db, logger = null) {
                 row.purchased_at,
                 batchId,
                 existing.id
-              );
+              ]);
               updated += 1;
             } else {
-              db.prepare(`
+              await tx.run(`
                 INSERT INTO pos_transactions (
                   transaction_ref, store_id, product_id, rfid_tag_id, quantity, amount,
                   currency, payment_method, purchased_at, is_simulated, pipeline, is_baseline, data_source, import_batch_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'physical', 0, 'imported', ?)
-              `).run(
+              `, [
                 row.transaction_ref,
                 row.store_id,
                 prod.id,
@@ -1181,26 +1187,26 @@ export function createDatasetService(db, logger = null) {
                 row.payment_method || 'card',
                 row.purchased_at,
                 batchId
-              );
+              ]);
               inserted += 1;
             }
           } else if (sheet.datasetKey === 'store_zones') {
-            const existing = db.prepare('SELECT id FROM store_zones WHERE store_id = ? AND LOWER(code) = LOWER(?) AND deleted_at IS NULL').get(row.store_id, row.code);
+            const existing = await tx.get('SELECT id FROM store_zones WHERE store_id = ? AND LOWER(code) = LOWER(?) AND deleted_at IS NULL', [row.store_id, row.code]);
             if (existing) {
-              db.prepare(`
+              await tx.run(`
                 UPDATE store_zones
                 SET name = ?, zone_type = COALESCE(?, zone_type), department = COALESCE(?, department),
                     floor_level = COALESCE(?, floor_level), description = COALESCE(?, description),
-                    data_source = 'imported', import_batch_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    data_source = 'imported', import_batch_id = ?, updated_at = ${nowUtcExpr}
                 WHERE id = ?
-              `).run(row.name, row.zone_type, row.department, row.floor_level, row.description, batchId, existing.id);
+              `, [row.name, row.zone_type, row.department, row.floor_level, row.description, batchId, existing.id]);
               updated += 1;
             } else {
-              db.prepare(`
+              await tx.run(`
                 INSERT INTO store_zones (
                   store_id, code, name, zone_type, department, floor_level, description, data_source, import_batch_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'imported', ?)
-              `).run(
+              `, [
                 row.store_id,
                 row.code,
                 row.name,
@@ -1209,7 +1215,7 @@ export function createDatasetService(db, logger = null) {
                 row.floor_level || 1,
                 row.description || '',
                 batchId
-              );
+              ]);
               inserted += 1;
             }
           }
@@ -1219,11 +1225,11 @@ export function createDatasetService(db, logger = null) {
           throw new Error('Simulated transaction failure for rollback verification');
         }
 
-        db.prepare('UPDATE dataset_imports SET inserted_rows = ?, updated_rows = ? WHERE id = ?').run(inserted, updated, batchId);
+        await tx.run('UPDATE dataset_imports SET inserted_rows = ?, updated_rows = ? WHERE id = ?', [inserted, updated, batchId]);
         committedBatches.push({ batchId, batchCode, datasetKey: sheet.datasetKey, inserted, updated });
       }
 
-      recordAudit(db, {
+      await recordAudit(tx, {
         actorUserId: user?.id,
         actorEmail: user?.email,
         action: 'DATASET_IMPORT_COMMITTED',
@@ -1239,8 +1245,8 @@ export function createDatasetService(db, logger = null) {
     return { batches: committedBatches };
   }
 
-  function rollbackImport(batchId, { user, ipAddress = null }) {
-    const batch = db.prepare('SELECT * FROM dataset_imports WHERE id = ?').get(batchId);
+  async function rollbackImport(batchId, { user, ipAddress = null }) {
+    const batch = await adb.get('SELECT * FROM dataset_imports WHERE id = ?', [batchId]);
     if (!batch) {
       throw new Error('Import batch not found.');
     }
@@ -1254,19 +1260,19 @@ export function createDatasetService(db, logger = null) {
     }
 
     let deletedCount = 0;
-    withTransaction(db, () => {
-      const info = db.prepare(`DELETE FROM ${dataset.table} WHERE import_batch_id = ?`).run(batchId);
+    await adb.transaction(async (tx) => {
+      const info = await tx.run(`DELETE FROM ${dataset.table} WHERE import_batch_id = ?`, [batchId]);
       deletedCount = Number(info.changes || 0);
 
-      db.prepare(`
+      await tx.run(`
         UPDATE dataset_imports
         SET status = 'rolled_back',
-            rolled_back_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            rolled_back_at = ${nowUtcExpr},
             rolled_back_by = ?
         WHERE id = ?
-      `).run(user?.id || null, batchId);
+      `, [user?.id || null, batchId]);
 
-      recordAudit(db, {
+      await recordAudit(tx, {
         actorUserId: user?.id,
         actorEmail: user?.email,
         action: 'DATASET_IMPORT_ROLLED_BACK',
@@ -1280,22 +1286,20 @@ export function createDatasetService(db, logger = null) {
     return { batchId, batchCode: batch.batch_code, deletedCount, status: 'rolled_back' };
   }
 
-  function getDatasetSummaries() {
-    const prodCounts = db
-      .prepare(`
-        SELECT department, COUNT(*) AS cnt
-        FROM products
-        WHERE deleted_at IS NULL
-        GROUP BY department
-      `)
-      .all();
+  async function getDatasetSummaries() {
+    const prodCounts = await adb.all(`
+      SELECT department, COUNT(*) AS cnt
+      FROM products
+      WHERE deleted_at IS NULL
+      GROUP BY department
+    `);
     const prodMap = Object.fromEntries(prodCounts.map((r) => [r.department, Number(r.cnt)]));
 
-    const tagCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM rfid_tags').get().cnt || 0);
-    const invCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM inventory_records').get().cnt || 0);
-    const evtCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM rfid_events').get().cnt || 0);
-    const salesCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM pos_transactions').get().cnt || 0);
-    const zoneCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM store_zones WHERE deleted_at IS NULL').get().cnt || 0);
+    const tagCount = Number((await adb.get('SELECT COUNT(*) AS cnt FROM rfid_tags'))?.cnt || 0);
+    const invCount = Number((await adb.get('SELECT COUNT(*) AS cnt FROM inventory_records'))?.cnt || 0);
+    const evtCount = Number((await adb.get('SELECT COUNT(*) AS cnt FROM rfid_events'))?.cnt || 0);
+    const salesCount = Number((await adb.get('SELECT COUNT(*) AS cnt FROM pos_transactions'))?.cnt || 0);
+    const zoneCount = Number((await adb.get('SELECT COUNT(*) AS cnt FROM store_zones WHERE deleted_at IS NULL'))?.cnt || 0);
 
     const countsByKey = {
       mens_collection: prodMap.men || 0,
@@ -1310,14 +1314,12 @@ export function createDatasetService(db, logger = null) {
       store_zones: zoneCount,
     };
 
-    const lastImports = db
-      .prepare(`
-        SELECT dataset_key, MAX(created_at) AS last_imported_at
-        FROM dataset_imports
-        WHERE status = 'committed'
-        GROUP BY dataset_key
-      `)
-      .all();
+    const lastImports = await adb.all(`
+      SELECT dataset_key, MAX(created_at) AS last_imported_at
+      FROM dataset_imports
+      WHERE status = 'committed'
+      GROUP BY dataset_key
+    `);
     const lastMap = Object.fromEntries(lastImports.map((r) => [r.dataset_key, r.last_imported_at]));
 
     return DATASETS.map((d) => ({
@@ -1327,7 +1329,7 @@ export function createDatasetService(db, logger = null) {
     }));
   }
 
-  function queryDatasetRecords({
+  async function queryDatasetRecords({
     datasetKey,
     department = 'all',
     search = '',
@@ -1378,7 +1380,7 @@ export function createDatasetService(db, logger = null) {
       }
       if (search) {
         const q = `%${search}%`;
-        where.push('(p.sku LIKE ? OR p.name LIKE ? OR p.brand LIKE ? OR p.color LIKE ? OR p.product_code LIKE ?)');
+        where.push(`(p.sku ${likeOp} ? OR p.name ${likeOp} ? OR p.brand ${likeOp} ? OR p.color ${likeOp} ? OR p.product_code ${likeOp} ?)`);
         params.push(q, q, q, q, q);
       }
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -1394,13 +1396,10 @@ export function createDatasetService(db, logger = null) {
       const sortCol = allowedSort[sortBy] || 'p.id';
 
       const total = Number(
-        db
-          .prepare(`SELECT COUNT(*) AS cnt FROM products p LEFT JOIN product_categories pc ON pc.id = p.category_id ${whereSql}`)
-          .get(...params).cnt
+        (await adb.get(`SELECT COUNT(*) AS cnt FROM products p LEFT JOIN product_categories pc ON pc.id = p.category_id ${whereSql}`, params))?.cnt || 0
       );
 
-      const rows = db
-        .prepare(`
+      const rows = await adb.all(`
           SELECT
             p.id, p.product_code, p.sku, p.name, p.department, p.age_group,
             COALESCE(pc.name, p.subcategory, 'Uncategorized') AS category,
@@ -1414,8 +1413,7 @@ export function createDatasetService(db, logger = null) {
           ${whereSql}
           ORDER BY ${sortCol} ${dir}
           LIMIT ? OFFSET ?
-        `)
-        .all(...params, safePageSize, offset);
+        `, [...params, safePageSize, offset]);
 
       return { total, page: safePage, pageSize: safePageSize, rows };
     }
@@ -1435,7 +1433,7 @@ export function createDatasetService(db, logger = null) {
       }
       if (search) {
         const q = `%${search}%`;
-        where.push('(t.epc LIKE ? OR t.garment_unit_code LIKE ? OR p.sku LIKE ? OR p.name LIKE ?)');
+        where.push(`(t.epc ${likeOp} ? OR t.garment_unit_code ${likeOp} ? OR p.sku ${likeOp} ? OR p.name ${likeOp} ?)`);
         params.push(q, q, q, q);
       }
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -1443,10 +1441,9 @@ export function createDatasetService(db, logger = null) {
       const sortCol = allowedSort[sortBy] || 't.id';
 
       const total = Number(
-        db.prepare(`SELECT COUNT(*) AS cnt FROM rfid_tags t LEFT JOIN products p ON p.id = t.product_id ${whereSql}`).get(...params).cnt
+        (await adb.get(`SELECT COUNT(*) AS cnt FROM rfid_tags t LEFT JOIN products p ON p.id = t.product_id ${whereSql}`, params))?.cnt || 0
       );
-      const rows = db
-        .prepare(`
+      const rows = await adb.all(`
           SELECT
             t.id, t.epc, t.garment_unit_code, p.sku, p.name AS product_name, p.department,
             COALESCE(NULLIF(t.size, ''), p.size) AS size,
@@ -1459,8 +1456,7 @@ export function createDatasetService(db, logger = null) {
           ${whereSql}
           ORDER BY ${sortCol} ${dir}
           LIMIT ? OFFSET ?
-        `)
-        .all(...params, safePageSize, offset);
+        `, [...params, safePageSize, offset]);
 
       return { total, page: safePage, pageSize: safePageSize, rows };
     }
@@ -1484,7 +1480,7 @@ export function createDatasetService(db, logger = null) {
       }
       if (search) {
         const q = `%${search}%`;
-        where.push('(ir.inventory_code LIKE ? OR p.sku LIKE ? OR p.name LIKE ?)');
+        where.push(`(ir.inventory_code ${likeOp} ? OR p.sku ${likeOp} ? OR p.name ${likeOp} ?)`);
         params.push(q, q, q);
       }
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -1492,10 +1488,9 @@ export function createDatasetService(db, logger = null) {
       const sortCol = allowedSort[sortBy] || 'ir.id';
 
       const total = Number(
-        db.prepare(`SELECT COUNT(*) AS cnt FROM inventory_records ir JOIN products p ON p.id = ir.product_id ${whereSql}`).get(...params).cnt
+        (await adb.get(`SELECT COUNT(*) AS cnt FROM inventory_records ir JOIN products p ON p.id = ir.product_id ${whereSql}`, params))?.cnt || 0
       );
-      const rows = db
-        .prepare(`
+      const rows = await adb.all(`
           SELECT
             ir.id, ir.inventory_code, p.sku, p.name AS product_name, p.department,
             ir.store_id, s.name AS store_name, z.code AS zone_code,
@@ -1508,8 +1503,7 @@ export function createDatasetService(db, logger = null) {
           ${whereSql}
           ORDER BY ${sortCol} ${dir}
           LIMIT ? OFFSET ?
-        `)
-        .all(...params, safePageSize, offset);
+        `, [...params, safePageSize, offset]);
 
       return { total, page: safePage, pageSize: safePageSize, rows };
     }
@@ -1529,7 +1523,7 @@ export function createDatasetService(db, logger = null) {
       }
       if (search) {
         const q = `%${search}%`;
-        where.push('(e.event_uid LIKE ? OR e.tag_epc LIKE ? OR e.reader_code LIKE ? OR p.sku LIKE ?)');
+        where.push(`(e.event_uid ${likeOp} ? OR e.tag_epc ${likeOp} ? OR e.reader_code ${likeOp} ? OR p.sku ${likeOp} ?)`);
         params.push(q, q, q, q);
       }
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -1537,10 +1531,9 @@ export function createDatasetService(db, logger = null) {
       const sortCol = allowedSort[sortBy] || 'e.event_timestamp';
 
       const total = Number(
-        db.prepare(`SELECT COUNT(*) AS cnt FROM rfid_events e LEFT JOIN products p ON p.id = e.product_id ${whereSql}`).get(...params).cnt
+        (await adb.get(`SELECT COUNT(*) AS cnt FROM rfid_events e LEFT JOIN products p ON p.id = e.product_id ${whereSql}`, params))?.cnt || 0
       );
-      const rows = db
-        .prepare(`
+      const rows = await adb.all(`
           SELECT
             e.id, e.event_uid, e.tag_epc, e.reader_code, e.store_id, s.name AS store_name,
             z.code AS zone_code, p.sku, p.department, e.rssi, e.antenna_port,
@@ -1552,8 +1545,7 @@ export function createDatasetService(db, logger = null) {
           ${whereSql}
           ORDER BY ${sortCol} ${dir}
           LIMIT ? OFFSET ?
-        `)
-        .all(...params, safePageSize, offset);
+        `, [...params, safePageSize, offset]);
 
       return { total, page: safePage, pageSize: safePageSize, rows };
     }
@@ -1573,7 +1565,7 @@ export function createDatasetService(db, logger = null) {
       }
       if (search) {
         const q = `%${search}%`;
-        where.push('(pt.transaction_ref LIKE ? OR p.sku LIKE ? OR p.name LIKE ?)');
+        where.push(`(pt.transaction_ref ${likeOp} ? OR p.sku ${likeOp} ? OR p.name ${likeOp} ?)`);
         params.push(q, q, q);
       }
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -1581,10 +1573,9 @@ export function createDatasetService(db, logger = null) {
       const sortCol = allowedSort[sortBy] || 'pt.purchased_at';
 
       const total = Number(
-        db.prepare(`SELECT COUNT(*) AS cnt FROM pos_transactions pt JOIN products p ON p.id = pt.product_id ${whereSql}`).get(...params).cnt
+        (await adb.get(`SELECT COUNT(*) AS cnt FROM pos_transactions pt JOIN products p ON p.id = pt.product_id ${whereSql}`, params))?.cnt || 0
       );
-      const rows = db
-        .prepare(`
+      const rows = await adb.all(`
           SELECT
             pt.id, pt.transaction_ref, p.sku, p.name AS product_name, p.department,
             t.epc AS tag_epc, pt.store_id, s.name AS store_name, pt.quantity,
@@ -1596,8 +1587,7 @@ export function createDatasetService(db, logger = null) {
           ${whereSql}
           ORDER BY ${sortCol} ${dir}
           LIMIT ? OFFSET ?
-        `)
-        .all(...params, safePageSize, offset);
+        `, [...params, safePageSize, offset]);
 
       return { total, page: safePage, pageSize: safePageSize, rows };
     }
@@ -1618,16 +1608,15 @@ export function createDatasetService(db, logger = null) {
     }
     if (search) {
       const q = `%${search}%`;
-      where.push('(z.code LIKE ? OR z.name LIKE ? OR z.zone_type LIKE ?)');
+      where.push(`(z.code ${likeOp} ? OR z.name ${likeOp} ? OR z.zone_type ${likeOp} ?)`);
       params.push(q, q, q);
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const allowedSort = { id: 'z.id', code: 'z.code', name: 'z.name', zone_type: 'z.zone_type' };
     const sortCol = allowedSort[sortBy] || 'z.id';
 
-    const total = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM store_zones z ${whereSql}`).get(...params).cnt);
-    const rows = db
-      .prepare(`
+    const total = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM store_zones z ${whereSql}`, params))?.cnt || 0);
+    const rows = await adb.all(`
         SELECT
           z.id, z.store_id, s.name AS store_name, z.code, z.name, z.zone_type,
           z.department, z.floor_level, z.description, z.data_source, z.created_at
@@ -1636,20 +1625,17 @@ export function createDatasetService(db, logger = null) {
         ${whereSql}
         ORDER BY ${sortCol} ${dir}
         LIMIT ? OFFSET ?
-      `)
-      .all(...params, safePageSize, offset);
+      `, [...params, safePageSize, offset]);
 
     return { total, page: safePage, pageSize: safePageSize, rows };
   }
 
-  function listImportHistory(datasetKey = 'all', limit = 50) {
+  async function listImportHistory(datasetKey = 'all', limit = 50) {
     const safeLimit = Math.min(200, Math.max(1, Number(limit) || 50));
     if (datasetKey && datasetKey !== 'all') {
-      return db
-        .prepare('SELECT * FROM dataset_imports WHERE dataset_key = ? ORDER BY created_at DESC LIMIT ?')
-        .all(datasetKey, safeLimit);
+      return adb.all('SELECT * FROM dataset_imports WHERE dataset_key = ? ORDER BY created_at DESC LIMIT ?', [datasetKey, safeLimit]);
     }
-    return db.prepare('SELECT * FROM dataset_imports ORDER BY created_at DESC LIMIT ?').all(safeLimit);
+    return adb.all('SELECT * FROM dataset_imports ORDER BY created_at DESC LIMIT ?', [safeLimit]);
   }
 
   async function generateTemplateWorkbook(datasetKey = 'all') {
@@ -1675,7 +1661,7 @@ export function createDatasetService(db, logger = null) {
   }
 
   async function exportDatasetBuffer({ datasetKey, filters = {}, columns = null, format = 'xlsx' }) {
-    const result = queryDatasetRecords({
+    const result = await queryDatasetRecords({
       datasetKey,
       ...filters,
       page: 1,

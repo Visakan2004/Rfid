@@ -1,14 +1,16 @@
 import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
+import { ensureAsyncDb } from '../db/connection.js';
 import { recordAudit } from './auditService.js';
 import { DEPARTMENT_LABELS } from '../utils/catalogueTaxonomy.js';
 
 export function createReportService(db, analyticsService, overheadRfidService = null) {
-  function buildReportDataset({ reportType, filters, authUser }) {
+  const adb = ensureAsyncDb(db);
+  async function buildReportDataset({ reportType, filters, authUser }) {
     const generatedAt = new Date().toISOString();
 
     if (reportType.startsWith('overhead_') && overheadRfidService) {
-      const oh = overheadRfidService.getOverheadAnalytics(filters, authUser);
+      const oh = await overheadRfidService.getOverheadAnalytics(filters, authUser);
       const ohTitleMap = {
         overhead_zone_activity: 'Overhead RFID — Zone Activity Report (SkaniXa ZX-OH)',
         overhead_product_movement: 'Overhead RFID — Product Movement Report',
@@ -64,10 +66,10 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       };
     }
 
-    const exec = analyticsService.getExecutiveDashboard(filters, authUser);
-    const prod = analyticsService.getProductIntelligence(filters, authUser);
-    const zones = analyticsService.getStoreZoneIntelligence(filters, authUser);
-    const bi = analyticsService.getBusinessIntelligence(filters, authUser);
+    const exec = await analyticsService.getExecutiveDashboard(filters, authUser);
+    const prod = await analyticsService.getProductIntelligence(filters, authUser);
+    const zones = await analyticsService.getStoreZoneIntelligence(filters, authUser);
+    const bi = await analyticsService.getBusinessIntelligence(filters, authUser);
 
     const titleMap = {
       executive_summary: 'Fashion Customer Interaction Summary Report',
@@ -126,7 +128,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
         z.code, z.name, z.store_name, z.zone_type, z.sessions, z.avg_duration_sec, z.engagementSharePct, z.peakHour,
       ]);
     } else if (reportType === 'reader_performance') {
-      const readers = db.prepare(`
+      const readers = await adb.all(`
         SELECT r.reader_code, r.name, r.model, r.status, r.total_events, r.last_heartbeat_at,
                st.name AS store_name, z.name AS zone_name, r.is_live_hardware
         FROM rfid_readers r
@@ -134,7 +136,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
         LEFT JOIN store_zones z ON z.id = r.store_zone_id
         WHERE r.deleted_at IS NULL
         ORDER BY r.total_events DESC
-      `).all();
+      `);
       columns = ['Reader Code', 'Name', 'Model', 'Store', 'Zone', 'Status', 'Mode', 'Total Events', 'Last Heartbeat'];
       rows = readers.map((r) => [
         r.reader_code, r.name, r.model, r.store_name || '-', r.zone_name || '-', r.status,
@@ -157,7 +159,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       } else if (scoped.dataSource === 'live' || scoped.dataSource === 'physical') {
         clauses.push("e.pipeline = 'physical'");
       }
-      const evRows = db.prepare(`
+      const evRows = await adb.all(`
         SELECT e.event_uid, e.tag_epc, e.reader_code, e.event_type, e.status, e.rssi,
                e.event_timestamp, e.data_source_label,
                COALESCE(p.sku, '-') AS sku, COALESCE(p.name, 'Unmapped') AS product_name,
@@ -168,14 +170,14 @@ export function createReportService(db, analyticsService, overheadRfidService = 
         WHERE ${clauses.join(' AND ')}
         ORDER BY e.event_timestamp DESC
         LIMIT 500
-      `).all(...params);
+      `, params);
       columns = ['Event ID', 'Timestamp (UTC)', 'EPC', 'SKU', 'Product', 'Zone', 'Reader', 'Type', 'Status', 'RSSI', 'Source'];
       rows = evRows.map((e) => [
         e.event_uid, e.event_timestamp, e.tag_epc, e.sku, e.product_name, e.zone_label, e.reader_code,
         e.event_type, e.status, e.rssi ?? '-', e.data_source_label || 'SIMULATED',
       ]);
     } else if (reportType === 'interaction_outcomes') {
-      const inter = analyticsService.getInteractionAnalytics({ ...filters, page: 1, pageSize: 100 }, authUser);
+      const inter = await analyticsService.getInteractionAnalytics({ ...filters, page: 1, pageSize: 100 }, authUser);
       columns = ['Session Code', 'SKU', 'Garment', 'Department', 'Zone', 'Duration (s)', 'Reads', 'Outcome', 'Outcome Evidence', 'Source', 'Started (UTC)'];
       rows = (inter.sessions?.items || []).map((s) => [
         s.session_code, s.product_sku || '-', s.product_name,
@@ -186,14 +188,14 @@ export function createReportService(db, analyticsService, overheadRfidService = 
         s.first_detected_at,
       ]);
     } else if (reportType === 'simulation_report') {
-      const simRuns = db.prepare(`
+      const simRuns = await adb.all(`
         SELECT run_code, CASE WHEN is_baseline = 1 THEN '30-Day Baseline' ELSE 'Studio Run' END AS kind,
                status, scenario, seed, speed, signal_loss_threshold_sec, return_threshold_sec,
                events_generated, events_processed, progress_pct, started_at, stopped_at
         FROM simulation_runs
         ORDER BY id DESC
         LIMIT 100
-      `).all();
+      `);
       columns = ['Run Code', 'Type', 'Status', 'Scenario', 'Seed', 'Speed', 'Signal-Loss (s)', 'Return Rule (s)', 'Events Processed', 'Progress (%)', 'Started (UTC)'];
       rows = simRuns.map((r) => [
         r.run_code, r.kind, r.status, r.scenario, r.seed, `${r.speed}x`,
@@ -229,11 +231,12 @@ export function createReportService(db, analyticsService, overheadRfidService = 
     };
   }
 
-  function recordReportHistory({ title, reportType, format, filters, summary, rowCount, userId, fileName }) {
-    const info = db.prepare(`
+  async function recordReportHistory({ title, reportType, format, filters, summary, rowCount, userId, fileName }) {
+    const row = await adb.get(`
       INSERT INTO reports (title, report_type, format, filters_json, summary_json, row_count, generated_by, file_name)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+      RETURNING id
+    `, [
       title,
       reportType,
       format,
@@ -242,11 +245,11 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       rowCount,
       userId,
       fileName
-    );
-    return Number(info.lastInsertRowid);
+    ]);
+    return Number(row.id);
   }
 
-  function exportCsv(dataset, { user, ipAddress }) {
+  async function exportCsv(dataset, { user, ipAddress }) {
     const escapeCell = (val) => {
       const str = String(val ?? '');
       if (str.includes(',') || str.includes('"') || str.includes('\n')) {
@@ -264,7 +267,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
     ];
 
     const fileName = `${dataset.reportType}_${Date.now()}.csv`;
-    const reportId = recordReportHistory({
+    const reportId = await recordReportHistory({
       title: dataset.title,
       reportType: dataset.reportType,
       format: 'csv',
@@ -274,7 +277,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       userId: user.id,
       fileName,
     });
-    recordAudit(db, {
+    await recordAudit(db, {
       actorUserId: user.id,
       actorEmail: user.email,
       action: 'report.exported',
@@ -322,7 +325,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
     const fileName = `${dataset.reportType}_${Date.now()}.xlsx`;
     const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
 
-    const reportId = recordReportHistory({
+    const reportId = await recordReportHistory({
       title: dataset.title,
       reportType: dataset.reportType,
       format: 'xlsx',
@@ -332,7 +335,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       userId: user.id,
       fileName,
     });
-    recordAudit(db, {
+    await recordAudit(db, {
       actorUserId: user.id,
       actorEmail: user.email,
       action: 'report.exported',
@@ -394,7 +397,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       doc.end();
     });
 
-    const reportId = recordReportHistory({
+    const reportId = await recordReportHistory({
       title: dataset.title,
       reportType: dataset.reportType,
       format: 'pdf',
@@ -404,7 +407,7 @@ export function createReportService(db, analyticsService, overheadRfidService = 
       userId: user.id,
       fileName,
     });
-    recordAudit(db, {
+    await recordAudit(db, {
       actorUserId: user.id,
       actorEmail: user.email,
       action: 'report.exported',

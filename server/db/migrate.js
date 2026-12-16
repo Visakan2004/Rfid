@@ -7,6 +7,7 @@ import { config } from '../config.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
+const PG_MIGRATIONS_DIR = path.join(__dirname, 'migrations_pg');
 
 export function runMigrations(db) {
   db.exec(`
@@ -43,6 +44,45 @@ export function runMigrations(db) {
       throw new Error(`Foreign key integrity check failed after migration ${file}: ${JSON.stringify(fkIssues[0])}`);
     }
     applied.push(file);
+  }
+  return applied;
+}
+
+export async function runAsyncMigrations(adapter) {
+  if (adapter.dialect === 'sqlite') {
+    return runMigrations(adapter.raw);
+  }
+
+  await adapter.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+    );
+  `);
+
+  if (!fs.existsSync(PG_MIGRATIONS_DIR)) return [];
+
+  const files = fs
+    .readdirSync(PG_MIGRATIONS_DIR)
+    .filter((f) => f.endsWith('.sql') && !f.endsWith('_rollback.sql'))
+    .sort();
+
+  const applied = [];
+  for (const file of files) {
+    const trackingKey = `pg:${file}`;
+    const exists = await adapter.get('SELECT 1 FROM schema_migrations WHERE version = ?', [trackingKey]);
+    if (exists) continue;
+
+    const sql = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, file), 'utf8');
+    await adapter.transaction(async (tx) => {
+      // Strip outer BEGIN;/COMMIT; if present so tx wrapper controls transaction boundaries
+      const cleaned = sql
+        .replace(/^\s*BEGIN\s*;/im, '')
+        .replace(/COMMIT\s*;\s*$/im, '');
+      await tx.exec(cleaned);
+      await tx.run('INSERT INTO schema_migrations (version) VALUES (?) ON CONFLICT DO NOTHING', [trackingKey]);
+    });
+    applied.push(trackingKey);
   }
   return applied;
 }

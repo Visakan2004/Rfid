@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { withTransaction } from '../db/connection.js';
+import { ensureAsyncDb } from '../db/connection.js';
 import { recordAudit } from './auditService.js';
 
 export function normalizeHardwareUid(raw) {
@@ -35,6 +35,7 @@ const PRODUCT_LOOKUP_SQL = `
 `;
 
 export function createHardwareUidService(db, { wsService = null, logger = null } = {}) {
+  const adb = ensureAsyncDb(db);
   // Active scan intents keyed by intentId; one active intent per dashboard session.
   const intentsById = new Map();
   const intentIdBySession = new Map();
@@ -55,7 +56,7 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     }
   }
 
-  function startScanIntent({ sessionId, userId, mode, productId = null, ttlSec = 60 }) {
+  async function startScanIntent({ sessionId, userId, mode, productId = null, ttlSec = 60 }) {
     pruneExpired();
     if (!sessionId) throw new Error('Dashboard session is required.');
     if (!['register', 'identify'].includes(mode)) {
@@ -68,7 +69,7 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
       if (!Number.isInteger(pid) || pid <= 0) {
         throw new Error('Valid productId is required for RFID registration.');
       }
-      targetProduct = db.prepare(PRODUCT_LOOKUP_SQL).get(pid);
+      targetProduct = await adb.get(PRODUCT_LOOKUP_SQL, [pid]);
       if (!targetProduct) {
         const err = new Error('Target product not found.');
         err.status = 404;
@@ -140,11 +141,14 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     return newest;
   }
 
-  function logScan({ uid, scanMode, deviceId, productId = null, sessionId = null, userId = null, resultStatus, message = '' }) {
-    db.prepare(`
+  async function logScan({ uid, scanMode, deviceId, productId = null, sessionId = null, userId = null, resultStatus, message = '' }, tx = adb) {
+    await tx.run(
+      `
       INSERT INTO hardware_uid_scan_logs (uid, scan_mode, device_id, product_id, session_id, user_id, result_status, message)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(uid, scanMode, deviceId, productId, sessionId, userId, resultStatus, message);
+    `,
+      [uid, scanMode, deviceId, productId, sessionId, userId, resultStatus, message]
+    );
   }
 
   function recordSessionResult(sessionId, eventType, payload) {
@@ -157,7 +161,7 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     wsService?.sendToSession(sessionId, eventType, payload);
   }
 
-  function processHardwareUidScan({ uid: rawUid, deviceId = 'ESP32-RC522-01', trigger = 'button' }) {
+  async function processHardwareUidScan({ uid: rawUid, deviceId = 'ESP32-RC522-01', trigger = 'button' }) {
     const uid = normalizeHardwareUid(rawUid);
     const cleanDevice = String(deviceId || 'ESP32-RC522-01').trim().slice(0, 64) || 'ESP32-RC522-01';
     if (!isValidHardwareUid(uid)) {
@@ -180,12 +184,15 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
 
     // Case 1: Active Registration Intent
     if (activeIntent && activeIntent.mode === 'register') {
-      const existingMapping = db.prepare(`
+      const existingMapping = await adb.get(
+        `
         SELECT h.id, h.uid, h.product_id, h.status, p.name AS product_name, p.sku AS product_sku, p.deleted_at
         FROM hardware_rfid_uids h
         LEFT JOIN products p ON p.id = h.product_id
         WHERE h.uid = ?
-      `).get(uid);
+      `,
+        [uid]
+      );
 
       if (
         existingMapping &&
@@ -194,7 +201,7 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
         Number(existingMapping.product_id) !== Number(activeIntent.productId)
       ) {
         const msg = `RFID tag UID ${uid} is already assigned to "${existingMapping.product_name}" (${existingMapping.product_sku}).`;
-        logScan({
+        await logScan({
           uid,
           scanMode: 'register',
           deviceId: cleanDevice,
@@ -221,55 +228,68 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
         };
       }
 
-      const product = db.prepare(PRODUCT_LOOKUP_SQL).get(activeIntent.productId);
+      const product = await adb.get(PRODUCT_LOOKUP_SQL, [activeIntent.productId]);
       if (!product) {
         intentsById.delete(activeIntent.intentId);
         intentIdBySession.delete(activeIntent.sessionId);
         return { ok: false, mode: 'register', status: 'error', code: 'PRODUCT_NOT_FOUND', message: 'Target product no longer exists.' };
       }
 
-      withTransaction(db, () => {
+      const nowIso = new Date().toISOString();
+      await adb.transaction(async (tx) => {
         // Retire any different active UID previously assigned to this same product
-        db.prepare(`
+        await tx.run(
+          `
           UPDATE hardware_rfid_uids
-          SET status = 'retired', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          SET status = 'retired', updated_at = ?
           WHERE product_id = ? AND uid != ? AND status = 'assigned'
-        `).run(product.id, uid);
+        `,
+          [nowIso, product.id, uid]
+        );
 
         if (existingMapping) {
-          db.prepare(`
+          await tx.run(
+            `
             UPDATE hardware_rfid_uids
             SET product_id = ?,
                 reader_device_id = ?,
                 status = 'assigned',
                 assigned_by_user_id = ?,
-                assigned_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                last_scanned_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                assigned_at = ?,
+                last_scanned_at = ?,
+                updated_at = ?
             WHERE id = ?
-          `).run(product.id, cleanDevice, activeIntent.userId ?? null, existingMapping.id);
+          `,
+            [product.id, cleanDevice, activeIntent.userId ?? null, nowIso, nowIso, nowIso, existingMapping.id]
+          );
         } else {
-          db.prepare(`
+          await tx.run(
+            `
             INSERT INTO hardware_rfid_uids (
               uid, tag_technology, product_id, reader_device_id, status, assigned_by_user_id, last_scanned_at
             )
-            VALUES (?, 'HF_MIFARE_UID', ?, ?, 'assigned', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-          `).run(uid, product.id, cleanDevice, activeIntent.userId ?? null);
+            VALUES (?, 'HF_MIFARE_UID', ?, ?, 'assigned', ?, ?)
+          `,
+            [uid, product.id, cleanDevice, activeIntent.userId ?? null, nowIso]
+          );
         }
 
-        logScan({
-          uid,
-          scanMode: 'register',
-          deviceId: cleanDevice,
-          productId: product.id,
-          sessionId: activeIntent.sessionId,
-          userId: activeIntent.userId,
-          resultStatus: 'assigned',
-          message: `Registered UID ${uid} to ${product.name} (${product.sku})`,
-        });
+        await logScan(
+          {
+            uid,
+            scanMode: 'register',
+            deviceId: cleanDevice,
+            productId: product.id,
+            sessionId: activeIntent.sessionId,
+            userId: activeIntent.userId,
+            resultStatus: 'assigned',
+            message: `Registered UID ${uid} to ${product.name} (${product.sku})`,
+          },
+          tx
+        );
       });
 
-      recordAudit(db, {
+      await recordAudit(adb, {
         actorUserId: activeIntent.userId,
         action: 'hardware_uid.registered',
         resourceType: 'product',
@@ -297,23 +317,25 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
 
     // Case 2: Identification Intent or Unsolicited Lookup
     const scanMode = activeIntent?.mode === 'identify' ? 'identify' : 'unsolicited';
-    const mapped = db.prepare(`
+    const mapped = await adb.get(
+      `
       SELECT h.id AS mapping_id, h.uid, h.product_id, h.assigned_at, h.reader_device_id
       FROM hardware_rfid_uids h
       JOIN products p ON p.id = h.product_id
       WHERE h.uid = ? AND h.status = 'assigned' AND p.deleted_at IS NULL
-    `).get(uid);
+    `,
+      [uid]
+    );
 
-    const product = mapped ? db.prepare(PRODUCT_LOOKUP_SQL).get(mapped.product_id) : null;
+    const product = mapped ? await adb.get(PRODUCT_LOOKUP_SQL, [mapped.product_id]) : null;
 
     if (mapped && product) {
-      db.prepare(`
-        UPDATE hardware_rfid_uids
-        SET last_scanned_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        WHERE id = ?
-      `).run(mapped.mapping_id);
+      await adb.run(`UPDATE hardware_rfid_uids SET last_scanned_at = ? WHERE id = ?`, [
+        new Date().toISOString(),
+        mapped.mapping_id,
+      ]);
 
-      logScan({
+      await logScan({
         uid,
         scanMode,
         deviceId: cleanDevice,
@@ -349,7 +371,7 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     }
 
     const notFoundMsg = `No product registered to RFID UID ${uid}.`;
-    logScan({
+    await logScan({
       uid,
       scanMode,
       deviceId: cleanDevice,
@@ -384,24 +406,27 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     };
   }
 
-  function unassignProductUid({ productId, actorUserId = null }) {
+  async function unassignProductUid({ productId, actorUserId = null }) {
     const pid = Number(productId);
-    const changes = db.prepare(`
+    const res = await adb.run(
+      `
       UPDATE hardware_rfid_uids
-      SET status = 'retired', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      SET status = 'retired', updated_at = ?
       WHERE product_id = ? AND status = 'assigned'
-    `).run(pid).changes;
+    `,
+      [new Date().toISOString(), pid]
+    );
 
-    if (changes > 0) {
-      recordAudit(db, {
+    if (res.changes > 0) {
+      await recordAudit(adb, {
         actorUserId,
         action: 'hardware_uid.unassigned',
         resourceType: 'product',
         resourceId: pid,
-        metadata: { retiredCount: changes },
+        metadata: { retiredCount: res.changes },
       });
     }
-    return changes;
+    return res.changes;
   }
 
   return {

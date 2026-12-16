@@ -1,3 +1,5 @@
+import { ensureAsyncDb } from '../db/connection.js';
+
 function safeParseJson(raw, fallback = {}) {
   try {
     return raw ? JSON.parse(raw) : fallback;
@@ -50,13 +52,22 @@ const DEFAULT_SMART_MIRROR_CONFIG = {
 };
 
 export function createRfidDeviceService(db, logger) {
-  function getDefaultStore() {
-    return db.prepare(`SELECT id, name, code FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`).get() || { id: 1, name: 'StyleHub Fashion Store', code: 'SH-STR-01' };
+  const adb = ensureAsyncDb(db);
+  const round1 = (expr) => (adb.dialect === 'postgres' ? `ROUND((${expr})::numeric, 1)` : `ROUND(${expr}, 1)`);
+
+  async function getDefaultStore() {
+    return (
+      (await adb.get(`SELECT id, name, code FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`)) || {
+        id: 1,
+        name: 'StyleHub Fashion Store',
+        code: 'SH-STR-01',
+      }
+    );
   }
 
-  function getZxOhReader() {
+  async function getZxOhReader() {
     return (
-      db.prepare(`
+      (await adb.get(`
         SELECT r.*, s.name AS store_name, z.name AS zone_name, z.code AS zone_code
         FROM rfid_readers r
         LEFT JOIN stores s ON s.id = r.store_id
@@ -65,93 +76,113 @@ export function createRfidDeviceService(db, logger) {
           AND (r.model LIKE '%ZX-OH%' OR r.reader_code LIKE '%SKANIXA%' OR r.pipeline = 'physical')
         ORDER BY CASE WHEN r.model LIKE '%ZX-OH%' THEN 0 ELSE 1 END, r.id ASC
         LIMIT 1
-      `).get() || null
+      `)) || null
     );
   }
 
-  function getSmartMirrorConfig() {
-    const store = getDefaultStore();
-    const row = db.prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'smart_mirror_config'`).get();
+  async function getSmartMirrorConfig() {
+    const store = await getDefaultStore();
+    const row = await adb.get(`SELECT setting_value FROM system_settings WHERE setting_key = 'smart_mirror_config'`);
     const parsed = safeParseJson(row?.setting_value, {});
     const merged = { ...DEFAULT_SMART_MIRROR_CONFIG, ...parsed };
     const existingZone = merged.assignedFittingRoomZoneId
-      ? db.prepare(`SELECT id FROM store_zones WHERE id = ? AND store_id = ? AND deleted_at IS NULL`).get(Number(merged.assignedFittingRoomZoneId), store.id)
+      ? await adb.get(`SELECT id FROM store_zones WHERE id = ? AND store_id = ? AND deleted_at IS NULL`, [
+          Number(merged.assignedFittingRoomZoneId),
+          store.id,
+        ])
       : null;
     if (!existingZone) {
-      const frZone = db.prepare(`
+      const frZone = await adb.get(
+        `
         SELECT id FROM store_zones
         WHERE store_id = ? AND deleted_at IS NULL AND (code = 'Z10' OR zone_type = 'fitting_room' OR code IN ('Z04', 'Z03'))
         ORDER BY CASE code WHEN 'Z10' THEN 0 WHEN 'Z04' THEN 1 WHEN 'Z03' THEN 2 ELSE 3 END, id ASC LIMIT 1
-      `).get(store.id);
+      `,
+        [store.id]
+      );
       merged.assignedFittingRoomZoneId = frZone ? frZone.id : null;
     }
     return merged;
   }
 
-  function getSmartMirrorReader(cfg) {
+  async function getSmartMirrorReader(cfg) {
     if (cfg.rfidReaderCode) {
-      const byCode = db.prepare(`
-        SELECT * FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL LIMIT 1
-      `).get(cfg.rfidReaderCode);
+      const byCode = await adb.get(`SELECT * FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL LIMIT 1`, [
+        cfg.rfidReaderCode,
+      ]);
       if (byCode) return byCode;
     }
     if (cfg.assignedFittingRoomZoneId) {
-      const byZone = db.prepare(`
+      const byZone = await adb.get(
+        `
         SELECT r.* FROM rfid_readers r
         LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
         WHERE r.deleted_at IS NULL AND (r.store_zone_id = ? OR rza.store_zone_id = ?)
         ORDER BY r.is_live_hardware DESC, r.id ASC LIMIT 1
-      `).get(cfg.assignedFittingRoomZoneId, cfg.assignedFittingRoomZoneId);
+      `,
+        [cfg.assignedFittingRoomZoneId, cfg.assignedFittingRoomZoneId]
+      );
       if (byZone) return byZone;
     }
     return null;
   }
 
-  function getDevicesOverview() {
-    const store = getDefaultStore();
-    const zxReader = getZxOhReader();
+  async function getDevicesOverview() {
+    const store = await getDefaultStore();
+    const zxReader = await getZxOhReader();
     const zxConfig = safeParseJson(zxReader?.config_json, {});
 
     const zxAssignedZones = zxReader
-      ? db.prepare(`
+      ? await adb.all(
+          `
           SELECT z.id, z.code, z.name
           FROM reader_zone_assignments rza
           JOIN store_zones z ON z.id = rza.store_zone_id
           WHERE rza.reader_id = ? AND rza.is_active = 1 AND z.deleted_at IS NULL
           ORDER BY rza.priority ASC, z.code ASC
-        `).all(zxReader.id)
+        `,
+          [zxReader.id]
+        )
       : [];
 
     let zxStats = zxReader
-      ? db.prepare(`
+      ? await adb.get(
+          `
           SELECT
             COUNT(*) AS total_reads,
             COUNT(DISTINCT tag_epc) AS unique_epcs,
             MAX(event_timestamp) AS last_event_at
           FROM rfid_events
           WHERE rfid_reader_id = ? AND status = 'processed'
-        `).get(zxReader.id)
+        `,
+          [zxReader.id]
+        )
       : { total_reads: 0, unique_epcs: 0, last_event_at: null };
 
-    if (!zxStats?.total_reads) {
-      zxStats = db.prepare(`
+    if (!Number(zxStats?.total_reads)) {
+      zxStats = (await adb.get(
+        `
         SELECT
           COUNT(*) AS total_reads,
           COUNT(DISTINCT tag_epc) AS unique_epcs,
           MAX(event_timestamp) AS last_event_at
         FROM rfid_events
         WHERE store_id = ? AND status = 'processed'
-      `).get(store.id) || { total_reads: 0, unique_epcs: 0, last_event_at: null };
+      `,
+        [store.id]
+      )) || { total_reads: 0, unique_epcs: 0, last_event_at: null };
     }
 
     const zxHardwareStatus = mapHardwareStatus(zxReader);
     const zxNetworkStatus = mapNetworkStatus(zxReader);
 
-    const smConfig = getSmartMirrorConfig();
+    const smConfig = await getSmartMirrorConfig();
     const smZone = smConfig.assignedFittingRoomZoneId
-      ? db.prepare(`SELECT id, code, name FROM store_zones WHERE id = ? AND deleted_at IS NULL`).get(smConfig.assignedFittingRoomZoneId)
+      ? await adb.get(`SELECT id, code, name FROM store_zones WHERE id = ? AND deleted_at IS NULL`, [
+          smConfig.assignedFittingRoomZoneId,
+        ])
       : null;
-    const smReader = getSmartMirrorReader(smConfig);
+    const smReader = await getSmartMirrorReader(smConfig);
     const smHardwareStatus = mapHardwareStatus(smReader);
     const smNetworkStatus = smConfig.displayEnabled ? (smReader ? mapNetworkStatus(smReader) : 'disconnected') : 'maintenance';
     const smDisplayStatus = !smConfig.displayEnabled
@@ -162,24 +193,32 @@ export function createRfidDeviceService(db, logger) {
           ? 'warning'
           : 'disconnected';
 
-    const frZoneIds = db.prepare(`
-      SELECT id FROM store_zones WHERE deleted_at IS NULL AND (zone_type = 'fitting_room' OR id = ?)
-    `).all(smConfig.assignedFittingRoomZoneId || -1).map((r) => r.id);
+    const frZoneIds = (
+      await adb.all(
+        `SELECT id FROM store_zones WHERE deleted_at IS NULL AND (zone_type = 'fitting_room' OR id = ?)`,
+        [smConfig.assignedFittingRoomZoneId || -1]
+      )
+    ).map((r) => r.id);
 
     let frStats = { items_detected: 0, active_sessions: 0, last_activity_at: null };
     if (frZoneIds.length > 0) {
       const ph = frZoneIds.map(() => '?').join(',');
-      frStats = db.prepare(`
+      const cutoff10m = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      frStats = await adb.get(
+        `
         SELECT
           COUNT(DISTINCT s.rfid_tag_id) AS items_detected,
-          SUM(CASE WHEN s.last_detected_at >= datetime('now', '-10 minutes') THEN 1 ELSE 0 END) AS active_sessions,
+          SUM(CASE WHEN s.last_detected_at >= ? THEN 1 ELSE 0 END) AS active_sessions,
           MAX(s.last_detected_at) AS last_activity_at
         FROM interaction_sessions s
         WHERE s.store_zone_id IN (${ph}) AND s.is_qualified = 1
-      `).get(...frZoneIds);
+      `,
+        [cutoff10m, ...frZoneIds]
+      );
     }
 
-    const readerHealthRows = db.prepare(`
+    const readerHealthRows = (
+      await adb.all(`
       SELECT
         r.id, r.reader_code, r.name, r.status, r.is_live_hardware, r.integration_mode, r.pipeline, r.is_active,
         r.last_heartbeat_at, r.ip_address,
@@ -188,17 +227,18 @@ export function createRfidDeviceService(db, logger) {
         SUM(CASE WHEN e.status = 'processed' THEN 1 ELSE 0 END) AS processed_events,
         SUM(CASE WHEN e.status IN ('error', 'ignored') THEN 1 ELSE 0 END) AS missed_events,
         MAX(CASE WHEN e.status = 'processed' THEN e.event_timestamp ELSE NULL END) AS last_successful_read,
-        ROUND(AVG(CASE WHEN e.status = 'processed' AND e.rssi IS NOT NULL THEN e.rssi ELSE NULL END), 1) AS avg_rssi
+        ${round1("AVG(CASE WHEN e.status = 'processed' AND e.rssi IS NOT NULL THEN e.rssi ELSE NULL END)")} AS avg_rssi
       FROM rfid_readers r
       LEFT JOIN store_zones z ON z.id = r.store_zone_id
       LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id
       WHERE r.deleted_at IS NULL AND r.is_active = 1
-      GROUP BY r.id
+      GROUP BY r.id, z.name
       ORDER BY r.is_live_hardware DESC, r.reader_code ASC
-    `).all().map((r) => {
-      const total = r.total_events || 0;
-      const processed = r.processed_events || 0;
-      const missed = r.missed_events || 0;
+    `)
+    ).map((r) => {
+      const total = Number(r.total_events || 0);
+      const processed = Number(r.processed_events || 0);
+      const missed = Number(r.missed_events || 0);
       const readSuccessRatePct = total > 0 ? Number(((processed / total) * 100).toFixed(1)) : null;
       const isSim = !r.is_live_hardware || r.status === 'simulated' || r.pipeline === 'simulation' || r.integration_mode === 'simulation';
       const uptimePct = r.status === 'online' || r.status === 'simulated'
@@ -221,18 +261,20 @@ export function createRfidDeviceService(db, logger) {
         readSuccessRatePct,
         missedTagEvents: missed,
         uptimePct,
-        avgRssi: r.avg_rssi ?? null,
+        avgRssi: r.avg_rssi !== null && r.avg_rssi !== undefined ? Number(r.avg_rssi) : null,
         totalEvents: total,
       };
     });
 
-    const recentDeviceErrors = db.prepare(`
+    const recentDeviceErrors = (
+      await adb.all(`
       SELECT id, action, metadata_json, created_at
       FROM audit_logs
       WHERE resource_type IN ('rfid_device', 'rfid_reader')
       ORDER BY created_at DESC
       LIMIT 10
-    `).all().map((row) => ({
+    `)
+    ).map((row) => ({
       id: row.id,
       action: row.action,
       details: row.metadata_json || '',
@@ -243,35 +285,44 @@ export function createRfidDeviceService(db, logger) {
     const simulatedReaders = readerHealthRows.filter((r) => r.isSimulated);
 
     // Real DB counts for simplified RFID Device Center KPIs
-    const detectionsCount = db.prepare(`
+    const detectionsCount = await adb.get(
+      `
       SELECT
         SUM(CASE WHEN status = 'processed' THEN 1 ELSE 0 END) AS total_detections,
         SUM(CASE WHEN status = 'processed' AND is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_detections,
         SUM(CASE WHEN status = 'processed' AND is_simulated = 0 THEN 1 ELSE 0 END) AS live_detections,
-        ROUND(AVG(CASE WHEN status = 'processed' AND rssi IS NOT NULL THEN rssi END), 1) AS avg_rssi
+        ${round1("AVG(CASE WHEN status = 'processed' AND rssi IS NOT NULL THEN rssi END)")} AS avg_rssi
       FROM rfid_events
       WHERE store_id = ?
-    `).get(store.id);
+    `,
+      [store.id]
+    );
 
-    const mirrorAgg = db.prepare(`
+    const mirrorAgg = await adb.get(
+      `
       SELECT
         COUNT(*) AS mirror_sessions,
         COUNT(DISTINCT rfid_tag_id) AS mirror_garments,
-        ROUND(COALESCE(AVG(duration_sec), 0), 1) AS avg_duration_sec
+        ${round1('COALESCE(AVG(duration_sec), 0)')} AS avg_duration_sec
       FROM mirror_sessions
       WHERE store_id = ?
-    `).get(store.id);
+    `,
+      [store.id]
+    );
 
-    const fittingFallbackAgg = (!mirrorAgg || !mirrorAgg.mirror_sessions)
-      ? db.prepare(`
+    const fittingFallbackAgg = (!mirrorAgg || !Number(mirrorAgg.mirror_sessions))
+      ? await adb.get(
+          `
           SELECT
             COUNT(*) AS mirror_sessions,
             COUNT(DISTINCT s.rfid_tag_id) AS mirror_garments,
-            ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+            ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
           FROM interaction_sessions s
           JOIN store_zones z ON z.id = s.store_zone_id
           WHERE s.store_id = ? AND s.is_qualified = 1 AND z.zone_type = 'fitting_room'
-        `).get(store.id)
+        `,
+          [store.id]
+        )
       : mirrorAgg;
 
     const mirrorInteractionsCount = Number(fittingFallbackAgg?.mirror_sessions || 0);
@@ -281,7 +332,8 @@ export function createRfidDeviceService(db, logger) {
     const deviceAvailabilityPct = simCount > 0 ? Math.round((readySimCount / simCount) * 100) : 0;
 
     // Clean, non-technical Recent Activity combining RFID reader detections and Smart Mirror interactions
-    const recentReaderActivity = db.prepare(`
+    const recentReaderActivity = await adb.all(
+      `
       SELECT
         e.event_timestamp AS ts,
         'Skanixa ZX-O' AS device_name,
@@ -301,9 +353,12 @@ export function createRfidDeviceService(db, logger) {
       WHERE e.store_id = ? AND e.status = 'processed'
       ORDER BY e.event_timestamp DESC, e.id DESC
       LIMIT 12
-    `).all(store.id);
+    `,
+      [store.id]
+    );
 
-    const recentMirrorActivity = db.prepare(`
+    const recentMirrorActivity = await adb.all(
+      `
       SELECT
         ms.session_start AS ts,
         'RFID Smart Mirror' AS device_name,
@@ -323,7 +378,9 @@ export function createRfidDeviceService(db, logger) {
       WHERE ms.store_id = ?
       ORDER BY ms.session_start DESC, ms.id DESC
       LIMIT 8
-    `).all(store.id);
+    `,
+      [store.id]
+    );
 
     const DEPT_HUMAN = {
       men: "Men's Wear",
@@ -423,9 +480,9 @@ export function createRfidDeviceService(db, logger) {
     };
   }
 
-  function getZxOhDetail({ zoneId = null } = {}) {
-    const store = getDefaultStore();
-    const reader = getZxOhReader();
+  async function getZxOhDetail({ zoneId = null } = {}) {
+    const store = await getDefaultStore();
+    const reader = await getZxOhReader();
     const cfg = safeParseJson(reader?.config_json, {});
     const hardwareStatus = mapHardwareStatus(reader);
     const networkStatus = mapNetworkStatus(reader);
@@ -469,13 +526,16 @@ export function createRfidDeviceService(db, logger) {
       END
     `;
 
-    const dbZones = db.prepare(`
+    const dbZones = await adb.all(
+      `
       SELECT id, code, name, zone_type
       FROM store_zones
       WHERE store_id = ? AND deleted_at IS NULL
         AND code IN ('Z01','Z02','Z03','Z04','Z06','Z07','Z08','Z09','Z10')
       ORDER BY code ASC
-    `).all(storeId);
+    `,
+      [storeId]
+    );
     const dbZoneByCode = new Map(dbZones.map((z) => [z.code, z]));
 
     // Expose strictly the 5 simplified areas for Device Configuration checklist (keeping real store_zone IDs)
@@ -501,14 +561,17 @@ export function createRfidDeviceService(db, logger) {
       : dbZones.map((z) => z.id);
 
     const assignedZoneRows = reader
-      ? db.prepare(`
+      ? await adb.all(
+          `
           SELECT z.id, z.code, z.name, z.zone_type
           FROM reader_zone_assignments rza
           JOIN store_zones z ON z.id = rza.store_zone_id
           WHERE rza.reader_id = ? AND rza.is_active = 1 AND z.deleted_at IS NULL
             AND z.code IN ('Z01','Z02','Z03','Z04','Z06','Z07','Z08','Z09','Z10')
           ORDER BY rza.priority ASC, z.code ASC
-        `).all(reader.id)
+        `,
+          [reader.id]
+        )
       : [];
     const assignedZoneIds = assignedZoneRows.map((z) => z.id);
 
@@ -516,37 +579,46 @@ export function createRfidDeviceService(db, logger) {
       ? ` AND e.store_zone_id IN (${effectiveZoneIds.map(() => '?').join(',')})`
       : '';
     const zoneFilterParams = effectiveZoneIds;
+    const cutoff5m = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const cutoff1m = new Date(Date.now() - 60 * 1000).toISOString();
 
     let metrics = reader
-      ? db.prepare(`
+      ? await adb.get(
+          `
           SELECT
             COUNT(*) AS total_reads,
             COUNT(DISTINCT tag_epc) AS unique_epcs,
-            SUM(CASE WHEN event_timestamp >= datetime('now', '-5 minutes') THEN 1 ELSE 0 END) AS active_tags_5m,
-            SUM(CASE WHEN event_timestamp >= datetime('now', '-1 minute') THEN 1 ELSE 0 END) AS reads_last_1m,
+            SUM(CASE WHEN event_timestamp >= ? THEN 1 ELSE 0 END) AS active_tags_5m,
+            SUM(CASE WHEN event_timestamp >= ? THEN 1 ELSE 0 END) AS reads_last_1m,
             MAX(event_timestamp) AS last_event_at
           FROM rfid_events e
           WHERE e.rfid_reader_id = ? AND e.status = 'processed' ${zoneFilterClause}
-        `).get(reader.id, ...zoneFilterParams)
+        `,
+          [cutoff5m, cutoff1m, reader.id, ...zoneFilterParams]
+        )
       : { total_reads: 0, unique_epcs: 0, active_tags_5m: 0, reads_last_1m: 0, last_event_at: null };
 
-    if (!metrics?.total_reads) {
-      metrics = db.prepare(`
+    if (!Number(metrics?.total_reads)) {
+      metrics = (await adb.get(
+        `
         SELECT
           COUNT(*) AS total_reads,
           COUNT(DISTINCT tag_epc) AS unique_epcs,
-          SUM(CASE WHEN event_timestamp >= datetime('now', '-5 minutes') THEN 1 ELSE 0 END) AS active_tags_5m,
-          SUM(CASE WHEN event_timestamp >= datetime('now', '-1 minute') THEN 1 ELSE 0 END) AS reads_last_1m,
+          SUM(CASE WHEN event_timestamp >= ? THEN 1 ELSE 0 END) AS active_tags_5m,
+          SUM(CASE WHEN event_timestamp >= ? THEN 1 ELSE 0 END) AS reads_last_1m,
           MAX(event_timestamp) AS last_event_at
         FROM rfid_events e
         WHERE e.store_id = ? AND e.status = 'processed' ${zoneFilterClause}
-      `).get(storeId, ...zoneFilterParams) || { total_reads: 0, unique_epcs: 0, active_tags_5m: 0, reads_last_1m: 0, last_event_at: null };
+      `,
+        [cutoff5m, cutoff1m, storeId, ...zoneFilterParams]
+      )) || { total_reads: 0, unique_epcs: 0, active_tags_5m: 0, reads_last_1m: 0, last_event_at: null };
     }
 
     const readerMatchClause = reader
       ? `AND (e.rfid_reader_id = ? OR NOT EXISTS (SELECT 1 FROM rfid_events re2 WHERE re2.rfid_reader_id = ? AND re2.status = 'processed'))`
       : '';
-    const recentEvents = db.prepare(`
+    const recentEvents = await adb.all(
+      `
       SELECT
         e.id,
         e.tag_epc,
@@ -568,15 +640,19 @@ export function createRfidDeviceService(db, logger) {
         ${readerMatchClause} ${zoneFilterClause}
       ORDER BY e.event_timestamp DESC, e.id DESC
       LIMIT 25
-    `).all(storeId, ...(reader ? [reader.id, reader.id] : []), ...zoneFilterParams);
+    `,
+      [storeId, ...(reader ? [reader.id, reader.id] : []), ...zoneFilterParams]
+    );
 
     const lastDetected = recentEvents[0] || null;
 
     // Strictly 5 Simplified Functional Areas (zero Stockroom, zero separate Boys/Girls/Baby, zero separate Smart Mirror Zone, zero Premium Display)
-    const zoneActivity = SIMPLIFIED_AREA_SPECS.map((spec) => {
+    const zoneActivity = [];
+    for (const spec of SIMPLIFIED_AREA_SPECS) {
       const zIds = spec.rawCodes.map((rc) => dbZoneByCode.get(rc)?.id).filter(Boolean);
       const stats = zIds.length > 0
-        ? db.prepare(`
+        ? await adb.get(
+            `
             SELECT
               COUNT(*) AS total_reads,
               COUNT(DISTINCT tag_epc) AS unique_epcs,
@@ -585,9 +661,11 @@ export function createRfidDeviceService(db, logger) {
             FROM rfid_events
             WHERE store_id = ? AND status = 'processed'
               AND store_zone_id IN (${zIds.map(() => '?').join(',')})
-          `).get(storeId, ...zIds)
+          `,
+            [storeId, ...zIds]
+          )
         : { total_reads: 0, unique_epcs: 0, unique_garments: 0, last_event_at: null };
-      return {
+      zoneActivity.push({
         id: spec.id,
         code: spec.code,
         name: spec.name,
@@ -597,8 +675,8 @@ export function createRfidDeviceService(db, logger) {
         unique_garments: Number(stats?.unique_garments || 0),
         last_event_at: stats?.last_event_at || null,
         isAssignedToZxOh: zIds.some((id) => assignedZoneIds.includes(id)),
-      };
-    });
+      });
+    }
 
     // Recent real cross-area transitions from processed rfid_events (mapped cleanly to the 5 simplified areas)
     const allowedTransIds = dbZones.map((z) => z.id);
@@ -612,7 +690,8 @@ export function createRfidDeviceService(db, logger) {
       ? [...effectiveZoneIds, ...effectiveZoneIds]
       : [];
 
-    const transitionRows = db.prepare(`
+    const transitionRows = await adb.all(
+      `
       WITH recent AS (
         SELECT
           e.id,
@@ -647,22 +726,27 @@ export function createRfidDeviceService(db, logger) {
         ${transZoneClause}
       ORDER BY r.event_timestamp DESC, r.id DESC
       LIMIT 12
-    `).all(storeId, ...(allowedTransIds.length > 0 ? [...allowedTransIds, ...allowedTransIds] : []), ...transZoneParams);
+    `,
+      [storeId, ...(allowedTransIds.length > 0 ? [...allowedTransIds, ...allowedTransIds] : []), ...transZoneParams]
+    );
 
-    const errorLogs = db.prepare(`
+    const errorLogs = (
+      await adb.all(`
       SELECT id, action AS log_level, metadata_json AS message, created_at
       FROM audit_logs
       WHERE resource_type = 'rfid_device'
       ORDER BY created_at DESC
       LIMIT 15
-    `).all().map((row) => ({
+    `)
+    ).map((row) => ({
       id: row.id,
       log_level: row.log_level.includes('connection') ? 'warn' : 'info',
       message: `${row.log_level}${row.message ? `: ${row.message}` : ''}`,
       created_at: row.created_at,
     }));
 
-    const simZxReaders = db.prepare(`
+    const simZxReaders = (
+      await adb.all(`
       SELECT r.id, r.reader_code, r.name, r.model, r.status, r.last_event_at, r.config_json,
              z.code AS zone_code, z.name AS zone_name,
              COUNT(e.id) AS raw_events,
@@ -673,10 +757,15 @@ export function createRfidDeviceService(db, logger) {
       LEFT JOIN store_zones z ON z.id = r.store_zone_id
       LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id
       WHERE r.deleted_at IS NULL AND r.model = 'Skanixa ZX-O (SIMULATED)'
-      GROUP BY r.id
+      GROUP BY r.id, z.code, z.name
       ORDER BY r.reader_code ASC
-    `).all().map((r) => ({
+    `)
+    ).map((r) => ({
       ...r,
+      raw_events: Number(r.raw_events || 0),
+      processed_reads: Number(r.processed_reads || 0),
+      repeated_reads: Number(r.repeated_reads || 0),
+      unique_epcs: Number(r.unique_epcs || 0),
       config: safeParseJson(r.config_json, {}),
     }));
 
@@ -756,9 +845,9 @@ export function createRfidDeviceService(db, logger) {
     };
   }
 
-  function saveZxOhConfig(payload = {}) {
-    const reader = getZxOhReader();
-    const store = getDefaultStore();
+  async function saveZxOhConfig(payload = {}) {
+    const reader = await getZxOhReader();
+    const store = await getDefaultStore();
     const existingCfg = safeParseJson(reader?.config_json, {});
     const nextCfg = {
       ...existingCfg,
@@ -777,7 +866,8 @@ export function createRfidDeviceService(db, logger) {
 
     let readerId = reader?.id;
     if (reader) {
-      db.prepare(`
+      await adb.run(
+        `
         UPDATE rfid_readers
         SET name = ?,
             ip_address = ?,
@@ -786,25 +876,30 @@ export function createRfidDeviceService(db, logger) {
             is_active = ?,
             store_zone_id = ?,
             config_json = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            updated_at = ?
         WHERE id = ?
-      `).run(
-        String(payload.name || reader.name).trim(),
-        payload.ipAddress ? String(payload.ipAddress).trim() : null,
-        payload.macAddress ? String(payload.macAddress).trim() : null,
-        ['http', 'mqtt', 'physical_pending'].includes(payload.protocol) ? payload.protocol : reader.integration_mode,
-        payload.isActive === false ? 0 : 1,
-        assignedZoneIds && assignedZoneIds.length > 0 ? assignedZoneIds[0] : reader.store_zone_id,
-        JSON.stringify(nextCfg),
-        reader.id
+      `,
+        [
+          String(payload.name || reader.name).trim(),
+          payload.ipAddress ? String(payload.ipAddress).trim() : null,
+          payload.macAddress ? String(payload.macAddress).trim() : null,
+          ['http', 'mqtt', 'physical_pending'].includes(payload.protocol) ? payload.protocol : reader.integration_mode,
+          payload.isActive === false ? 0 : 1,
+          assignedZoneIds && assignedZoneIds.length > 0 ? assignedZoneIds[0] : reader.store_zone_id,
+          JSON.stringify(nextCfg),
+          new Date().toISOString(),
+          reader.id,
+        ]
       );
     } else {
-      const res = db.prepare(`
+      const insertSql = `
         INSERT INTO rfid_readers (
           reader_code, name, model, store_id, store_zone_id, ip_address, mac_address,
           integration_mode, pipeline, is_live_hardware, status, config_json, is_active
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'physical', 0, 'disconnected', ?, ?)
-      `).run(
+        ${adb.dialect === 'postgres' ? 'RETURNING id' : ''}
+      `;
+      const res = await adb.run(insertSql, [
         'SKANIXA-ZXOH-01',
         String(payload.name || 'Skanixa ZX-OH Overhead Reader').trim(),
         'Skanixa ZX-OH',
@@ -814,27 +909,26 @@ export function createRfidDeviceService(db, logger) {
         payload.macAddress ? String(payload.macAddress).trim() : null,
         ['http', 'mqtt', 'physical_pending'].includes(payload.protocol) ? payload.protocol : 'http',
         JSON.stringify(nextCfg),
-        payload.isActive === false ? 0 : 1
-      );
+        payload.isActive === false ? 0 : 1,
+      ]);
       readerId = Number(res.lastInsertRowid);
     }
 
     if (assignedZoneIds && readerId) {
-      db.prepare(`DELETE FROM reader_zone_assignments WHERE reader_id = ?`).run(readerId);
-      const insertAssign = db.prepare(`
-        INSERT OR IGNORE INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active)
-        VALUES (?, ?, ?, 1)
-      `);
-      assignedZoneIds.forEach((zoneId, idx) => {
-        insertAssign.run(readerId, zoneId, idx + 1);
-      });
+      await adb.run(`DELETE FROM reader_zone_assignments WHERE reader_id = ?`, [readerId]);
+      for (let idx = 0; idx < assignedZoneIds.length; idx += 1) {
+        await adb.run(
+          `INSERT INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active) VALUES (?, ?, ?, 1) ON CONFLICT DO NOTHING`,
+          [readerId, assignedZoneIds[idx], idx + 1]
+        );
+      }
     }
 
     return getZxOhDetail();
   }
 
-  function testZxOhConnection() {
-    const reader = getZxOhReader();
+  async function testZxOhConnection() {
+    const reader = await getZxOhReader();
     const hardwareStatus = mapHardwareStatus(reader);
     const networkStatus = mapNetworkStatus(reader);
     const checkedAt = new Date().toISOString();
@@ -867,10 +961,10 @@ export function createRfidDeviceService(db, logger) {
     };
   }
 
-  function getSmartMirrorDetail() {
-    const cfg = getSmartMirrorConfig();
-    const store = getDefaultStore();
-    const smReader = getSmartMirrorReader(cfg);
+  async function getSmartMirrorDetail() {
+    const cfg = await getSmartMirrorConfig();
+    const store = await getDefaultStore();
+    const smReader = await getSmartMirrorReader(cfg);
     const hardwareStatus = mapHardwareStatus(smReader);
     const networkStatus = cfg.displayEnabled ? (smReader ? mapNetworkStatus(smReader) : 'disconnected') : 'maintenance';
     const displayStatus = !cfg.displayEnabled
@@ -881,12 +975,15 @@ export function createRfidDeviceService(db, logger) {
           ? 'warning'
           : 'disconnected';
 
-    const fittingRooms = db.prepare(`
+    const fittingRooms = await adb.all(
+      `
       SELECT id, code, name, zone_type
       FROM store_zones
       WHERE store_id = ? AND deleted_at IS NULL
       ORDER BY CASE WHEN zone_type = 'fitting_room' THEN 0 ELSE 1 END, code ASC
-    `).all(store.id);
+    `,
+      [store.id]
+    );
 
     const assignedZone = fittingRooms.find((z) => z.id === Number(cfg.assignedFittingRoomZoneId)) || null;
     const frZoneIds = fittingRooms
@@ -895,7 +992,9 @@ export function createRfidDeviceService(db, logger) {
     const targetZoneIds = frZoneIds.length > 0 ? frZoneIds : (assignedZone ? [assignedZone.id] : []);
     const zonePlaceholders = targetZoneIds.length > 0 ? targetZoneIds.map(() => '?').join(',') : '-1';
 
-    const liveGarments = db.prepare(`
+    const liveGarments = (
+      await adb.all(
+        `
       SELECT
         s.id AS session_id,
         t.epc AS tag_epc,
@@ -925,7 +1024,10 @@ export function createRfidDeviceService(db, logger) {
         AND s.store_zone_id IN (${zonePlaceholders})
       ORDER BY s.last_detected_at DESC
       LIMIT 10
-    `).all(...targetZoneIds).map((g) => {
+    `,
+        targetZoneIds
+      )
+    ).map((g) => {
       const endMs = Date.parse(g.end_time);
       const isRecent = Number.isFinite(endMs) && (Date.now() - endMs) <= 10 * 60 * 1000;
       const interactionStatus =
@@ -961,23 +1063,27 @@ export function createRfidDeviceService(db, logger) {
     // Preview product: most recent tried product or top catalog product
     const previewProductRow =
       (liveGarments[0]?.product_id
-        ? db.prepare(`
+        ? await adb.get(
+            `
             SELECT p.*, c.name AS category_name
             FROM products p
             LEFT JOIN product_categories c ON c.id = p.category_id
             WHERE p.id = ? AND p.deleted_at IS NULL
-          `).get(liveGarments[0].product_id)
+          `,
+            [liveGarments[0].product_id]
+          )
         : null) ||
-      db.prepare(`
+      (await adb.get(`
         SELECT p.*, c.name AS category_name
         FROM products p
         LEFT JOIN product_categories c ON c.id = p.category_id
         WHERE p.deleted_at IS NULL AND p.is_active = 1
         ORDER BY p.id ASC LIMIT 1
-      `).get();
+      `));
 
     const relatedSuggestions = previewProductRow
-      ? db.prepare(`
+      ? await adb.all(
+          `
           SELECT p.id, p.name, p.sku, p.unit_price AS price, p.currency, p.color, p.size, p.available_sizes, p.stock_status, p.image_url, c.name AS category_name
           FROM products p
           LEFT JOIN product_categories c ON c.id = p.category_id
@@ -985,22 +1091,29 @@ export function createRfidDeviceService(db, logger) {
             AND (p.category_id = ? OR p.department = ?)
           ORDER BY CASE WHEN p.category_id = ? THEN 0 ELSE 1 END, p.id ASC
           LIMIT 4
-        `).all(previewProductRow.id, previewProductRow.category_id, previewProductRow.department, previewProductRow.category_id)
+        `,
+          [previewProductRow.id, previewProductRow.category_id, previewProductRow.department, previewProductRow.category_id]
+        )
       : [];
 
     // Fitting room analytics
-    const analyticsSummary = db.prepare(`
+    const analyticsSummary = await adb.get(
+      `
       SELECT
         COUNT(*) AS total_sessions,
         COUNT(DISTINCT s.rfid_tag_id) AS total_garments_tried,
         SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold_after_try_on,
         SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS unpurchased_try_ons,
-        ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+        ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM interaction_sessions s
       WHERE s.is_qualified = 1 AND (s.store_zone_id IN (${zonePlaceholders}) OR s.outcome = 'TRIED')
-    `).get(...targetZoneIds);
+    `,
+      targetZoneIds
+    );
 
-    const mostTriedProducts = db.prepare(`
+    const mostTriedProducts = (
+      await adb.all(
+        `
       SELECT
         p.id,
         p.name,
@@ -1013,12 +1126,17 @@ export function createRfidDeviceService(db, logger) {
       JOIN products p ON p.id = s.product_id
       LEFT JOIN product_categories c ON c.id = p.category_id
       WHERE s.is_qualified = 1 AND (s.store_zone_id IN (${zonePlaceholders}) OR s.outcome = 'TRIED')
-      GROUP BY p.id
+      GROUP BY p.id, c.name
       ORDER BY try_count DESC
       LIMIT 5
-    `).all(...targetZoneIds);
+    `,
+        targetZoneIds
+      )
+    ).map((r) => ({ ...r, try_count: Number(r.try_count || 0), sold_count: Number(r.sold_count || 0) }));
 
-    const categoryEngagement = db.prepare(`
+    const categoryEngagement = (
+      await adb.all(
+        `
       SELECT
         c.id,
         c.name AS category_name,
@@ -1028,88 +1146,123 @@ export function createRfidDeviceService(db, logger) {
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
       WHERE s.is_qualified = 1 AND (s.store_zone_id IN (${zonePlaceholders}) OR s.outcome = 'TRIED')
-      GROUP BY c.id
+      GROUP BY c.id, c.name
       ORDER BY try_count DESC
       LIMIT 6
-    `).all(...targetZoneIds);
+    `,
+        targetZoneIds
+      )
+    ).map((r) => ({ ...r, try_count: Number(r.try_count || 0), sold_count: Number(r.sold_count || 0) }));
 
-    const dailyTrends = db.prepare(`
+    const dailyTrends = (
+      await adb.all(
+        `
       SELECT
         substr(s.first_detected_at, 1, 10) AS date_bucket,
         COUNT(*) AS sessions
       FROM interaction_sessions s
       WHERE s.is_qualified = 1 AND (s.store_zone_id IN (${zonePlaceholders}) OR s.outcome = 'TRIED')
-      GROUP BY date_bucket
+      GROUP BY substr(s.first_detected_at, 1, 10)
       ORDER BY date_bucket ASC
       LIMIT 30
-    `).all(...targetZoneIds);
+    `,
+        targetZoneIds
+      )
+    ).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-    const occupancyTrends = db.prepare(`
+    const hourBucketExpr =
+      adb.dialect === 'postgres'
+        ? "TO_CHAR(s.first_detected_at::timestamptz, 'HH24:00')"
+        : "strftime('%H:00', s.first_detected_at)";
+    const occupancyTrends = (
+      await adb.all(
+        `
       SELECT
-        strftime('%H:00', s.first_detected_at) AS hour_bucket,
+        ${hourBucketExpr} AS hour_bucket,
         COUNT(*) AS sessions
       FROM interaction_sessions s
       WHERE s.is_qualified = 1 AND (s.store_zone_id IN (${zonePlaceholders}) OR s.outcome = 'TRIED')
       GROUP BY hour_bucket
       ORDER BY hour_bucket ASC
-    `).all(...targetZoneIds);
+    `,
+        targetZoneIds
+      )
+    ).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-    const totalSessions = analyticsSummary?.total_sessions || 0;
-    const soldAfterTryOn = analyticsSummary?.sold_after_try_on || 0;
+    const totalSessions = Number(analyticsSummary?.total_sessions || 0);
+    const soldAfterTryOn = Number(analyticsSummary?.sold_after_try_on || 0);
     const hasReliablePosMatch = cfg.posIntegration && totalSessions > 0 && soldAfterTryOn > 0;
     const conversionRatePct = hasReliablePosMatch
       ? Number(((soldAfterTryOn / totalSessions) * 100).toFixed(1))
       : null;
 
-    const availableReaders = db.prepare(`
+    const availableReaders = await adb.all(`
       SELECT id, reader_code, name, model, ip_address, status, is_live_hardware
       FROM rfid_readers
       WHERE deleted_at IS NULL
       ORDER BY reader_code ASC
-    `).all();
+    `);
 
     // Variant colors/sizes for preview garment from Phase A product_variants if present
     let previewVariantSizes = [];
     let previewVariantColors = [];
     if (previewProductRow) {
-      const varRows = db.prepare(`SELECT DISTINCT size, color FROM product_variants WHERE product_id = ?`).all(previewProductRow.id);
+      const varRows = await adb.all(`SELECT DISTINCT size, color FROM product_variants WHERE product_id = ?`, [
+        previewProductRow.id,
+      ]);
       previewVariantSizes = varRows.map((v) => v.size).filter(Boolean);
       previewVariantColors = varRows.map((v) => v.color).filter(Boolean);
     }
 
-    // Phase B Smart Mirror imported telemetry (mirror_sessions & mirror_events)
-    const mirrorUnits = db.prepare(`
+    const jsonZoneExpr =
+      adb.dialect === 'postgres'
+        ? "(r.config_json::jsonb ->> 'assignedZoneLabel')"
+        : "json_extract(r.config_json, '$.assignedZoneLabel')";
+    const mirrorUnits = (
+      await adb.all(`
       SELECT
         ms.mirror_code,
         COALESCE(
-          (SELECT json_extract(r.config_json, '$.assignedZoneLabel') FROM rfid_readers r WHERE r.reader_code = ms.mirror_code AND r.deleted_at IS NULL LIMIT 1),
+          (SELECT ${jsonZoneExpr} FROM rfid_readers r WHERE r.reader_code = ms.mirror_code AND r.deleted_at IS NULL LIMIT 1),
           MAX(ms.zone_label)
         ) AS zone_label,
         COUNT(DISTINCT ms.id) AS total_sessions,
         COUNT(DISTINCT ms.rfid_tag_id) AS unique_garments,
-        ROUND(COALESCE(AVG(ms.duration_sec), 0), 1) AS avg_duration_sec,
+        ${round1('COALESCE(AVG(ms.duration_sec), 0)')} AS avg_duration_sec,
         MAX(ms.session_end) AS last_session_at,
         (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = ms.mirror_code) AS total_events
       FROM mirror_sessions ms
       GROUP BY ms.mirror_code
       ORDER BY ms.mirror_code ASC
-    `).all();
+    `)
+    ).map((u) => ({
+      ...u,
+      total_sessions: Number(u.total_sessions || 0),
+      unique_garments: Number(u.unique_garments || 0),
+      avg_duration_sec: Number(u.avg_duration_sec || 0),
+      total_events: Number(u.total_events || 0),
+    }));
 
-    const primaryInteractions = db.prepare(`
+    const primaryInteractions = (
+      await adb.all(`
       SELECT primary_interaction AS label, COUNT(*) AS sessions
       FROM mirror_sessions
       GROUP BY primary_interaction
       ORDER BY sessions DESC
-    `).all();
+    `)
+    ).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-    const mirrorOutcomes = db.prepare(`
+    const mirrorOutcomes = (
+      await adb.all(`
       SELECT mirror_outcome AS label, COUNT(*) AS sessions
       FROM mirror_sessions
       GROUP BY mirror_outcome
       ORDER BY sessions DESC
-    `).all();
+    `)
+    ).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-    const mirrorEventBreakdown = db.prepare(`
+    const mirrorEventBreakdown = (
+      await adb.all(`
       SELECT
         event_type,
         COUNT(*) AS total_events,
@@ -1118,9 +1271,15 @@ export function createRfidDeviceService(db, logger) {
       FROM mirror_events
       GROUP BY event_type
       ORDER BY total_events DESC
-    `).all();
+    `)
+    ).map((r) => ({
+      ...r,
+      total_events: Number(r.total_events || 0),
+      success_count: Number(r.success_count || 0),
+      no_response_count: Number(r.no_response_count || 0),
+    }));
 
-    const recentMirrorSessions = db.prepare(`
+    const recentMirrorSessions = await adb.all(`
       SELECT
         ms.mirror_session_uid,
         ms.mirror_code,
@@ -1139,14 +1298,18 @@ export function createRfidDeviceService(db, logger) {
       LEFT JOIN products p ON p.id = ms.product_id
       ORDER BY ms.session_end DESC
       LIMIT 12
-    `).all();
+    `);
 
-    const simulatedPosMatched = db.prepare(`
+    const simPosRow = await adb.get(
+      `
       SELECT COUNT(*) AS cnt FROM interaction_sessions s
       JOIN pos_transactions pt ON pt.id = s.pos_transaction_id
       WHERE s.is_qualified = 1 AND s.outcome = 'SOLD' AND pt.is_simulated = 1
         AND (s.store_zone_id IN (${zonePlaceholders}) OR s.rule_version = 'phase_b_mirror_v1')
-    `).get(...targetZoneIds)?.cnt || 0;
+    `,
+      targetZoneIds
+    );
+    const simulatedPosMatched = Number(simPosRow?.cnt || 0);
 
     return {
       deviceInfo: {
@@ -1246,8 +1409,8 @@ export function createRfidDeviceService(db, logger) {
     };
   }
 
-  function saveSmartMirrorConfig(payload = {}) {
-    const current = getSmartMirrorConfig();
+  async function saveSmartMirrorConfig(payload = {}) {
+    const current = await getSmartMirrorConfig();
     const next = {
       ...current,
       deviceName: String(payload.deviceName || current.deviceName).trim(),
@@ -1269,18 +1432,21 @@ export function createRfidDeviceService(db, logger) {
       colorRequestEnabled: payload.colorRequestEnabled !== undefined ? Boolean(payload.colorRequestEnabled) : current.colorRequestEnabled,
     };
 
-    db.prepare(`
+    await adb.run(
+      `
       INSERT INTO system_settings (setting_key, setting_value, value_type, category, description)
       VALUES ('smart_mirror_config', ?, 'json', 'rfid', 'RFID Smart Mirror fitting-room configuration')
-      ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    `).run(JSON.stringify(next));
+      ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = ?
+    `,
+      [JSON.stringify(next), new Date().toISOString()]
+    );
 
     return getSmartMirrorDetail();
   }
 
-  function testSmartMirrorConnection() {
-    const cfg = getSmartMirrorConfig();
-    const smReader = getSmartMirrorReader(cfg);
+  async function testSmartMirrorConnection() {
+    const cfg = await getSmartMirrorConfig();
+    const smReader = await getSmartMirrorReader(cfg);
     const rfidHardware = mapHardwareStatus(smReader);
     const network = cfg.displayEnabled ? (smReader ? mapNetworkStatus(smReader) : 'disconnected') : 'maintenance';
     const smartMirrorDisplay = !cfg.displayEnabled

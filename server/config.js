@@ -29,6 +29,9 @@ export function loadConfig(overrides = {}) {
   const nodeEnv = overrides.nodeEnv ?? process.env.NODE_ENV ?? 'development';
   const isProduction = nodeEnv === 'production';
   const dbPathRaw = overrides.dbPath ?? process.env.DB_PATH ?? './data/rfid_analytics.sqlite';
+  const databaseUrl = String(overrides.databaseUrl ?? process.env.DATABASE_URL ?? '').trim();
+  const dbClientRaw = String(overrides.dbClient || process.env.DB_CLIENT || (databaseUrl ? 'postgres' : 'sqlite')).trim().toLowerCase();
+  const dbClient = dbClientRaw === 'postgres' || dbClientRaw === 'postgresql' || dbClientRaw === 'pg' ? 'postgres' : 'sqlite';
   const uploadDirRaw = overrides.uploadDir ?? process.env.UPLOAD_DIR ?? './data/uploads';
 
   const rawSessionSecret = overrides.sessionSecret ?? process.env.SESSION_SECRET;
@@ -50,6 +53,8 @@ export function loadConfig(overrides = {}) {
     port: toInt(overrides.port ?? process.env.PORT, 3001),
     clientOrigin: overrides.clientOrigin ?? process.env.CLIENT_ORIGIN ?? 'http://localhost:5173',
     dbPath: dbPathRaw === ':memory:' ? ':memory:' : path.resolve(ROOT_DIR, dbPathRaw),
+    databaseUrl,
+    dbClient,
     uploadDir: path.resolve(ROOT_DIR, uploadDirRaw),
     sessionSecret: rawSessionSecret && !isPlaceholderSecret(rawSessionSecret) ? rawSessionSecret : EPHEMERAL_DEV_SESSION_SECRET,
     sessionTtlHours: toInt(overrides.sessionTtlHours ?? process.env.SESSION_TTL_HOURS, 12),

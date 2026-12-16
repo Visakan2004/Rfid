@@ -9,6 +9,10 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: DB_CLIENT
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
       - key: COOKIE_SECURE
         value: "true"
       - key: SESSION_SECRET

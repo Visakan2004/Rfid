@@ -43,13 +43,13 @@ export function createAuthRoutes({ authService, authMiddleware, loginRateLimiter
     res.json({ csrfToken: token });
   });
 
-  router.post('/login', loginRateLimiter, (req, res, next) => {
+  router.post('/login', loginRateLimiter, async (req, res, next) => {
     try {
       const data = loginSchema.parse(req.body);
       const ipAddress = req.ip || req.socket?.remoteAddress || 'unknown';
       const userAgent = req.get('user-agent') || '';
 
-      const result = authService.login({
+      const result = await authService.login({
         identifier: data.identifier,
         password: data.password,
         rememberMe: data.rememberMe,
@@ -80,11 +80,15 @@ export function createAuthRoutes({ authService, authMiddleware, loginRateLimiter
     }
   });
 
-  router.post('/logout', authMiddleware.authenticate, authMiddleware.verifyCsrf, (req, res) => {
-    const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
-    authService.logout(rawToken, req.ip || 'unknown');
-    authMiddleware.clearAuthCookies(res);
-    res.json({ ok: true, message: 'Logged out successfully.' });
+  router.post('/logout', authMiddleware.authenticate, authMiddleware.verifyCsrf, async (req, res, next) => {
+    try {
+      const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
+      await authService.logout(rawToken, req.ip || 'unknown');
+      authMiddleware.clearAuthCookies(res);
+      return res.json({ ok: true, message: 'Logged out successfully.' });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   router.get('/me', authMiddleware.authenticate, (req, res) => {
@@ -95,10 +99,10 @@ export function createAuthRoutes({ authService, authMiddleware, loginRateLimiter
     });
   });
 
-  router.post('/forgot-password', loginRateLimiter, (req, res, next) => {
+  router.post('/forgot-password', loginRateLimiter, async (req, res, next) => {
     try {
       const { email } = forgotPasswordSchema.parse(req.body);
-      const result = authService.requestPasswordReset(email, req.ip || 'unknown');
+      const result = await authService.requestPasswordReset(email, req.ip || 'unknown');
       res.json({
         ok: true,
         message: 'If an active account matches that email, password reset instructions have been issued.',
@@ -109,10 +113,10 @@ export function createAuthRoutes({ authService, authMiddleware, loginRateLimiter
     }
   });
 
-  router.post('/reset-password', loginRateLimiter, (req, res, next) => {
+  router.post('/reset-password', loginRateLimiter, async (req, res, next) => {
     try {
       const data = resetPasswordSchema.parse(req.body);
-      const result = authService.resetPassword({
+      const result = await authService.resetPassword({
         token: data.token,
         newPassword: data.newPassword,
         ipAddress: req.ip || 'unknown',
@@ -126,10 +130,10 @@ export function createAuthRoutes({ authService, authMiddleware, loginRateLimiter
     }
   });
 
-  router.post('/change-password', authMiddleware.authenticate, authMiddleware.verifyCsrf, (req, res, next) => {
+  router.post('/change-password', authMiddleware.authenticate, authMiddleware.verifyCsrf, async (req, res, next) => {
     try {
       const data = changePasswordSchema.parse(req.body);
-      const result = authService.changePassword({
+      const result = await authService.changePassword({
         userId: req.auth.user.id,
         currentPassword: data.currentPassword,
         newPassword: data.newPassword,

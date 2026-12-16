@@ -3,10 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { ensureAsyncDb } from '../db/connection.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { recordAudit } from './auditService.js';
 
 export function createBackupService({ db, config, storageService, logger = null }) {
+  const adb = ensureAsyncDb(db);
   const bucket = config?.supabaseBuckets?.backups || 'backups';
   let backupInProgress = false;
   let scheduleTimer = null;
@@ -19,28 +21,68 @@ export function createBackupService({ db, config, storageService, logger = null 
     backupInProgress = true;
     const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const suffix = crypto.randomBytes(3).toString('hex');
-    const fileName = `rfid_analytics_backup_${ts}_${suffix}.sqlite`;
+    const isPostgres = adb.dialect === 'postgres';
+    const fileName = isPostgres
+      ? `rfid_analytics_pg_backup_${ts}_${suffix}.json`
+      : `rfid_analytics_backup_${ts}_${suffix}.sqlite`;
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stylehub-bak-'));
     const tempPath = path.join(tempDir, fileName);
 
     try {
-      db.exec(`VACUUM INTO '${tempPath.replaceAll('\\', '/')}'`);
-      const buffer = fs.readFileSync(tempPath);
-      const objectPath = `sqlite/${fileName}`;
+      let buffer;
+      let objectPath;
+      let contentType;
+
+      if (isPostgres) {
+        const tableRows = await adb.all(`
+          SELECT tablename
+          FROM pg_tables
+          WHERE schemaname = 'public'
+          ORDER BY tablename ASC
+        `);
+        const tablesData = {};
+        const tableCounts = {};
+        for (const { tablename } of tableRows) {
+          if (!/^[a-zA-Z0-9_]+$/.test(tablename)) continue;
+          const rows = await adb.all(`SELECT * FROM "${tablename}"`);
+          tablesData[tablename] = rows;
+          tableCounts[tablename] = rows.length;
+        }
+        const payloadObj = {
+          format: 'stylehub-postgres-snapshot-v1',
+          dialect: 'postgres',
+          createdAt: new Date().toISOString(),
+          tableCount: Object.keys(tablesData).length,
+          tableCounts,
+          tables: tablesData,
+        };
+        const dataJson = JSON.stringify(payloadObj);
+        const sha256 = crypto.createHash('sha256').update(dataJson).digest('hex');
+        buffer = Buffer.from(JSON.stringify({ ...payloadObj, sha256 }), 'utf8');
+        objectPath = `postgres/${fileName}`;
+        contentType = 'application/json; charset=utf-8';
+      } else {
+        const sqliteHandle = adb.sqliteDb || db;
+        sqliteHandle.exec(`VACUUM INTO '${tempPath.replaceAll('\\', '/')}'`);
+        buffer = fs.readFileSync(tempPath);
+        objectPath = `sqlite/${fileName}`;
+        contentType = 'application/vnd.sqlite3';
+      }
 
       const stored = await storageService.uploadObject({
         bucket,
         objectPath,
         buffer,
-        contentType: 'application/vnd.sqlite3',
+        contentType,
       });
 
-      const info = db.prepare(`
+      const record = await adb.get(`
         INSERT INTO database_backups (
           file_name, storage_bucket, storage_path, size_bytes, trigger_type, status, created_by, created_by_email
         )
         VALUES (?, ?, ?, ?, ?, 'completed', ?, ?)
-      `).run(
+        RETURNING *
+      `, [
         fileName,
         stored.bucket,
         stored.objectPath,
@@ -48,33 +90,32 @@ export function createBackupService({ db, config, storageService, logger = null 
         triggerType,
         actorUser?.id ?? null,
         actorUser?.email ?? null
-      );
+      ]);
 
-      const record = db.prepare('SELECT * FROM database_backups WHERE id = ?').get(Number(info.lastInsertRowid));
-      recordAudit(db, {
+      await recordAudit(db, {
         actorUserId: actorUser?.id ?? null,
         actorEmail: actorUser?.email ?? null,
         action: 'database.backup_created',
         resourceType: 'database_backup',
         resourceId: record.id,
         ipAddress,
-        metadata: { fileName, bucket: stored.bucket, objectPath: stored.objectPath, sizeBytes: buffer.length, triggerType, mode: stored.mode },
+        metadata: { fileName, bucket: stored.bucket, objectPath: stored.objectPath, sizeBytes: buffer.length, triggerType, mode: stored.mode, dialect: adb.dialect },
       });
 
-      logger?.info('Database backup created', { id: record.id, fileName, triggerType, mode: stored.mode, sizeBytes: buffer.length });
+      logger?.info('Database backup created', { id: record.id, fileName, triggerType, mode: stored.mode, sizeBytes: buffer.length, dialect: adb.dialect });
       return record;
     } catch (err) {
       try {
-        db.prepare(`
+        await adb.run(`
           INSERT INTO database_backups (
             file_name, storage_bucket, storage_path, size_bytes, trigger_type, status, created_by, created_by_email
           )
           VALUES (?, ?, NULL, 0, ?, 'failed', ?, ?)
-        `).run(fileName, bucket, triggerType, actorUser?.id ?? null, actorUser?.email ?? null);
+        `, [fileName, bucket, triggerType, actorUser?.id ?? null, actorUser?.email ?? null]);
       } catch {
         // ignore secondary insert error
       }
-      recordAudit(db, {
+      await recordAudit(db, {
         actorUserId: actorUser?.id ?? null,
         actorEmail: actorUser?.email ?? null,
         action: 'database.backup_failed',
@@ -94,17 +135,17 @@ export function createBackupService({ db, config, storageService, logger = null 
     }
   }
 
-  function listBackups(limit = 50) {
-    return db.prepare(`
+  async function listBackups(limit = 50) {
+    return adb.all(`
       SELECT id, file_name, storage_bucket, storage_path, size_bytes, trigger_type, status, created_by, created_by_email, created_at
       FROM database_backups
       ORDER BY created_at DESC, id DESC
       LIMIT ?
-    `).all(Math.min(200, Math.max(1, Number(limit) || 50)));
+    `, [Math.min(200, Math.max(1, Number(limit) || 50))]);
   }
 
   async function downloadBackup(id) {
-    const row = db.prepare('SELECT * FROM database_backups WHERE id = ?').get(Number(id));
+    const row = await adb.get('SELECT * FROM database_backups WHERE id = ?', [Number(id)]);
     if (!row || row.status !== 'completed' || !row.storage_path) {
       throw new AppError(404, 'NOT_FOUND', 'Completed backup file not found.');
     }
@@ -112,20 +153,71 @@ export function createBackupService({ db, config, storageService, logger = null 
       bucket: row.storage_bucket || bucket,
       objectPath: row.storage_path,
     });
+    const isJson = String(row.file_name || '').endsWith('.json');
     return {
       record: row,
       buffer: downloaded.buffer,
-      contentType: downloaded.contentType || 'application/vnd.sqlite3',
+      contentType: downloaded.contentType || (isJson ? 'application/json; charset=utf-8' : 'application/vnd.sqlite3'),
     };
   }
 
   /**
    * Non-destructive restore validation:
-   * Downloads the backup into an isolated temp file, runs PRAGMA integrity_check,
+   * Downloads the backup into an isolated temp context, checks integrity/checksum,
    * and verifies core table counts without touching the live production database.
    */
   async function validateRestore(id, { actorUser = null, ipAddress = null } = {}) {
     const { record, buffer } = await downloadBackup(id);
+
+    if (String(record.file_name || '').endsWith('.json')) {
+      let parsed;
+      try {
+        parsed = JSON.parse(buffer.toString('utf8'));
+      } catch {
+        throw new AppError(422, 'BACKUP_CORRUPTED', 'PostgreSQL JSON snapshot could not be parsed.');
+      }
+      const { sha256, ...rest } = parsed;
+      const expectedSha = crypto.createHash('sha256').update(JSON.stringify(rest)).digest('hex');
+      if (!sha256 || sha256 !== expectedSha) {
+        throw new AppError(422, 'BACKUP_CORRUPTED', 'PostgreSQL snapshot SHA-256 checksum verification failed.');
+      }
+      const tables = Object.keys(parsed.tables || {});
+      const requiredTables = ['products', 'rfid_tags', 'rfid_events', 'users', 'stores'];
+      const missingTables = requiredTables.filter((t) => !tables.includes(t));
+      if (missingTables.length > 0) {
+        throw new AppError(422, 'BACKUP_INVALID_SCHEMA', `Missing core tables: ${missingTables.join(', ')}`);
+      }
+      const counts = {
+        products: (parsed.tables.products || []).length,
+        rfidTags: (parsed.tables.rfid_tags || []).length,
+        rfidEvents: (parsed.tables.rfid_events || []).length,
+        mirrorSessions: (parsed.tables.mirror_sessions || []).length,
+        posTransactions: (parsed.tables.pos_transactions || []).length,
+        users: (parsed.tables.users || []).length,
+      };
+      await recordAudit(db, {
+        actorUserId: actorUser?.id ?? null,
+        actorEmail: actorUser?.email ?? null,
+        action: 'database.backup_restore_validated',
+        resourceType: 'database_backup',
+        resourceId: record.id,
+        ipAddress,
+        metadata: { fileName: record.file_name, integrity: 'ok', counts },
+      });
+      return {
+        ok: true,
+        backupId: record.id,
+        fileName: record.file_name,
+        sizeBytes: buffer.length,
+        integrity: 'ok',
+        tableCount: tables.length,
+        counts,
+        liveDatabaseModified: false,
+        restoreInstructions:
+          'Live PostgreSQL database was NOT modified. Snapshot SHA-256 checksum and core table counts verified cleanly.',
+      };
+    }
+
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stylehub-restore-val-'));
     const tempPath = path.join(tempDir, record.file_name);
 
@@ -156,7 +248,7 @@ export function createBackupService({ db, config, storageService, logger = null 
           users: testDb.prepare('SELECT COUNT(*) AS c FROM users').get().c,
         };
 
-        recordAudit(db, {
+        await recordAudit(db, {
           actorUserId: actorUser?.id ?? null,
           actorEmail: actorUser?.email ?? null,
           action: 'database.backup_restore_validated',

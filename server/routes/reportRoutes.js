@@ -1,6 +1,8 @@
 import { Router } from 'express';
+import { ensureAsyncDb } from '../db/connection.js';
 
 export function createReportRoutes({ db, config = {}, authMiddleware, reportService, storageService = null }) {
+  const adb = ensureAsyncDb(db);
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
   const reportsBucket = config?.supabaseBuckets?.reports || 'reports';
@@ -15,27 +17,31 @@ export function createReportRoutes({ db, config = {}, authMiddleware, reportServ
       buffer,
       contentType,
     });
-    db.prepare(`UPDATE reports SET storage_bucket = ?, storage_path = ? WHERE id = ?`).run(
+    await adb.run(`UPDATE reports SET storage_bucket = ?, storage_path = ? WHERE id = ?`, [
       stored.bucket,
       stored.objectPath,
       reportId
-    );
+    ]);
   }
 
-  router.get('/preview', authenticate, requirePermission('reports.view'), (req, res) => {
-    const reportType = String(req.query.reportType || 'executive_summary');
-    const dataset = reportService.buildReportDataset({
-      reportType,
-      filters: req.query,
-      authUser: req.auth.user,
-    });
-    res.json(dataset);
+  router.get('/preview', authenticate, requirePermission('reports.view'), async (req, res, next) => {
+    try {
+      const reportType = String(req.query.reportType || 'executive_summary');
+      const dataset = await reportService.buildReportDataset({
+        reportType,
+        filters: req.query,
+        authUser: req.auth.user,
+      });
+      res.json(dataset);
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post('/export', authenticate, verifyCsrf, requirePermission('reports.export'), async (req, res, next) => {
     try {
       const { reportType = 'executive_summary', format = 'csv', filters = {} } = req.body || {};
-      const dataset = reportService.buildReportDataset({
+      const dataset = await reportService.buildReportDataset({
         reportType,
         filters,
         authUser: req.auth.user,
@@ -44,7 +50,7 @@ export function createReportRoutes({ db, config = {}, authMiddleware, reportServ
       const ctx = { user: req.auth.user, ipAddress: req.ip };
 
       if (format === 'csv') {
-        const { reportId, fileName, buffer } = reportService.exportCsv(dataset, ctx);
+        const { reportId, fileName, buffer } = await reportService.exportCsv(dataset, ctx);
         await persistReportToStorage({ reportId, fileName, buffer, contentType: 'text/csv; charset=utf-8' });
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
@@ -78,20 +84,24 @@ export function createReportRoutes({ db, config = {}, authMiddleware, reportServ
     }
   });
 
-  router.get('/history', authenticate, requirePermission('reports.view'), (req, res) => {
-    const items = db.prepare(`
-      SELECT r.*, u.full_name AS generated_by_name, u.email AS generated_by_email
-      FROM reports r
-      LEFT JOIN users u ON u.id = r.generated_by
-      ORDER BY r.created_at DESC, r.id DESC
-      LIMIT 50
-    `).all();
-    res.json({ items });
+  router.get('/history', authenticate, requirePermission('reports.view'), async (req, res, next) => {
+    try {
+      const items = await adb.all(`
+        SELECT r.*, u.full_name AS generated_by_name, u.email AS generated_by_email
+        FROM reports r
+        LEFT JOIN users u ON u.id = r.generated_by
+        ORDER BY r.created_at DESC, r.id DESC
+        LIMIT 50
+      `);
+      res.json({ items });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/:id/download', authenticate, requirePermission('reports.view'), async (req, res, next) => {
     try {
-      const row = db.prepare('SELECT * FROM reports WHERE id = ?').get(Number(req.params.id));
+      const row = await adb.get('SELECT * FROM reports WHERE id = ?', [Number(req.params.id)]);
       if (!row) {
         return res.status(404).json({ error: 'NOT_FOUND', message: 'Report not found.' });
       }

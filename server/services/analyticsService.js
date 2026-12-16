@@ -1,4 +1,5 @@
-import { getSessionizationRules } from './sessionizationService.js';
+import { ensureAsyncDb } from '../db/connection.js';
+import { getSessionizationRulesAsync } from './sessionizationService.js';
 import { DEPARTMENT_LABELS } from '../utils/catalogueTaxonomy.js';
 
 const FORMATTER_CACHE = new Map();
@@ -195,25 +196,33 @@ const ACTIVE_FASHION_EXISTS = (alias) => `
 `;
 
 export function createAnalyticsService(db) {
+  const adb = ensureAsyncDb(db);
+  const likeOp = adb.dialect === 'postgres' ? 'ILIKE' : 'LIKE';
+  const round1 = (expr) => (adb.dialect === 'postgres' ? `ROUND((${expr})::numeric, 1)` : `ROUND(${expr}, 1)`);
+  const round2 = (expr) => (adb.dialect === 'postgres' ? `ROUND((${expr})::numeric, 2)` : `ROUND(${expr}, 2)`);
+  const groupConcatDistinct = (expr) =>
+    adb.dialect === 'postgres'
+      ? `STRING_AGG(DISTINCT (${expr})::text, ',')`
+      : `GROUP_CONCAT(DISTINCT ${expr})`;
   const biCache = new Map();
 
-  function getDbWatermark() {
+  async function getDbWatermark() {
     try {
-      const evMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM rfid_events').get().m;
-      const sessMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM interaction_sessions').get().m;
-      const posMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM pos_transactions').get().m;
-      const mirMax = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM mirror_sessions').get().m;
+      const evMax = Number((await adb.get('SELECT COALESCE(MAX(id), 0) AS m FROM rfid_events'))?.m || 0);
+      const sessMax = Number((await adb.get('SELECT COALESCE(MAX(id), 0) AS m FROM interaction_sessions'))?.m || 0);
+      const posMax = Number((await adb.get('SELECT COALESCE(MAX(id), 0) AS m FROM pos_transactions'))?.m || 0);
+      const mirMax = Number((await adb.get('SELECT COALESCE(MAX(id), 0) AS m FROM mirror_sessions'))?.m || 0);
       return `${evMax}:${sessMax}:${posMax}:${mirMax}`;
     } catch {
       return '0';
     }
   }
 
-  function withBiCache(prefix, filters, computeFn) {
-    const key = `${prefix}:${getDbWatermark()}:${JSON.stringify(filters)}`;
+  async function withBiCache(prefix, filters, computeFn) {
+    const key = `${prefix}:${await getDbWatermark()}:${JSON.stringify(filters)}`;
     const hit = biCache.get(key);
     if (hit && Date.now() - hit.ts < 15000) return hit.value;
-    const value = computeFn();
+    const value = await computeFn();
     biCache.set(key, { ts: Date.now(), value });
     if (biCache.size > 40) {
       const oldestKey = biCache.keys().next().value;
@@ -475,18 +484,18 @@ export function createAnalyticsService(db) {
     return { where: clauses.join(' AND '), params };
   }
 
-  function computePeriodMetrics(filters, startIso, endIso) {
+  async function computePeriodMetrics(filters, startIso, endIso) {
     const evW = buildEventWhere(filters, startIso, endIso, 'e');
-    const evAgg = db.prepare(`
+    const evAgg = await adb.get(`
       SELECT COUNT(*) AS cnt, COUNT(DISTINCT e.tag_epc) AS unique_epcs
       FROM rfid_events e
       WHERE ${evW.where}
-    `).get(...evW.params);
-    const totalDetections = evAgg?.cnt || 0;
-    const uniqueEpcsDetected = evAgg?.unique_epcs || 0;
+    `, evW.params);
+    const totalDetections = Number(evAgg?.cnt || 0);
+    const uniqueEpcsDetected = Number(evAgg?.unique_epcs || 0);
 
     const sessW = buildSessionWhere(filters, startIso, endIso, 's');
-    const sessAgg = db.prepare(`
+    const sessAggRaw = await adb.get(`
       SELECT
         COUNT(*) AS total_sessions,
         SUM(CASE WHEN COALESCE(s.is_qualified, 1) = 1 THEN 1 ELSE 0 END) AS qualified_sessions,
@@ -504,9 +513,25 @@ export function createAnalyticsService(db) {
         SUM(CASE WHEN COALESCE(s.outcome, 'UNCLASSIFIED') = 'UNCLASSIFIED' THEN 1 ELSE 0 END) AS unclassified_count
       FROM interaction_sessions s
       WHERE ${sessW.where}
-    `).get(...sessW.params);
+    `, sessW.params);
+    const sessAgg = {
+      total_sessions: Number(sessAggRaw?.total_sessions || 0),
+      qualified_sessions: Number(sessAggRaw?.qualified_sessions || 0),
+      unique_products: Number(sessAggRaw?.unique_products || 0),
+      unique_tags: Number(sessAggRaw?.unique_tags || 0),
+      total_duration_sec: Number(sessAggRaw?.total_duration_sec || 0),
+      avg_duration_sec: Number(sessAggRaw?.avg_duration_sec || 0),
+      max_duration_sec: Number(sessAggRaw?.max_duration_sec || 0),
+      short_count: Number(sessAggRaw?.short_count || 0),
+      medium_count: Number(sessAggRaw?.medium_count || 0),
+      long_count: Number(sessAggRaw?.long_count || 0),
+      sold_count: Number(sessAggRaw?.sold_count || 0),
+      tried_count: Number(sessAggRaw?.tried_count || 0),
+      returned_count: Number(sessAggRaw?.returned_count || 0),
+      unclassified_count: Number(sessAggRaw?.unclassified_count || 0),
+    };
 
-    const repeatStats = db.prepare(`
+    const repeatStatsRaw = await adb.get(`
       SELECT
         COUNT(*) AS active_products,
         SUM(CASE WHEN sess_cnt > 1 THEN 1 ELSE 0 END) AS repeat_products
@@ -515,20 +540,24 @@ export function createAnalyticsService(db) {
         FROM interaction_sessions s
         WHERE ${sessW.where} AND COALESCE(s.is_qualified, 1) = 1
         GROUP BY s.rfid_tag_id
-      )
-    `).get(...sessW.params);
+      ) sub
+    `, sessW.params);
+    const repeatStats = {
+      active_products: Number(repeatStatsRaw?.active_products || 0),
+      repeat_products: Number(repeatStatsRaw?.repeat_products || 0),
+    };
 
     const repeatRate =
       repeatStats.active_products > 0
         ? Number(((repeatStats.repeat_products / repeatStats.active_products) * 100).toFixed(1))
         : null;
 
-    const durations = db.prepare(`
+    const durations = (await adb.all(`
       SELECT s.duration_sec
       FROM interaction_sessions s
       WHERE ${sessW.where}
       ORDER BY s.duration_sec ASC
-    `).all(...sessW.params).map((r) => r.duration_sec);
+    `, sessW.params)).map((r) => Number(r.duration_sec || 0));
 
     let medianDurationSec = null;
     if (durations.length > 0) {
@@ -558,20 +587,20 @@ export function createAnalyticsService(db) {
       catParams.push(filters.categoryId);
     }
 
-    const totalCatalogProducts = db.prepare(`
+    const totalCatalogProducts = Number((await adb.get(`
       SELECT COUNT(*) AS cnt
       FROM products p
       WHERE ${catClauses.join(' AND ')}
-    `).get(...catParams).cnt;
+    `, catParams))?.cnt || 0);
 
-    const totalTaggedGarments = db.prepare(`
+    const totalTaggedGarments = Number((await adb.get(`
       SELECT COUNT(DISTINCT t.id) AS cnt
       FROM rfid_tags t
       JOIN products p ON p.id = t.product_id
       WHERE ${catClauses.join(' AND ')} AND t.status = 'assigned'
-    `).get(...catParams).cnt;
+    `, catParams))?.cnt || 0);
 
-    const topProduct = db.prepare(`
+    const topProductRaw = await adb.get(`
       SELECT p.id, p.name, p.sku, p.department, c.name AS category_name,
              COALESCE(NULLIF(p.garment_type, ''), NULLIF(p.subcategory, ''), p.dress_type) AS subcategory,
              COALESCE(p.size, p.dress_size) AS size,
@@ -581,10 +610,12 @@ export function createAnalyticsService(db) {
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
       WHERE ${sessW.where}
-      GROUP BY p.id
+      GROUP BY p.id, p.name, p.sku, p.department, c.name, p.garment_type, p.subcategory,
+               p.dress_type, p.size, p.dress_size, p.color, p.dress_color, p.image_url
       ORDER BY sessions DESC, p.name ASC
       LIMIT 1
-    `).get(...sessW.params);
+    `, sessW.params);
+    const topProduct = topProductRaw ? { ...topProductRaw, sessions: Number(topProductRaw.sessions || 0) } : null;
 
     return {
       totalDetections,
@@ -615,9 +646,9 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function resolveBoutiqueTimezoneContext(filters) {
+  async function resolveBoutiqueTimezoneContext(filters) {
     if (filters.storeId) {
-      const store = db.prepare('SELECT id, name, timezone FROM stores WHERE id = ? AND deleted_at IS NULL').get(filters.storeId);
+      const store = await adb.get('SELECT id, name, timezone FROM stores WHERE id = ? AND deleted_at IS NULL', [filters.storeId]);
       const tz = getSafeTimezone(store?.timezone || 'UTC');
       return {
         primaryTimezone: tz,
@@ -627,9 +658,9 @@ export function createAnalyticsService(db) {
         isMixed: false,
       };
     }
-    const activeStores = db.prepare('SELECT id, name, timezone FROM stores WHERE deleted_at IS NULL ORDER BY id ASC').all();
+    const activeStores = await adb.all('SELECT id, name, timezone FROM stores WHERE deleted_at IS NULL ORDER BY id ASC');
     const tzList = Array.from(new Set(activeStores.map((s) => getSafeTimezone(s.timezone || 'UTC'))));
-    const sysTzRow = db.prepare("SELECT setting_value FROM system_settings WHERE setting_key = 'default_timezone'").get();
+    const sysTzRow = await adb.get("SELECT setting_value FROM system_settings WHERE setting_key = 'default_timezone'");
     const fallbackTz = tzList[0] || getSafeTimezone(sysTzRow?.setting_value || 'UTC');
     return {
       primaryTimezone: fallbackTz,
@@ -640,13 +671,13 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function computeLocalTemporalStats(whereClause, params) {
-    const rows = db.prepare(`
+  async function computeLocalTemporalStats(whereClause, params) {
+    const rows = await adb.all(`
       SELECT s.first_detected_at, s.duration_sec, COALESCE(st.timezone, 'UTC') AS store_timezone
       FROM interaction_sessions s
       LEFT JOIN stores st ON st.id = s.store_id
       WHERE ${whereClause}
-    `).all(...params);
+    `, params);
 
     const hourCounts = Array.from({ length: 24 }, () => 0);
     const matrixMap = new Map();
@@ -695,14 +726,14 @@ export function createAnalyticsService(db) {
     return { peakHours, dayparts, weekdayVsWeekend, timeOfDayMatrix };
   }
 
-  function getExecutiveDashboard(rawFilters, authUser) {
+  async function getExecutiveDashboard(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const timezone = await resolveBoutiqueTimezoneContext(filters);
     const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
-    const rules = getSessionizationRules(db);
+    const rules = await getSessionizationRulesAsync(db);
 
-    const current = computePeriodMetrics(filters, range.startIso, range.endIso);
-    const previous = computePeriodMetrics(filters, range.prevStartIso, range.prevEndIso);
+    const current = await computePeriodMetrics(filters, range.startIso, range.endIso);
+    const previous = await computePeriodMetrics(filters, range.prevStartIso, range.prevEndIso);
 
     const posClauses = ['pt.purchased_at >= ?', 'pt.purchased_at <= ?'];
     const posParams = [range.startIso, range.endIso];
@@ -717,7 +748,7 @@ export function createAnalyticsService(db) {
     const posWhere = posClauses.join(' AND ');
 
     // Strictly separate Verified POS Data (is_simulated = 0) from Simulated POS records
-    const verifiedPosRow = db.prepare(`
+    const verifiedPosRowRaw = await adb.get(`
       SELECT
         COUNT(DISTINCT pt.transaction_ref) AS sales_transactions,
         COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
@@ -728,12 +759,21 @@ export function createAnalyticsService(db) {
         MAX(pt.purchased_at) AS latest_verified_at
       FROM pos_transactions pt
       WHERE pt.is_simulated = 0 AND ${posWhere}
-    `).get(...posParams);
+    `, posParams);
+    const verifiedPosRow = {
+      sales_transactions: Number(verifiedPosRowRaw?.sales_transactions || 0),
+      units_sold: Number(verifiedPosRowRaw?.units_sold || 0),
+      returned_units: Number(verifiedPosRowRaw?.returned_units || 0),
+      unique_garments_sold: Number(verifiedPosRowRaw?.unique_garments_sold || 0),
+      total_revenue: Number(verifiedPosRowRaw?.total_revenue || 0),
+      unmatched_transactions: Number(verifiedPosRowRaw?.unmatched_transactions || 0),
+      latest_verified_at: verifiedPosRowRaw?.latest_verified_at || null,
+    };
 
-    const posLastSyncAt = db.prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'pos_last_sync_at'`).get()?.setting_value || null;
-    const posProvider = db.prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'pos_provider'`).get()?.setting_value || 'none';
+    const posLastSyncAt = (await adb.get(`SELECT setting_value FROM system_settings WHERE setting_key = 'pos_last_sync_at'`))?.setting_value || null;
+    const posProvider = (await adb.get(`SELECT setting_value FROM system_settings WHERE setting_key = 'pos_provider'`))?.setting_value || 'none';
 
-    const simPosRow = db.prepare(`
+    const simPosRowRaw = await adb.get(`
       SELECT
         COUNT(*) AS cnt,
         COUNT(DISTINCT CASE WHEN pt.quantity > 0 THEN pt.transaction_ref END) AS sales_transactions,
@@ -743,8 +783,16 @@ export function createAnalyticsService(db) {
         SUM(CASE WHEN pt.data_source = 'imported' THEN 1 ELSE 0 END) AS imported_count
       FROM pos_transactions pt
       WHERE pt.is_simulated = 1 AND ${posWhere}
-    `).get(...posParams);
-    const simPosCount = simPosRow?.cnt || 0;
+    `, posParams);
+    const simPosRow = {
+      cnt: Number(simPosRowRaw?.cnt || 0),
+      sales_transactions: Number(simPosRowRaw?.sales_transactions || 0),
+      units_sold: Number(simPosRowRaw?.units_sold || 0),
+      returned_units: Number(simPosRowRaw?.returned_units || 0),
+      total_revenue: Number(simPosRowRaw?.total_revenue || 0),
+      imported_count: Number(simPosRowRaw?.imported_count || 0),
+    };
+    const simPosCount = simPosRow.cnt;
 
     const prevPosClauses = ['pt.purchased_at >= ?', 'pt.purchased_at <= ?'];
     const prevPosParams = [range.prevStartIso, range.prevEndIso];
@@ -756,22 +804,27 @@ export function createAnalyticsService(db) {
     if (filters.dataSource === 'imported') {
       prevPosClauses.push("pt.data_source = 'imported'");
     }
-    const prevVerifiedPosRow = db.prepare(`
+    const prevVerifiedPosRowRaw = await adb.get(`
       SELECT
         COUNT(DISTINCT pt.transaction_ref) AS sales_transactions,
         COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
         COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units
       FROM pos_transactions pt
       WHERE pt.is_simulated = 0 AND ${prevPosClauses.join(' AND ')}
-    `).get(...prevPosParams);
+    `, prevPosParams);
+    const prevVerifiedPosRow = {
+      sales_transactions: Number(prevVerifiedPosRowRaw?.sales_transactions || 0),
+      units_sold: Number(prevVerifiedPosRowRaw?.units_sold || 0),
+      returned_units: Number(prevVerifiedPosRowRaw?.returned_units || 0),
+    };
 
-    const prevSimPosRow = db.prepare(`
+    const prevSimPosRow = await adb.get(`
       SELECT
         COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
         COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units
       FROM pos_transactions pt
       WHERE pt.is_simulated = 1 AND ${prevPosClauses.join(' AND ')}
-    `).get(...prevPosParams);
+    `, prevPosParams);
 
     const hasVerifiedPos = (verifiedPosRow?.sales_transactions || 0) > 0;
     const hasSimulatedPos = !hasVerifiedPos && (filters.dataSource !== 'live' && filters.dataSource !== 'physical') && (simPosRow?.sales_transactions || 0) > 0;
@@ -829,7 +882,7 @@ export function createAnalyticsService(db) {
     const qualifiedFittingSessions = current.triedCount;
     if ((hasVerifiedPos || hasSimulatedPos) && qualifiedFittingSessions > 0) {
       const curSessInfo = buildSessionWhere(filters, range.startIso, range.endIso, 's');
-      const matchedRow = db.prepare(`
+      const matchedRow = await adb.get(`
         SELECT COUNT(DISTINCT s.id) AS cnt
         FROM interaction_sessions s
         WHERE ${curSessInfo.where}
@@ -839,8 +892,8 @@ export function createAnalyticsService(db) {
             WHERE pt.is_simulated = ? AND pt.quantity > 0 AND pt.rfid_tag_id = s.rfid_tag_id
               AND pt.purchased_at >= s.first_detected_at
           )
-      `).get(...curSessInfo.params, hasVerifiedPos ? 0 : 1);
-      matchedFittingSessions = matchedRow?.cnt || 0;
+      `, [...curSessInfo.params, hasVerifiedPos ? 0 : 1]);
+      matchedFittingSessions = Number(matchedRow?.cnt || 0);
       tryOnConversionRate = Number(((matchedFittingSessions / qualifiedFittingSessions) * 100).toFixed(1));
     }
 
@@ -870,49 +923,58 @@ export function createAnalyticsService(db) {
       rParams.push(filters.readerId);
     }
     const rWhere = rClauses.join(' AND ');
-    const readerRows = db.prepare(`SELECT r.status, COUNT(*) AS cnt FROM rfid_readers r WHERE ${rWhere} GROUP BY r.status`).all(...rParams);
+    const readerRows = await adb.all(`SELECT r.status, COUNT(*) AS cnt FROM rfid_readers r WHERE ${rWhere} GROUP BY r.status`, rParams);
     const readerStatusMap = { online: 0, offline: 0, disconnected: 0, warning: 0, unknown: 0, simulated: 0 };
-    for (const row of readerRows) readerStatusMap[row.status] = row.cnt;
+    for (const row of readerRows) readerStatusMap[row.status] = Number(row.cnt || 0);
     const totalReaders = Object.values(readerStatusMap).reduce((a, b) => a + b, 0);
 
     const curSessW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
     const prevSessW = buildSessionWhere(filters, range.prevStartIso, range.prevEndIso, 's');
 
     // Daily, Weekly, Monthly Dress Trends (including Sales & Try-on counts)
-    const dailyTrend = db.prepare(`
+    const dailyTrend = (await adb.all(`
       SELECT substr(s.first_detected_at, 1, 10) AS bucket,
              COUNT(*) AS sessions,
              SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold,
              SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration
+             ${round1('AVG(s.duration_sec)')} AS avg_duration
       FROM interaction_sessions s
       WHERE ${curSessW.where}
-      GROUP BY bucket
+      GROUP BY substr(s.first_detected_at, 1, 10)
       ORDER BY bucket ASC
-    `).all(...curSessW.params);
+    `, curSessW.params)).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      sold: Number(r.sold || 0),
+      tried: Number(r.tried || 0),
+      avg_duration: Number(r.avg_duration || 0),
+    }));
 
-    const prevDailyTrend = db.prepare(`
+    const prevDailyTrend = (await adb.all(`
       SELECT substr(s.first_detected_at, 1, 10) AS bucket, COUNT(*) AS sessions
       FROM interaction_sessions s
       WHERE ${prevSessW.where}
-      GROUP BY bucket
+      GROUP BY substr(s.first_detected_at, 1, 10)
       ORDER BY bucket ASC
-    `).all(...prevSessW.params);
+    `, prevSessW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-    const weeklyTrend = db.prepare(`
-      SELECT strftime('%Y-W%W', s.first_detected_at) AS bucket, COUNT(*) AS sessions
+    const weekExpr = adb.dialect === 'postgres'
+      ? `to_char(s.first_detected_at::timestamptz, 'IYYY-"W"IW')`
+      : `strftime('%Y-W%W', s.first_detected_at)`;
+    const weeklyTrend = (await adb.all(`
+      SELECT ${weekExpr} AS bucket, COUNT(*) AS sessions
       FROM interaction_sessions s WHERE ${curSessW.where}
-      GROUP BY bucket ORDER BY bucket ASC
-    `).all(...curSessW.params);
+      GROUP BY ${weekExpr} ORDER BY bucket ASC
+    `, curSessW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-    const monthlyTrend = db.prepare(`
+    const monthlyTrend = (await adb.all(`
       SELECT substr(s.first_detected_at, 1, 7) AS bucket, COUNT(*) AS sessions
       FROM interaction_sessions s WHERE ${curSessW.where}
-      GROUP BY bucket ORDER BY bucket ASC
-    `).all(...curSessW.params);
+      GROUP BY substr(s.first_detected_at, 1, 7) ORDER BY bucket ASC
+    `, curSessW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
     // Top Fashion Products (up to 42 so Top 5 / Top 10 / Top 20 & gallery work across Men & Women)
-    const topProducts = db.prepare(`
+    const topProducts = (await adb.all(`
       SELECT p.id, p.sku, p.name, p.department, p.brand, p.material, p.available_sizes, p.stock_status,
              c.id AS category_id, c.name AS category_name,
              COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name) AS subcategory,
@@ -921,23 +983,31 @@ export function createAnalyticsService(db) {
              p.dress_type, p.dress_size, p.dress_color, p.unit_price, p.image_url, p.created_at,
              COUNT(*) AS sessions,
              SUM(s.detection_count) AS detections,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+             ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
       WHERE ${curSessW.where}
-      GROUP BY p.id
+      GROUP BY p.id, p.sku, p.name, p.department, p.brand, p.material, p.available_sizes, p.stock_status,
+               c.id, c.name, p.subcategory, p.dress_type, p.size, p.dress_size, p.color, p.dress_color,
+               p.unit_price, p.image_url, p.created_at
       ORDER BY sessions DESC, avg_duration_sec DESC
       LIMIT 42
-    `).all(...curSessW.params);
+    `, curSessW.params)).map((r) => ({
+      ...r,
+      unit_price: Number(r.unit_price || 0),
+      sessions: Number(r.sessions || 0),
+      detections: Number(r.detections || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+    }));
 
     const prevProdMap = new Map(
-      db.prepare(`
+      (await adb.all(`
         SELECT s.product_id, COUNT(*) AS sessions
         FROM interaction_sessions s
         WHERE ${prevSessW.where} AND s.product_id IS NOT NULL
         GROUP BY s.product_id
-      `).all(...prevSessW.params).map((r) => [r.product_id, r.sessions])
+      `, prevSessW.params)).map((r) => [r.product_id, Number(r.sessions || 0)])
     );
 
     const rankedProducts = topProducts.map((d, idx) => {
@@ -951,45 +1021,54 @@ export function createAnalyticsService(db) {
       };
     });
 
-    const categoryDistribution = db.prepare(`
+    const categoryDistribution = (await adb.all(`
       SELECT c.id AS category_id, c.name AS label, c.department, COUNT(*) AS sessions,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+             ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
       WHERE ${curSessW.where}
-      GROUP BY c.id
+      GROUP BY c.id, c.name, c.department
       ORDER BY sessions DESC
-    `).all(...curSessW.params);
+    `, curSessW.params)).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+    }));
 
-    const dressTypeDistribution = db.prepare(`
+    const dressTypeDistribution = (await adb.all(`
       SELECT COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name) AS label, COUNT(*) AS sessions
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
       WHERE ${curSessW.where}
-      GROUP BY label
+      GROUP BY COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name)
       ORDER BY sessions DESC
       LIMIT 12
-    `).all(...curSessW.params);
+    `, curSessW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
     // Department comparison across consolidated Men's, Women's & Kids' Wear + internal Boys/Girls/Baby breakdown
     const deptBaseFilters = { ...filters, department: '', kidsDemographic: '', categoryId: null, subcategory: '', productId: null };
-    const menMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'men' }, range.startIso, range.endIso);
-    const womenMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'women' }, range.startIso, range.endIso);
-    const kidsMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'kids' }, range.startIso, range.endIso);
-    const boysMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'boys' }, range.startIso, range.endIso);
-    const girlsMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'girls' }, range.startIso, range.endIso);
-    const babyMetrics = computePeriodMetrics({ ...deptBaseFilters, department: 'baby' }, range.startIso, range.endIso);
-    const prevMen = computePeriodMetrics({ ...deptBaseFilters, department: 'men' }, range.prevStartIso, range.prevEndIso);
-    const prevWomen = computePeriodMetrics({ ...deptBaseFilters, department: 'women' }, range.prevStartIso, range.prevEndIso);
-    const prevKids = computePeriodMetrics({ ...deptBaseFilters, department: 'kids' }, range.prevStartIso, range.prevEndIso);
-    const prevBoys = computePeriodMetrics({ ...deptBaseFilters, department: 'boys' }, range.prevStartIso, range.prevEndIso);
-    const prevGirls = computePeriodMetrics({ ...deptBaseFilters, department: 'girls' }, range.prevStartIso, range.prevEndIso);
-    const prevBaby = computePeriodMetrics({ ...deptBaseFilters, department: 'baby' }, range.prevStartIso, range.prevEndIso);
+    const [
+      menMetrics, womenMetrics, kidsMetrics, boysMetrics, girlsMetrics, babyMetrics,
+      prevMen, prevWomen, prevKids, prevBoys, prevGirls, prevBaby,
+    ] = await Promise.all([
+      computePeriodMetrics({ ...deptBaseFilters, department: 'men' }, range.startIso, range.endIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'women' }, range.startIso, range.endIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'kids' }, range.startIso, range.endIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'boys' }, range.startIso, range.endIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'girls' }, range.startIso, range.endIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'baby' }, range.startIso, range.endIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'men' }, range.prevStartIso, range.prevEndIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'women' }, range.prevStartIso, range.prevEndIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'kids' }, range.prevStartIso, range.prevEndIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'boys' }, range.prevStartIso, range.prevEndIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'girls' }, range.prevStartIso, range.prevEndIso),
+      computePeriodMetrics({ ...deptBaseFilters, department: 'baby' }, range.prevStartIso, range.prevEndIso),
+    ]);
     const deptSessW = buildSessionWhere(deptBaseFilters, range.startIso, range.endIso, 's');
 
-    const deptDailyRaw = db.prepare(`
+    const deptDailyRaw = (await adb.all(`
       SELECT substr(s.first_detected_at, 1, 10) AS bucket,
              SUM(CASE WHEN p.department = 'men' THEN 1 ELSE 0 END) AS men,
              SUM(CASE WHEN p.department = 'women' THEN 1 ELSE 0 END) AS women,
@@ -1000,25 +1079,38 @@ export function createAnalyticsService(db) {
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       WHERE ${deptSessW.where}
-      GROUP BY bucket
+      GROUP BY substr(s.first_detected_at, 1, 10)
       ORDER BY bucket ASC
-    `).all(...deptSessW.params);
+    `, deptSessW.params)).map((r) => ({
+      bucket: r.bucket,
+      men: Number(r.men || 0),
+      women: Number(r.women || 0),
+      kids: Number(r.kids || 0),
+      boys: Number(r.boys || 0),
+      girls: Number(r.girls || 0),
+      baby: Number(r.baby || 0),
+    }));
 
-    const categoryComparison = db.prepare(`
+    const categoryComparison = (await adb.all(`
       SELECT CASE WHEN p.department IN ('boys', 'girls', 'baby') THEN 'kids' ELSE p.department END AS main_department,
              p.department, c.id AS category_id, c.name AS category_name,
              COUNT(*) AS sessions,
              SUM(s.detection_count) AS detections,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+             ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
       WHERE ${deptSessW.where}
-      GROUP BY p.department, c.id
+      GROUP BY p.department, c.id, c.name
       ORDER BY sessions DESC
-    `).all(...deptSessW.params);
+    `, deptSessW.params)).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      detections: Number(r.detections || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+    }));
 
-    const deptZoneComparison = db.prepare(`
+    const deptZoneComparison = (await adb.all(`
       SELECT z.name AS zone_name, st.name AS store_name,
              SUM(CASE WHEN p.department = 'men' THEN 1 ELSE 0 END) AS men_sessions,
              SUM(CASE WHEN p.department = 'women' THEN 1 ELSE 0 END) AS women_sessions,
@@ -1032,10 +1124,19 @@ export function createAnalyticsService(db) {
       JOIN store_zones z ON z.id = s.store_zone_id
       JOIN stores st ON st.id = z.store_id
       WHERE ${deptSessW.where}
-      GROUP BY z.id
+      GROUP BY z.id, z.name, st.name
       ORDER BY total_sessions DESC
       LIMIT 12
-    `).all(...deptSessW.params);
+    `, deptSessW.params)).map((r) => ({
+      ...r,
+      men_sessions: Number(r.men_sessions || 0),
+      women_sessions: Number(r.women_sessions || 0),
+      kids_sessions: Number(r.kids_sessions || 0),
+      boys_sessions: Number(r.boys_sessions || 0),
+      girls_sessions: Number(r.girls_sessions || 0),
+      baby_sessions: Number(r.baby_sessions || 0),
+      total_sessions: Number(r.total_sessions || 0),
+    }));
 
     const departmentDistribution = [
       { department: 'women', label: "Women's Wear", sessions: womenMetrics.totalSessions, avg_duration_sec: womenMetrics.avgDurationSec },
@@ -1043,28 +1144,33 @@ export function createAnalyticsService(db) {
       { department: 'kids', label: "Kids' Wear", sessions: kidsMetrics.totalSessions, avg_duration_sec: kidsMetrics.avgDurationSec },
     ];
 
-    const readersFleet = db.prepare(`
+    const readersFleet = (await adb.all(`
       SELECT r.id, r.reader_code, r.name, r.status, r.pipeline, r.integration_mode, r.last_heartbeat_at, r.last_event_at, r.is_live_hardware,
              st.name AS store_name, z.name AS zone_name, z.code AS zone_code,
              COUNT(DISTINCT CASE WHEN e.status = 'processed' THEN e.tag_epc ELSE NULL END) AS epc_read_volume,
              SUM(CASE WHEN e.status = 'processed' THEN 1 ELSE 0 END) AS processed_reads,
              SUM(CASE WHEN e.status IN ('error', 'ignored') THEN 1 ELSE 0 END) AS missed_reads,
              SUM(CASE WHEN e.status = 'duplicate' THEN 1 ELSE 0 END) AS duplicate_reads,
-             ROUND(AVG(CASE WHEN e.status = 'processed' AND e.rssi IS NOT NULL THEN e.rssi ELSE NULL END), 1) AS avg_rssi
+             ${round1("AVG(CASE WHEN e.status = 'processed' AND e.rssi IS NOT NULL THEN e.rssi ELSE NULL END)")} AS avg_rssi
       FROM rfid_readers r
       LEFT JOIN stores st ON st.id = r.store_id
       LEFT JOIN store_zones z ON z.id = r.store_zone_id
       LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id
       WHERE ${rWhere}
-      GROUP BY r.id
+      GROUP BY r.id, r.reader_code, r.name, r.status, r.pipeline, r.integration_mode, r.last_heartbeat_at, r.last_event_at, r.is_live_hardware, st.name, z.name, z.code
       ORDER BY r.is_live_hardware DESC, CASE r.status WHEN 'offline' THEN 0 WHEN 'disconnected' THEN 1 WHEN 'warning' THEN 2 WHEN 'unknown' THEN 3 WHEN 'simulated' THEN 4 ELSE 5 END, r.reader_code ASC
-    `).all(...rParams).map((r) => ({
+    `, rParams)).map((r) => ({
       ...r,
+      epc_read_volume: Number(r.epc_read_volume || 0),
+      processed_reads: Number(r.processed_reads || 0),
+      missed_reads: Number(r.missed_reads || 0),
+      duplicate_reads: Number(r.duplicate_reads || 0),
+      avg_rssi: r.avg_rssi !== null ? Number(r.avg_rssi) : null,
       isSimulated: !r.is_live_hardware || r.status === 'simulated' || r.pipeline === 'simulation' || r.integration_mode === 'simulation',
     }));
 
     const evW = buildEventWhere(filters, range.startIso, range.endIso, 'e');
-    const recentEvents = db.prepare(`
+    const recentEvents = await adb.all(`
       SELECT e.id, e.event_uid, e.tag_epc, e.reader_code, e.event_type, e.status, e.rssi,
              e.event_timestamp, e.pipeline, e.data_source_label, e.is_simulated, e.is_baseline,
              p.name AS product_name, p.sku AS product_sku, p.department,
@@ -1075,7 +1181,7 @@ export function createAnalyticsService(db) {
       WHERE ${evW.where}
       ORDER BY e.event_timestamp DESC, e.id DESC
       LIMIT 50
-    `).all(...evW.params);
+    `, evW.params);
 
     const productDistribution = rankedProducts.map((d) => ({
       id: d.id,
@@ -1090,21 +1196,26 @@ export function createAnalyticsService(db) {
     }));
 
     // Fashion Engagement by Store Zone
-    const zonePerformance = db.prepare(`
+    const zonePerformance = (await adb.all(`
       SELECT z.id, z.code, z.name, z.zone_type, st.name AS store_name,
              COUNT(*) AS sessions,
              SUM(s.detection_count) AS detections,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+             ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s
       JOIN store_zones z ON z.id = s.store_zone_id
       JOIN stores st ON st.id = z.store_id
       WHERE ${curSessW.where}
-      GROUP BY z.id
+      GROUP BY z.id, z.code, z.name, z.zone_type, st.name
       ORDER BY sessions DESC
-    `).all(...curSessW.params);
+    `, curSessW.params)).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      detections: Number(r.detections || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+    }));
 
     // Peak Fashion Interaction Hours + Daypart summary in boutique configured timezone
-    const temporal = computeLocalTemporalStats(curSessW.where, curSessW.params);
+    const temporal = await computeLocalTemporalStats(curSessW.where, curSessW.params);
     const { peakHours, dayparts, weekdayVsWeekend } = temporal;
 
     const insights = generateInsights({
@@ -1120,12 +1231,12 @@ export function createAnalyticsService(db) {
       timezone,
     });
 
-    const simCount = db.prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curSessW.where} AND s.is_simulated = 1`).get(...curSessW.params).cnt;
-    const liveCount = db.prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curSessW.where} AND s.is_simulated = 0`).get(...curSessW.params).cnt;
+    const simCount = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curSessW.where} AND s.is_simulated = 1`, curSessW.params))?.cnt || 0);
+    const liveCount = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curSessW.where} AND s.is_simulated = 0`, curSessW.params))?.cnt || 0);
     const deptScopeLabel = DEPARTMENT_LABELS[filters.department] || 'All Fashion Departments';
 
-    const dbHealthRow = filters.storeId
-      ? db.prepare(`
+    const dbHealthRowRaw = filters.storeId
+      ? await adb.get(`
           SELECT
             COUNT(*) AS total_sessions_db,
             SUM(CASE WHEN is_simulated = 0 THEN 1 ELSE 0 END) AS live_sessions_db,
@@ -1133,30 +1244,36 @@ export function createAnalyticsService(db) {
             MAX(first_detected_at) AS latest_session_at
           FROM interaction_sessions
           WHERE store_id = ?
-        `).get(filters.storeId)
-      : db.prepare(`
+        `, [filters.storeId])
+      : await adb.get(`
           SELECT
             COUNT(*) AS total_sessions_db,
             SUM(CASE WHEN is_simulated = 0 THEN 1 ELSE 0 END) AS live_sessions_db,
             SUM(CASE WHEN is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_sessions_db,
             MAX(first_detected_at) AS latest_session_at
           FROM interaction_sessions
-        `).get();
-    const latestEventRow = db.prepare(`
+        `);
+    const dbHealthRow = {
+      total_sessions_db: Number(dbHealthRowRaw?.total_sessions_db || 0),
+      live_sessions_db: Number(dbHealthRowRaw?.live_sessions_db || 0),
+      simulated_sessions_db: Number(dbHealthRowRaw?.simulated_sessions_db || 0),
+      latest_session_at: dbHealthRowRaw?.latest_session_at || null,
+    };
+    const latestEventRow = await adb.get(`
       SELECT MAX(event_timestamp) AS latest_event_at
       FROM rfid_events
       WHERE status = 'processed'
-    `).get();
+    `);
 
-    const storeScopedWindowCount = filters.storeId
-      ? db.prepare(`
+    const storeScopedWindowCount = Number((filters.storeId
+      ? await adb.get(`
           SELECT COUNT(*) AS cnt FROM interaction_sessions s
           WHERE s.first_detected_at >= ? AND s.first_detected_at <= ? AND s.store_id = ?
-        `).get(range.startIso, range.endIso, filters.storeId).cnt
-      : db.prepare(`
+        `, [range.startIso, range.endIso, filters.storeId])
+      : await adb.get(`
           SELECT COUNT(*) AS cnt FROM interaction_sessions s
           WHERE s.first_detected_at >= ? AND s.first_detected_at <= ?
-        `).get(range.startIso, range.endIso).cnt;
+        `, [range.startIso, range.endIso]))?.cnt || 0);
 
     let reasonCode = 'ok';
     let reasonMessage = '';
@@ -1208,7 +1325,7 @@ export function createAnalyticsService(db) {
       });
     }
 
-    const doubleSoldRow = db.prepare(`
+    const doubleSoldRow = await adb.get(`
       SELECT COUNT(*) AS cnt FROM (
         SELECT s.rfid_tag_id
         FROM interaction_sessions s
@@ -1219,23 +1336,24 @@ export function createAnalyticsService(db) {
             SELECT 1 FROM interaction_sessions sr
             WHERE sr.rfid_tag_id = s.rfid_tag_id AND sr.outcome = 'RETURNED' AND sr.is_qualified = 1
           )
-      )
-    `).get(...curSessW.params);
-    if ((doubleSoldRow?.cnt || 0) > 0) {
+      ) sub
+    `, curSessW.params);
+    const doubleSoldCnt = Number(doubleSoldRow?.cnt || 0);
+    if (doubleSoldCnt > 0) {
       dataQualityAlerts.push({
         id: 'double-sold-garment',
         severity: 'critical',
-        title: `${doubleSoldRow.cnt} physical garment${doubleSoldRow.cnt > 1 ? 's' : ''} recorded as sold multiple times without return`,
+        title: `${doubleSoldCnt} physical garment${doubleSoldCnt > 1 ? 's' : ''} recorded as sold multiple times without return`,
         explanation: 'A single physical EPC cannot be sold twice without a valid return and resale lifecycle.',
         recommendedAction: 'Review flagged EPC timelines in Administration → Data Quality and deduplicate repeat checkout-zone reads.',
-        count: doubleSoldRow.cnt,
+        count: doubleSoldCnt,
       });
     }
 
-    const unmappedEventsCnt = db.prepare(`
+    const unmappedEventsCnt = Number((await adb.get(`
       SELECT COUNT(*) AS cnt FROM rfid_events e
       WHERE ${evW.where} AND (e.product_id IS NULL OR e.rfid_tag_id IS NULL)
-    `).get(...evW.params)?.cnt || 0;
+    `, evW.params))?.cnt || 0);
     if (unmappedEventsCnt > 0) {
       dataQualityAlerts.push({
         id: 'unmapped-rfid-events',
@@ -1247,7 +1365,7 @@ export function createAnalyticsService(db) {
       });
     }
 
-    const dupEpcCnt = db.prepare(`SELECT COUNT(*) AS cnt FROM (SELECT epc FROM rfid_tags GROUP BY epc HAVING COUNT(*) > 1)`).get()?.cnt || 0;
+    const dupEpcCnt = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM (SELECT epc FROM rfid_tags GROUP BY epc HAVING COUNT(*) > 1) sub`))?.cnt || 0);
     if (dupEpcCnt > 0) {
       dataQualityAlerts.push({
         id: 'duplicate-epc',
@@ -1259,7 +1377,7 @@ export function createAnalyticsService(db) {
       });
     }
 
-    const dupPosCnt = db.prepare(`SELECT COUNT(*) AS cnt FROM (SELECT transaction_ref FROM pos_transactions GROUP BY transaction_ref HAVING COUNT(*) > 1)`).get()?.cnt || 0;
+    const dupPosCnt = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM (SELECT transaction_ref FROM pos_transactions GROUP BY transaction_ref HAVING COUNT(*) > 1) sub`))?.cnt || 0);
     if (dupPosCnt > 0) {
       dataQualityAlerts.push({
         id: 'duplicate-pos-tx',
@@ -1271,7 +1389,7 @@ export function createAnalyticsService(db) {
       });
     }
 
-    const orphanReturnsCnt = db.prepare(`
+    const orphanReturnsCnt = Number((await adb.get(`
       SELECT COUNT(*) AS cnt
       FROM interaction_sessions s
       WHERE ${curSessW.where} AND s.outcome = 'RETURNED' AND s.rfid_tag_id IS NOT NULL
@@ -1283,7 +1401,7 @@ export function createAnalyticsService(db) {
           SELECT 1 FROM pos_transactions pt
           WHERE pt.rfid_tag_id = s.rfid_tag_id AND pt.quantity > 0 AND pt.purchased_at <= s.first_detected_at
         )
-    `).get(...curSessW.params)?.cnt || 0;
+    `, curSessW.params))?.cnt || 0);
     if (orphanReturnsCnt > 0) {
       dataQualityAlerts.push({
         id: 'orphan-returns',
@@ -1295,7 +1413,7 @@ export function createAnalyticsService(db) {
       });
     }
 
-    const invMismatchCnt = db.prepare(`
+    const invMismatchCnt = Number((await adb.get(`
       SELECT COUNT(DISTINCT p.id) AS cnt
       FROM products p
       JOIN rfid_tags t ON t.product_id = p.id
@@ -1304,7 +1422,7 @@ export function createAnalyticsService(db) {
           SELECT 1 FROM interaction_sessions s
           WHERE s.product_id = p.id AND s.first_detected_at >= ? AND s.first_detected_at <= ?
         )
-    `).get(range.startIso, range.endIso)?.cnt || 0;
+    `, [range.startIso, range.endIso]))?.cnt || 0);
     if (invMismatchCnt > 0) {
       dataQualityAlerts.push({
         id: 'inventory-mismatch',
@@ -1316,11 +1434,11 @@ export function createAnalyticsService(db) {
       });
     }
 
-    const historicalDailySummary = db.prepare(`
+    const historicalDailySummary = await adb.all(`
       SELECT summary_date, reader_event_count, mirror_session_count, pos_transaction_count, data_status
       FROM historical_daily_summaries
       ORDER BY summary_date ASC
-    `).all();
+    `);
 
     return {
       range,
@@ -1676,12 +1794,12 @@ export function createAnalyticsService(db) {
     return insights;
   }
 
-  function getInteractionAnalytics(rawFilters, authUser) {
+  async function getInteractionAnalytics(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const timezone = await resolveBoutiqueTimezoneContext(filters);
     const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
-    const rules = getSessionizationRules(db);
-    const current = computePeriodMetrics(filters, range.startIso, range.endIso);
+    const rules = await getSessionizationRulesAsync(db);
+    const current = await computePeriodMetrics(filters, range.startIso, range.endIso);
     const sessW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
 
     const page = Math.max(1, Number(rawFilters.page || 1));
@@ -1710,21 +1828,21 @@ export function createAnalyticsService(db) {
     }
     if (rawFilters.search) {
       const q = `%${String(rawFilters.search).trim()}%`;
-      extraClauses.push('(s.session_code LIKE ? OR p.name LIKE ? OR p.sku LIKE ? OR t.epc LIKE ? OR z.name LIKE ?)');
+      extraClauses.push(`(s.session_code ${likeOp} ? OR p.name ${likeOp} ? OR p.sku ${likeOp} ? OR t.epc ${likeOp} ? OR z.name ${likeOp} ?)`);
       extraParams.push(q, q, q, q, q);
     }
 
     const fullWhere = extraClauses.join(' AND ');
-    const total = db.prepare(`
+    const total = Number((await adb.get(`
       SELECT COUNT(*) AS cnt
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       LEFT JOIN rfid_tags t ON t.id = s.rfid_tag_id
       LEFT JOIN store_zones z ON z.id = s.store_zone_id
       WHERE ${fullWhere}
-    `).get(...extraParams).cnt;
+    `, extraParams))?.cnt || 0);
 
-    const sessions = db.prepare(`
+    const sessions = await adb.all(`
       SELECT s.*, p.name AS product_name, p.sku AS product_sku, p.image_url AS product_image_url,
              COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
              c.name AS category_name,
@@ -1749,37 +1867,48 @@ export function createAnalyticsService(db) {
       WHERE ${fullWhere}
       ORDER BY ${sortCol} ${sortDir}
       LIMIT ? OFFSET ?
-    `).all(...extraParams, pageSize, offset);
+    `, [...extraParams, pageSize, offset]);
 
-    const repeatProducts = db.prepare(`
+    const repeatProducts = (await adb.all(`
       SELECT p.id, p.sku, p.name, p.department, c.name AS category_name,
              COALESCE(NULLIF(p.subcategory, ''), p.dress_type) AS subcategory,
              COALESCE(p.size, p.dress_size) AS size,
              COALESCE(p.color, p.dress_color) AS color,
              p.dress_type, p.dress_size, p.dress_color, p.image_url,
              COUNT(*) AS session_count,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec,
+             ${round1('AVG(s.duration_sec)')} AS avg_duration_sec,
              SUM(s.detection_count) AS total_detections
       FROM interaction_sessions s
       JOIN products p ON p.id = s.product_id
       JOIN product_categories c ON c.id = p.category_id
       WHERE ${sessW.where}
-      GROUP BY p.id
-      HAVING session_count > 1
+      GROUP BY p.id, p.sku, p.name, p.department, c.name, p.subcategory, p.dress_type,
+               p.size, p.dress_size, p.color, p.dress_color, p.image_url
+      HAVING COUNT(*) > 1
       ORDER BY session_count DESC
       LIMIT 20
-    `).all(...sessW.params);
+    `, sessW.params)).map((r) => ({
+      ...r,
+      session_count: Number(r.session_count || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+      total_detections: Number(r.total_detections || 0),
+    }));
 
-    const dailyTrends = db.prepare(`
+    const dailyTrends = (await adb.all(`
       SELECT substr(s.first_detected_at, 1, 10) AS date,
              COUNT(*) AS sessions,
              COUNT(DISTINCT s.rfid_tag_id) AS active_tags,
-             ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+             ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s
       WHERE ${sessW.where}
-      GROUP BY date
+      GROUP BY substr(s.first_detected_at, 1, 10)
       ORDER BY date ASC
-    `).all(...sessW.params);
+    `, sessW.params)).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      active_tags: Number(r.active_tags || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+    }));
 
     const posWhere = ['purchased_at >= ?', 'purchased_at <= ?'];
     const posParams = [range.startIso, range.endIso];
@@ -1792,7 +1921,7 @@ export function createAnalyticsService(db) {
     } else if (filters.dataSource === 'simulated') {
       posWhere.push("pipeline = 'synthetic'");
     }
-    const posPurchases = db.prepare(`SELECT COUNT(*) AS cnt FROM pos_transactions WHERE ${posWhere.join(' AND ')}`).get(...posParams).cnt;
+    const posPurchases = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM pos_transactions WHERE ${posWhere.join(' AND ')}`, posParams))?.cnt || 0);
     const deepEngagements = current.mediumCount + current.longCount;
 
     const funnel = [
@@ -1851,11 +1980,11 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function getSessionDetail(sessionId, authUser) {
+  async function getSessionDetail(sessionId, authUser) {
     if (!Number.isInteger(sessionId) || sessionId <= 0) return null;
     const scope = applyUserStoreScope({}, authUser);
 
-    const session = db.prepare(`
+    const session = await adb.get(`
       SELECT s.*, p.name AS product_name, p.sku AS product_sku, p.image_url AS product_image_url,
              COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
              c.name AS category_name,
@@ -1879,11 +2008,18 @@ export function createAnalyticsService(db) {
       LEFT JOIN pos_transactions pt ON pt.id = s.pos_transaction_id
       WHERE s.id = ?
         ${scope.storeId ? 'AND s.store_id = ?' : ''}
-    `).get(sessionId, ...(scope.storeId ? [scope.storeId] : []));
+    `, scope.storeId ? [sessionId, scope.storeId] : [sessionId]);
 
     if (!session) return null;
 
-    const timeline = db.prepare(`
+    const firstMs = Date.parse(session.first_detected_at);
+    const lastMs = Date.parse(session.last_detected_at);
+    const tlStart = Number.isFinite(firstMs) ? new Date(firstMs - 5000).toISOString() : session.first_detected_at;
+    const tlEnd = Number.isFinite(lastMs) ? new Date(lastMs + 5000).toISOString() : session.last_detected_at;
+    const slStart = Number.isFinite(firstMs) ? new Date(firstMs - 60000).toISOString() : session.first_detected_at;
+    const slEnd = Number.isFinite(lastMs) ? new Date(lastMs + 300000).toISOString() : session.last_detected_at;
+
+    const timeline = await adb.all(`
       SELECT e.id, e.event_uid, e.tag_epc, e.reader_code, e.rssi, e.antenna_port,
              e.event_timestamp, e.status, e.source_type, e.pipeline, e.is_simulated,
              z.code AS zone_code, z.name AS zone_name
@@ -1891,29 +2027,29 @@ export function createAnalyticsService(db) {
       LEFT JOIN store_zones z ON z.id = e.store_zone_id
       WHERE e.rfid_tag_id = ?
         AND e.store_id = ?
-        AND e.event_timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '-5 seconds'))
-        AND e.event_timestamp <= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '+5 seconds'))
+        AND e.event_timestamp >= ?
+        AND e.event_timestamp <= ?
         AND e.pipeline = ?
       ORDER BY e.event_timestamp ASC, e.id ASC
       LIMIT 60
-    `).all(
+    `, [
       session.rfid_tag_id,
       session.store_id,
-      session.first_detected_at,
-      session.last_detected_at,
+      tlStart,
+      tlEnd,
       session.pipeline || 'synthetic'
-    );
+    ]);
 
-    const signalLossEvents = db.prepare(`
+    const signalLossEvents = await adb.all(`
       SELECT id, last_successful_detection_at, inferred_signal_loss_start_at, signal_loss_confirmed_at,
              missing_duration_sec, threshold_sec, status
       FROM signal_loss_events
       WHERE rfid_tag_id = ? AND store_id = ?
-        AND last_successful_detection_at >= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '-60 seconds'))
-        AND last_successful_detection_at <= strftime('%Y-%m-%dT%H:%M:%fZ', datetime(?, '+300 seconds'))
+        AND last_successful_detection_at >= ?
+        AND last_successful_detection_at <= ?
       ORDER BY last_successful_detection_at ASC
       LIMIT 10
-    `).all(session.rfid_tag_id, session.store_id, session.first_detected_at, session.last_detected_at);
+    `, [session.rfid_tag_id, session.store_id, slStart, slEnd]);
 
     return {
       session,
@@ -1922,14 +2058,14 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function getProductIntelligence(rawFilters, authUser) {
+  async function getProductIntelligence(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const timezone = await resolveBoutiqueTimezoneContext(filters);
     const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const curW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
     const prevW = buildSessionWhere(filters, range.prevStartIso, range.prevEndIso, 's');
 
-    const totalSessions = db.prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curW.where}`).get(...curW.params).cnt;
+    const totalSessions = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM interaction_sessions s WHERE ${curW.where}`, curW.params))?.cnt || 0);
 
     const prodClauses = ['p.deleted_at IS NULL'];
     const prodParams = [];
@@ -1941,7 +2077,7 @@ export function createAnalyticsService(db) {
     prodClauses.push(...attrSql.clauses);
     prodParams.push(...attrSql.params);
 
-    const productRows = db.prepare(`
+    const productRows = (await adb.all(`
       SELECT p.id, p.sku, p.name, p.unit_price, p.is_active, p.image_url,
              COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
              p.brand, p.material, p.available_sizes, p.stock_status,
@@ -1957,7 +2093,7 @@ export function createAnalyticsService(db) {
              SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold_count,
              SUM(CASE WHEN s.outcome = 'RETURNED' THEN 1 ELSE 0 END) AS returned_count,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec,
              COALESCE(MAX(s.duration_sec), 0) AS max_duration_sec,
              SUM(CASE WHEN s.classification = 'long' THEN 1 ELSE 0 END) AS long_sessions
       FROM products p
@@ -1966,30 +2102,44 @@ export function createAnalyticsService(db) {
       LEFT JOIN store_zones z ON z.id = p.default_zone_id
       LEFT JOIN interaction_sessions s ON s.product_id = p.id AND (${curW.where})
       WHERE ${prodClauses.join(' AND ')}
-      GROUP BY p.id
+      GROUP BY p.id, p.sku, p.name, p.unit_price, p.is_active, p.image_url, p.department, c.department,
+               p.brand, p.material, p.available_sizes, p.stock_status, p.subcategory, p.dress_type,
+               p.size, p.dress_size, p.color, p.dress_color, c.id, c.name, st.name, z.name
       ORDER BY sessions DESC, avg_duration_sec DESC, p.name ASC
-    `).all(...curW.params, ...prodParams);
+    `, [...curW.params, ...prodParams])).map((r) => ({
+      ...r,
+      unit_price: Number(r.unit_price || 0),
+      tag_count: Number(r.tag_count || 0),
+      sessions: Number(r.sessions || 0),
+      tried_sessions: Number(r.tried_sessions || 0),
+      sold_count: Number(r.sold_count || 0),
+      returned_count: Number(r.returned_count || 0),
+      detections: Number(r.detections || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+      max_duration_sec: Number(r.max_duration_sec || 0),
+      long_sessions: Number(r.long_sessions || 0),
+    }));
 
     const prevMap = new Map(
-      db.prepare(`
+      (await adb.all(`
         SELECT s.product_id, COUNT(*) AS sessions
         FROM interaction_sessions s
         WHERE ${prevW.where} AND s.product_id IS NOT NULL
         GROUP BY s.product_id
-      `).all(...prevW.params).map((r) => [r.product_id, r.sessions])
+      `, prevW.params)).map((r) => [r.product_id, Number(r.sessions || 0)])
     );
 
-    const posRows = db.prepare(`
+    const posRows = await adb.all(`
       SELECT pt.product_id,
              COALESCE(SUM(pt.quantity), 0) AS pos_units_sold,
-             ROUND(COALESCE(SUM(pt.amount), 0), 2) AS pos_sales_inr,
+             ${round2('COALESCE(SUM(pt.amount), 0)')} AS pos_sales_inr,
              COUNT(*) AS pos_transactions
       FROM pos_transactions pt
       WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
         ${filters.storeId ? 'AND pt.store_id = ?' : ''}
         AND pt.product_id IS NOT NULL
       GROUP BY pt.product_id
-    `).all(range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []));
+    `, filters.storeId ? [range.startIso, range.endIso, filters.storeId] : [range.startIso, range.endIso]);
     const posMap = new Map(posRows.map((r) => [r.product_id, r]));
     const hasPosRecords = posRows.length > 0;
     const enriched = productRows.map((row, idx) => {
@@ -2028,7 +2178,7 @@ export function createAnalyticsService(db) {
       };
     });
 
-    const departmentBreakdown = db.prepare(`
+    const departmentBreakdown = (await adb.all(`
       SELECT COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
              CASE COALESCE(NULLIF(p.department, ''), c.department, 'women')
                WHEN 'men' THEN 'Men''s Wear'
@@ -2041,85 +2191,120 @@ export function createAnalyticsService(db) {
              COUNT(DISTINCT p.id) AS product_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM products p
       JOIN product_categories c ON c.id = p.category_id
       LEFT JOIN interaction_sessions s ON s.product_id = p.id AND (${curW.where})
       WHERE ${prodClauses.join(' AND ')}
       GROUP BY COALESCE(NULLIF(p.department, ''), c.department, 'women')
       ORDER BY sessions DESC
-    `).all(...curW.params, ...prodParams).map((r) => ({
-      ...r,
-      sharePct: totalSessions > 0 ? Number(((r.sessions / totalSessions) * 100).toFixed(1)) : 0,
-    }));
+    `, [...curW.params, ...prodParams])).map((r) => {
+      const sessions = Number(r.sessions || 0);
+      return {
+        ...r,
+        product_count: Number(r.product_count || 0),
+        sessions,
+        detections: Number(r.detections || 0),
+        avg_duration_sec: Number(r.avg_duration_sec || 0),
+        sharePct: totalSessions > 0 ? Number(((sessions / totalSessions) * 100).toFixed(1)) : 0,
+      };
+    });
 
-    const categoryBreakdown = db.prepare(`
+    const categoryBreakdown = (await adb.all(`
       SELECT c.id AS category_id, c.department, c.name AS label,
              COUNT(DISTINCT p.id) AS product_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM products p
       JOIN product_categories c ON c.id = p.category_id
       LEFT JOIN interaction_sessions s ON s.product_id = p.id AND (${curW.where})
       WHERE ${prodClauses.join(' AND ')}
-      GROUP BY c.id
+      GROUP BY c.id, c.department, c.name
       ORDER BY sessions DESC
-    `).all(...curW.params, ...prodParams).map((r) => ({
-      ...r,
-      sharePct: totalSessions > 0 ? Number(((r.sessions / totalSessions) * 100).toFixed(1)) : 0,
-    }));
+    `, [...curW.params, ...prodParams])).map((r) => {
+      const sessions = Number(r.sessions || 0);
+      return {
+        ...r,
+        product_count: Number(r.product_count || 0),
+        sessions,
+        detections: Number(r.detections || 0),
+        avg_duration_sec: Number(r.avg_duration_sec || 0),
+        sharePct: totalSessions > 0 ? Number(((sessions / totalSessions) * 100).toFixed(1)) : 0,
+      };
+    });
 
-    const sizeBreakdown = db.prepare(`
+    const sizeBreakdown = (await adb.all(`
       SELECT COALESCE(p.size, p.dress_size) AS label,
              COUNT(DISTINCT p.id) AS product_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM products p
       JOIN product_categories c ON c.id = p.category_id
       LEFT JOIN interaction_sessions s ON s.product_id = p.id AND (${curW.where})
       WHERE ${prodClauses.join(' AND ')} AND COALESCE(p.size, p.dress_size) IS NOT NULL AND TRIM(COALESCE(p.size, p.dress_size)) != ''
-      GROUP BY label
+      GROUP BY COALESCE(p.size, p.dress_size)
       ORDER BY sessions DESC
-    `).all(...curW.params, ...prodParams).map((r) => ({
-      ...r,
-      sharePct: totalSessions > 0 ? Number(((r.sessions / totalSessions) * 100).toFixed(1)) : 0,
-    }));
+    `, [...curW.params, ...prodParams])).map((r) => {
+      const sessions = Number(r.sessions || 0);
+      return {
+        ...r,
+        product_count: Number(r.product_count || 0),
+        sessions,
+        detections: Number(r.detections || 0),
+        avg_duration_sec: Number(r.avg_duration_sec || 0),
+        sharePct: totalSessions > 0 ? Number(((sessions / totalSessions) * 100).toFixed(1)) : 0,
+      };
+    });
 
-    const colorBreakdown = db.prepare(`
+    const colorBreakdown = (await adb.all(`
       SELECT COALESCE(p.color, p.dress_color) AS label,
              COUNT(DISTINCT p.id) AS product_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM products p
       JOIN product_categories c ON c.id = p.category_id
       LEFT JOIN interaction_sessions s ON s.product_id = p.id AND (${curW.where})
       WHERE ${prodClauses.join(' AND ')} AND COALESCE(p.color, p.dress_color) IS NOT NULL AND TRIM(COALESCE(p.color, p.dress_color)) != ''
-      GROUP BY label
+      GROUP BY COALESCE(p.color, p.dress_color)
       ORDER BY sessions DESC
-    `).all(...curW.params, ...prodParams).map((r) => ({
-      ...r,
-      sharePct: totalSessions > 0 ? Number(((r.sessions / totalSessions) * 100).toFixed(1)) : 0,
-    }));
+    `, [...curW.params, ...prodParams])).map((r) => {
+      const sessions = Number(r.sessions || 0);
+      return {
+        ...r,
+        product_count: Number(r.product_count || 0),
+        sessions,
+        detections: Number(r.detections || 0),
+        avg_duration_sec: Number(r.avg_duration_sec || 0),
+        sharePct: totalSessions > 0 ? Number(((sessions / totalSessions) * 100).toFixed(1)) : 0,
+      };
+    });
 
-    const typeBreakdown = db.prepare(`
+    const typeBreakdown = (await adb.all(`
       SELECT COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name) AS label,
              COUNT(DISTINCT p.id) AS product_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM products p
       JOIN product_categories c ON c.id = p.category_id
       LEFT JOIN interaction_sessions s ON s.product_id = p.id AND (${curW.where})
       WHERE ${prodClauses.join(' AND ')} AND COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name) IS NOT NULL
-      GROUP BY label
+      GROUP BY COALESCE(NULLIF(p.subcategory, ''), p.dress_type, c.name)
       ORDER BY sessions DESC
-    `).all(...curW.params, ...prodParams).map((r) => ({
-      ...r,
-      sharePct: totalSessions > 0 ? Number(((r.sessions / totalSessions) * 100).toFixed(1)) : 0,
-    }));
+    `, [...curW.params, ...prodParams])).map((r) => {
+      const sessions = Number(r.sessions || 0);
+      return {
+        ...r,
+        product_count: Number(r.product_count || 0),
+        sessions,
+        detections: Number(r.detections || 0),
+        avg_duration_sec: Number(r.avg_duration_sec || 0),
+        sharePct: totalSessions > 0 ? Number(((sessions / totalSessions) * 100).toFixed(1)) : 0,
+      };
+    });
 
     let comparison = null;
     if (rawFilters.compareIds) {
@@ -2130,13 +2315,13 @@ export function createAnalyticsService(db) {
       if (ids.length > 0) {
         const placeholders = ids.map(() => '?').join(',');
         const items = enriched.filter((p) => ids.includes(p.id));
-        const trendRows = db.prepare(`
+        const trendRows = (await adb.all(`
           SELECT s.product_id, substr(s.first_detected_at, 1, 10) AS date, COUNT(*) AS sessions
           FROM interaction_sessions s
           WHERE ${curW.where} AND s.product_id IN (${placeholders})
-          GROUP BY s.product_id, date
+          GROUP BY s.product_id, substr(s.first_detected_at, 1, 10)
           ORDER BY date ASC
-        `).all(...curW.params, ...ids);
+        `, [...curW.params, ...ids])).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
         comparison = { items, trend: trendRows };
       }
     }
@@ -2163,21 +2348,21 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function getStoreZoneIntelligence(rawFilters, authUser) {
+  async function getStoreZoneIntelligence(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const timezone = await resolveBoutiqueTimezoneContext(filters);
     const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const curW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
     const evW = buildEventWhere(filters, range.startIso, range.endIso, 'e');
 
-    const aggRow = db.prepare(`
+    const aggRow = await adb.get(`
       SELECT COUNT(*) AS cnt,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM interaction_sessions s
       WHERE ${curW.where}
-    `).get(...curW.params);
-    const totalSessions = aggRow?.cnt || 0;
-    const avgDurationSec = aggRow?.avg_duration_sec || 0;
+    `, curW.params);
+    const totalSessions = Number(aggRow?.cnt || 0);
+    const avgDurationSec = Number(aggRow?.avg_duration_sec || 0);
     const activeHours = Math.max(1, range.spanDays * 12);
 
     const zoneFilterClauses = ['z.deleted_at IS NULL'];
@@ -2191,7 +2376,7 @@ export function createAnalyticsService(db) {
       zoneFilterParams.push(filters.zoneId);
     }
 
-    const zones = db.prepare(`
+    const zones = (await adb.all(`
       SELECT z.*, st.name AS store_name, st.code AS store_code, st.timezone AS store_timezone,
              (
                SELECT COUNT(DISTINCT r.id)
@@ -2202,21 +2387,27 @@ export function createAnalyticsService(db) {
              ) AS reader_count,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM store_zones z
       JOIN stores st ON st.id = z.store_id
       LEFT JOIN interaction_sessions s ON s.store_zone_id = z.id AND (${curW.where})
       WHERE ${zoneFilterClauses.join(' AND ')}
-      GROUP BY z.id
+      GROUP BY z.id, st.name, st.code, st.timezone
       ORDER BY sessions DESC, z.code ASC, z.name ASC
-    `).all(...curW.params, ...zoneFilterParams);
+    `, [...curW.params, ...zoneFilterParams])).map((z) => ({
+      ...z,
+      reader_count: Number(z.reader_count || 0),
+      sessions: Number(z.sessions || 0),
+      detections: Number(z.detections || 0),
+      avg_duration_sec: Number(z.avg_duration_sec || 0),
+    }));
 
     const maxSessions = Math.max(1, ...zones.map((z) => z.sessions));
-    const zoneSessionRows = db.prepare(`
+    const zoneSessionRows = await adb.all(`
       SELECT s.store_zone_id, s.first_detected_at
       FROM interaction_sessions s
       WHERE ${curW.where}
-    `).all(...curW.params);
+    `, curW.params);
 
     const zoneHourMaps = new Map();
     const zoneTzById = new Map(zones.map((z) => [z.id, getSafeTimezone(z.store_timezone || timezone.primaryTimezone)]));
@@ -2228,7 +2419,7 @@ export function createAnalyticsService(db) {
       hm.set(parts.hour, (hm.get(parts.hour) || 0) + 1);
     }
 
-    const enrichedZones = zones.map((z) => {
+    const enrichedZones = await Promise.all(zones.map(async (z) => {
       const sharePct = totalSessions > 0 ? Number(((z.sessions / totalSessions) * 100).toFixed(1)) : 0;
       const hm = zoneHourMaps.get(z.id);
       let bestHour = null;
@@ -2242,13 +2433,13 @@ export function createAnalyticsService(db) {
         }
       }
 
-      const readers = db.prepare(`
+      const readers = await adb.all(`
         SELECT DISTINCT r.id, r.reader_code, r.name, r.status, r.pipeline, r.is_live_hardware
         FROM rfid_readers r
         LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
         WHERE (r.store_zone_id = ? OR rza.store_zone_id = ?) AND r.deleted_at IS NULL AND r.is_active = 1
         ORDER BY r.reader_code ASC
-      `).all(z.id, z.id);
+      `, [z.id, z.id]);
 
       const zoneTz = getSafeTimezone(z.store_timezone || timezone.primaryTimezone);
       return {
@@ -2259,7 +2450,7 @@ export function createAnalyticsService(db) {
         peakHour: bestHour !== null ? `${String(bestHour).padStart(2, '0')}:00 (${zoneTz})` : 'N/A',
         readers,
       };
-    });
+    }));
 
     function classifyDirection(fromType, toType, fromName, toName) {
       const fn = `${fromType || ''} ${fromName || ''}`.toLowerCase();
@@ -2274,7 +2465,7 @@ export function createAnalyticsService(db) {
       return 'Cross-Zone';
     }
 
-    const rawTransitions = db.prepare(`
+    const rawTransitions = (await adb.all(`
       SELECT s.store_id,
              st.name AS store_name,
              st.code AS store_code,
@@ -2292,10 +2483,11 @@ export function createAnalyticsService(db) {
       JOIN store_zones z ON z.id = s.store_zone_id
       JOIN stores st ON st.id = s.store_id
       WHERE ${curW.where} AND s.previous_zone_id IS NOT NULL
-      GROUP BY s.store_id, s.previous_zone_id, s.store_zone_id
+      GROUP BY s.store_id, st.name, st.code, s.previous_zone_id, pz.code, pz.name, pz.zone_type,
+               s.store_zone_id, z.code, z.name, z.zone_type
       ORDER BY transition_count DESC
       LIMIT 200
-    `).all(...curW.params);
+    `, curW.params)).map((r) => ({ ...r, transition_count: Number(r.transition_count || 0) }));
 
     const transitions = rawTransitions.map((t) => ({
       ...t,
@@ -2305,25 +2497,30 @@ export function createAnalyticsService(db) {
 
     const movementEvents = rawTransitions.reduce((acc, r) => acc + Number(r.transition_count || 0), 0);
 
-    const movementTrend = db.prepare(`
+    const movementTrend = (await adb.all(`
       SELECT substr(s.first_detected_at, 1, 10) AS date, COUNT(*) AS transitions
       FROM interaction_sessions s
       WHERE ${curW.where} AND s.previous_zone_id IS NOT NULL
-      GROUP BY date
+      GROUP BY substr(s.first_detected_at, 1, 10)
       ORDER BY date ASC
-    `).all(...curW.params);
+    `, curW.params)).map((r) => ({ ...r, transitions: Number(r.transitions || 0) }));
 
-    const storeDailyTrends = db.prepare(`
+    const storeDailyTrends = (await adb.all(`
       SELECT s.store_id,
              substr(s.first_detected_at, 1, 10) AS date,
              COUNT(*) AS sessions,
              SUM(CASE WHEN s.previous_zone_id IS NOT NULL THEN 1 ELSE 0 END) AS transitions,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM interaction_sessions s
       WHERE ${curW.where}
-      GROUP BY s.store_id, date
+      GROUP BY s.store_id, substr(s.first_detected_at, 1, 10)
       ORDER BY date ASC
-    `).all(...curW.params);
+    `, curW.params)).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      transitions: Number(r.transitions || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+    }));
 
     const storeWhere = ['st.deleted_at IS NULL'];
     const storeParams = [];
@@ -2332,7 +2529,7 @@ export function createAnalyticsService(db) {
       storeParams.push(filters.storeId);
     }
 
-    const baseStores = db.prepare(`
+    const baseStores = await adb.all(`
       SELECT st.*,
              (SELECT COUNT(*) FROM store_zones z WHERE z.store_id = st.id AND z.deleted_at IS NULL) AS zone_count,
              (
@@ -2361,24 +2558,33 @@ export function createAnalyticsService(db) {
       FROM stores st
       WHERE ${storeWhere.join(' AND ')}
       ORDER BY st.id ASC
-    `).all(...(filters.department ? [filters.department] : []), ...storeParams);
+    `, [...(filters.department ? [filters.department] : []), ...storeParams]);
 
-    const storeSessionAgg = db.prepare(`
+    const storeSessionAgg = (await adb.all(`
       SELECT s.store_id,
              COUNT(*) AS sessions,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec,
              SUM(CASE WHEN s.previous_zone_id IS NOT NULL THEN 1 ELSE 0 END) AS movement_events
       FROM interaction_sessions s
       WHERE ${curW.where}
       GROUP BY s.store_id
-    `).all(...curW.params);
+    `, curW.params)).map((r) => ({
+      store_id: r.store_id,
+      sessions: Number(r.sessions || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+      movement_events: Number(r.movement_events || 0),
+    }));
     const storeAggMap = new Map(storeSessionAgg.map((r) => [r.store_id, r]));
 
     const stores = baseStores.map((st) => {
       const agg = storeAggMap.get(st.id) || { sessions: 0, avg_duration_sec: 0, movement_events: 0 };
+      const zone_count = Number(st.zone_count || 0);
+      const reader_count = Number(st.reader_count || 0);
+      const active_reader_count = Number(st.active_reader_count || 0);
+      const tagged_products = Number(st.tagged_products || 0);
       const activityStatus = !st.is_active
         ? 'inactive'
-        : agg.sessions > 0 || st.active_reader_count > 0
+        : agg.sessions > 0 || active_reader_count > 0
           ? 'active'
           : 'idle';
       return {
@@ -2390,10 +2596,10 @@ export function createAnalyticsService(db) {
         timezone: st.timezone,
         floor_area_sqm: st.floor_area_sqm,
         is_active: st.is_active,
-        zone_count: st.zone_count,
-        reader_count: st.reader_count,
-        active_reader_count: st.active_reader_count,
-        tagged_products: st.tagged_products,
+        zone_count,
+        reader_count,
+        active_reader_count,
+        tagged_products,
         sessions: agg.sessions,
         avg_duration_sec: agg.avg_duration_sec,
         movement_events: agg.movement_events,
@@ -2419,22 +2625,22 @@ export function createAnalyticsService(db) {
       readerWhere.push("r.pipeline = 'synthetic'");
     }
 
-    const storeReaders = db.prepare(`
+    const storeReaders = await adb.all(`
       SELECT r.id, r.reader_code, r.name, r.status, r.pipeline, r.is_live_hardware,
-             GROUP_CONCAT(DISTINCT COALESCE(rz_z.store_id, r.store_id)) AS assigned_store_ids,
-             GROUP_CONCAT(DISTINCT (rz_z.code || ' · ' || rz_z.name)) AS assigned_zones
+             ${groupConcatDistinct('COALESCE(rz_z.store_id, r.store_id)')} AS assigned_store_ids,
+             ${groupConcatDistinct("rz_z.code || ' · ' || rz_z.name")} AS assigned_zones
       FROM rfid_readers r
       LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
       LEFT JOIN store_zones rz_z ON rz_z.id = COALESCE(rza.store_zone_id, r.store_zone_id)
       WHERE ${readerWhere.join(' AND ')}
-      GROUP BY r.id
+      GROUP BY r.id, r.reader_code, r.name, r.status, r.pipeline, r.is_live_hardware
       ORDER BY r.reader_code ASC
-    `).all(...readerParams);
+    `, readerParams);
 
     const totalReaders = storeReaders.length;
     const activeReaders = storeReaders.filter((r) => r.status === 'online' || r.status === 'simulated').length;
 
-    const recentActivity = db.prepare(`
+    const recentActivity = await adb.all(`
       SELECT e.id, e.event_timestamp, e.tag_epc, e.store_id, e.pipeline, e.is_simulated,
              st.name AS store_name, st.code AS store_code,
              z.name AS zone_name, z.code AS zone_code,
@@ -2448,7 +2654,7 @@ export function createAnalyticsService(db) {
       WHERE ${evW.where}
       ORDER BY e.event_timestamp DESC
       LIMIT 40
-    `).all(...evW.params);
+    `, evW.params);
 
     return {
       range,
@@ -2474,50 +2680,60 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function getBusinessIntelligence(rawFilters, authUser) {
+  async function getBusinessIntelligence(rawFilters, authUser) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    const timezone = resolveBoutiqueTimezoneContext(filters);
+    const timezone = await resolveBoutiqueTimezoneContext(filters);
     const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const curW = buildSessionWhere(filters, range.startIso, range.endIso, 's');
 
-    const temporal = computeLocalTemporalStats(curW.where, curW.params);
+    const temporal = await computeLocalTemporalStats(curW.where, curW.params);
     const weekdayVsWeekend = temporal.weekdayVsWeekend;
     const matrix = temporal.timeOfDayMatrix;
 
-    const daily = db.prepare(`
-      SELECT substr(s.first_detected_at, 1, 10) AS period, COUNT(*) AS sessions, ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+    const daily = (await adb.all(`
+      SELECT substr(s.first_detected_at, 1, 10) AS period, COUNT(*) AS sessions, ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s WHERE ${curW.where}
-      GROUP BY period ORDER BY period ASC
-    `).all(...curW.params);
+      GROUP BY substr(s.first_detected_at, 1, 10) ORDER BY period ASC
+    `, curW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0), avg_duration_sec: Number(r.avg_duration_sec || 0) }));
 
-    const weekly = db.prepare(`
-      SELECT strftime('%Y-W%W', s.first_detected_at) AS period, COUNT(*) AS sessions, ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+    const biWeekExpr = adb.dialect === 'postgres'
+      ? `to_char(s.first_detected_at::timestamptz, 'IYYY-"W"IW')`
+      : `strftime('%Y-W%W', s.first_detected_at)`;
+    const weekly = (await adb.all(`
+      SELECT ${biWeekExpr} AS period, COUNT(*) AS sessions, ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s WHERE ${curW.where}
-      GROUP BY period ORDER BY period ASC
-    `).all(...curW.params);
+      GROUP BY ${biWeekExpr} ORDER BY period ASC
+    `, curW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0), avg_duration_sec: Number(r.avg_duration_sec || 0) }));
 
-    const monthly = db.prepare(`
-      SELECT substr(s.first_detected_at, 1, 7) AS period, COUNT(*) AS sessions, ROUND(AVG(s.duration_sec), 1) AS avg_duration_sec
+    const monthly = (await adb.all(`
+      SELECT substr(s.first_detected_at, 1, 7) AS period, COUNT(*) AS sessions, ${round1('AVG(s.duration_sec)')} AS avg_duration_sec
       FROM interaction_sessions s WHERE ${curW.where}
-      GROUP BY period ORDER BY period ASC
-    `).all(...curW.params);
+      GROUP BY substr(s.first_detected_at, 1, 7) ORDER BY period ASC
+    `, curW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0), avg_duration_sec: Number(r.avg_duration_sec || 0) }));
 
-    const storeComparison = db.prepare(`
+    const storeComparison = (await adb.all(`
       SELECT st.id, st.code, st.name, st.timezone,
              COUNT(s.id) AS sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec,
              COUNT(DISTINCT s.product_id) AS active_products,
              COUNT(DISTINCT s.product_id) AS active_dresses
       FROM stores st
       LEFT JOIN interaction_sessions s ON s.store_id = st.id AND (${curW.where})
       WHERE st.deleted_at IS NULL
         ${filters.storeId ? 'AND st.id = ?' : ''}
-      GROUP BY st.id
+      GROUP BY st.id, st.code, st.name, st.timezone
       ORDER BY sessions DESC
-    `).all(...curW.params, ...(filters.storeId ? [filters.storeId] : []));
+    `, filters.storeId ? [...curW.params, filters.storeId] : curW.params)).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      detections: Number(r.detections || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+      active_products: Number(r.active_products || 0),
+      active_dresses: Number(r.active_dresses || 0),
+    }));
 
-    const executive = getExecutiveDashboard(rawFilters, authUser);
+    const executive = await getExecutiveDashboard(rawFilters, authUser);
 
     return {
       range,
@@ -2533,10 +2749,10 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function getPowerBiWorkspaceData(rawFilters = {}, authUser = null) {
+  async function getPowerBiWorkspaceData(rawFilters = {}, authUser = null) {
     const filters = applyUserStoreScope(rawFilters, authUser);
-    return withBiCache('bi-workspace', { rawFilters, storeId: filters.storeId }, () => {
-      const timezone = resolveBoutiqueTimezoneContext(filters);
+    return withBiCache('bi-workspace', { rawFilters, storeId: filters.storeId }, async () => {
+      const timezone = await resolveBoutiqueTimezoneContext(filters);
       const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
       const curS = buildSessionWhere(filters, range.startIso, range.endIso, 's');
       const prevS = buildSessionWhere(filters, range.prevStartIso, range.prevEndIso, 's');
@@ -2547,110 +2763,116 @@ export function createAnalyticsService(db) {
       const prodFilterParams = prodAttr.params;
 
       // 1. Core Engagement & POS Summary
-      const sessSummary = db.prepare(`
+      const sessSummary = await adb.get(`
         SELECT
-          COUNT(*) AS totalSessions,
-          ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDurationSec,
-          COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
-          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS triedSessions
+          COUNT(*) AS "totalSessions",
+          ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS "avgDurationSec",
+          COUNT(DISTINCT s.rfid_tag_id) AS "uniqueEpcs",
+          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS "triedSessions"
         FROM interaction_sessions s
         WHERE ${curS.where}
-      `).get(...curS.params);
+      `, curS.params);
 
-      const prevSessSummary = db.prepare(`
-        SELECT COUNT(*) AS totalSessions, ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDurationSec
+      const prevSessSummary = await adb.get(`
+        SELECT COUNT(*) AS "totalSessions", ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS "avgDurationSec"
         FROM interaction_sessions s
         WHERE ${prevS.where}
-      `).get(...prevS.params);
+      `, prevS.params);
 
-      const evSummary = db.prepare(`
-        SELECT COUNT(*) AS totalDetections, COUNT(DISTINCT e.tag_epc) AS uniqueEpcs
+      const evSummary = await adb.get(`
+        SELECT COUNT(*) AS "totalDetections", COUNT(DISTINCT e.tag_epc) AS "uniqueEpcs"
         FROM rfid_events e
         WHERE ${curE.where}
-      `).get(...curE.params);
+      `, curE.params);
 
-      const mirrorAgg = db.prepare(`
+      const mirrorAgg = await adb.get(`
         SELECT
-          COUNT(*) AS mirrorSessions,
-          COUNT(DISTINCT ms.rfid_tag_id) AS mirrorUniqueGarments,
-          ROUND(COALESCE(AVG(ms.duration_sec), 0), 1) AS mirrorAvgDurationSec
+          COUNT(*) AS "mirrorSessions",
+          COUNT(DISTINCT ms.rfid_tag_id) AS "mirrorUniqueGarments",
+          ${round1('COALESCE(AVG(ms.duration_sec), 0)')} AS "mirrorAvgDurationSec"
         FROM mirror_sessions ms
         JOIN products p ON p.id = ms.product_id
         WHERE ms.session_start >= ? AND ms.session_start <= ?
           AND p.deleted_at IS NULL
           ${filters.storeId ? 'AND ms.store_id = ?' : ''}
           ${prodFilterJoin}
-      `).get(range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams);
+      `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]);
 
-      const posAgg = db.prepare(`
+      const posAgg = await adb.get(`
         SELECT
-          COUNT(*) AS posTransactionsCount,
-          COALESCE(SUM(pt.quantity), 0) AS posUnitsSold,
-          COALESCE(SUM(pt.amount), 0) AS posRevenueInr
+          COUNT(*) AS "posTransactionsCount",
+          COALESCE(SUM(pt.quantity), 0) AS "posUnitsSold",
+          COALESCE(SUM(pt.amount), 0) AS "posRevenueInr"
         FROM pos_transactions pt
         JOIN products p ON p.id = pt.product_id
         WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
           AND p.deleted_at IS NULL
           ${filters.storeId ? 'AND pt.store_id = ?' : ''}
           ${prodFilterJoin}
-      `).get(range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams);
+      `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]);
 
-      const prevPosAgg = db.prepare(`
-        SELECT COALESCE(SUM(pt.quantity), 0) AS posUnitsSold, COALESCE(SUM(pt.amount), 0) AS posRevenueInr
+      const prevPosAgg = await adb.get(`
+        SELECT COALESCE(SUM(pt.quantity), 0) AS "posUnitsSold", COALESCE(SUM(pt.amount), 0) AS "posRevenueInr"
         FROM pos_transactions pt
         JOIN products p ON p.id = pt.product_id
         WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
           AND p.deleted_at IS NULL
           ${filters.storeId ? 'AND pt.store_id = ?' : ''}
           ${prodFilterJoin}
-      `).get(range.prevStartIso, range.prevEndIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams);
+      `, [range.prevStartIso, range.prevEndIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]);
 
       // 2. Department × Category Matrix + Mirror + POS Sales
       const posByCatMap = new Map(
-        db.prepare(`
+        (await adb.all(`
           SELECT p.category_id, COALESCE(SUM(pt.quantity), 0) AS units, COALESCE(SUM(pt.amount), 0) AS rev
           FROM pos_transactions pt
           JOIN products p ON p.id = pt.product_id
           WHERE pt.purchased_at >= ? AND pt.purchased_at <= ? AND p.deleted_at IS NULL ${prodFilterJoin}
           GROUP BY p.category_id
-        `).all(range.startIso, range.endIso, ...prodFilterParams).map((r) => [r.category_id, r])
+        `, [range.startIso, range.endIso, ...prodFilterParams])).map((r) => [r.category_id, r])
       );
       const mirByCatMap = new Map(
-        db.prepare(`
+        (await adb.all(`
           SELECT p.category_id, COUNT(*) AS sessions
           FROM mirror_sessions ms
           JOIN products p ON p.id = ms.product_id
           WHERE ms.session_start >= ? AND ms.session_start <= ? AND p.deleted_at IS NULL ${prodFilterJoin}
           GROUP BY p.category_id
-        `).all(range.startIso, range.endIso, ...prodFilterParams).map((r) => [r.category_id, r.sessions])
+        `, [range.startIso, range.endIso, ...prodFilterParams])).map((r) => [r.category_id, Number(r.sessions || 0)])
       );
 
-      const matrixRows = db.prepare(`
+      const matrixRows = (await adb.all(`
         SELECT
-          CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END AS mainDepartment,
+          CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END AS "mainDepartment",
           COALESCE(p.demographic_group, p.department) AS demographic,
-          c.id AS categoryId,
-          c.name AS categoryName,
+          c.id AS "categoryId",
+          c.name AS "categoryName",
           COUNT(s.id) AS sessions,
-          COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
-          ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDurationSec,
-          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS triedSessions
+          COUNT(DISTINCT s.rfid_tag_id) AS "uniqueEpcs",
+          ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS "avgDurationSec",
+          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS "triedSessions"
         FROM interaction_sessions s
         JOIN products p ON p.id = s.product_id
         JOIN product_categories c ON c.id = p.category_id
         WHERE ${curS.where}
-        GROUP BY demographic, c.id
+        GROUP BY CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END,
+                 COALESCE(p.demographic_group, p.department), c.id, c.name
         ORDER BY sessions DESC
         LIMIT 80
-      `).all(...curS.params).map((r) => {
+      `, curS.params)).map((r) => {
+        const sessions = Number(r.sessions || 0);
         const pos = posByCatMap.get(r.categoryId);
         const posUnits = Number(pos?.units || 0);
         return {
           ...r,
+          sessions,
+          uniqueEpcs: Number(r.uniqueEpcs || 0),
+          avgDurationSec: Number(r.avgDurationSec || 0),
+          triedSessions: Number(r.triedSessions || 0),
           mirrorSessions: Number(mirByCatMap.get(r.categoryId) || 0),
           posUnitsSold: posUnits,
           posRevenueInr: Number(pos?.rev || 0),
-          conversionPct: r.sessions > 0 ? Number(((posUnits / r.sessions) * 100).toFixed(1)) : 0,
+          conversionPct: sessions > 0 ? Number(((posUnits / sessions) * 100).toFixed(1)) : 0,
         };
       });
 
@@ -2679,46 +2901,52 @@ export function createAnalyticsService(db) {
 
       // 4. Engagement vs POS Sales Scatter Products
       const posByProdMap = new Map(
-        db.prepare(`
+        (await adb.all(`
           SELECT pt.product_id, COALESCE(SUM(pt.quantity), 0) AS units, COALESCE(SUM(pt.amount), 0) AS rev
           FROM pos_transactions pt
           JOIN products p ON p.id = pt.product_id
           WHERE pt.purchased_at >= ? AND pt.purchased_at <= ? AND pt.product_id IS NOT NULL ${prodFilterJoin}
           GROUP BY pt.product_id
-        `).all(range.startIso, range.endIso, ...prodFilterParams).map((r) => [r.product_id, r])
+        `, [range.startIso, range.endIso, ...prodFilterParams])).map((r) => [r.product_id, r])
       );
 
-      const scatterProducts = db.prepare(`
+      const scatterProducts = (await adb.all(`
         SELECT
           p.id, p.sku, p.name,
           CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END AS department,
           COALESCE(p.demographic_group, p.department) AS demographic,
-          c.name AS categoryName,
+          c.name AS "categoryName",
           COALESCE(p.color, p.dress_color) AS color,
           COALESCE(p.size, p.dress_size) AS size,
-          COALESCE(p.selling_price_inr, p.price_inr, 0) AS sellingPriceInr,
+          COALESCE(p.selling_price_inr, p.price_inr, 0) AS "sellingPriceInr",
           COUNT(s.id) AS sessions,
-          COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
-          ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDwellSec,
-          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS triedSessions
+          COUNT(DISTINCT s.rfid_tag_id) AS "uniqueEpcs",
+          ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS "avgDwellSec",
+          SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS "triedSessions"
         FROM interaction_sessions s
         JOIN products p ON p.id = s.product_id
         JOIN product_categories c ON c.id = p.category_id
         WHERE ${curS.where}
-        GROUP BY p.id
+        GROUP BY p.id, p.sku, p.name, p.demographic_group, p.department, c.name,
+                 p.color, p.dress_color, p.size, p.dress_size, p.selling_price_inr, p.price_inr
         ORDER BY sessions DESC
         LIMIT 80
-      `).all(...curS.params).map((r) => {
+      `, curS.params)).map((r) => {
         const pos = posByProdMap.get(r.id);
         return {
           ...r,
+          sellingPriceInr: Number(r.sellingPriceInr || 0),
+          sessions: Number(r.sessions || 0),
+          uniqueEpcs: Number(r.uniqueEpcs || 0),
+          avgDwellSec: Number(r.avgDwellSec || 0),
+          triedSessions: Number(r.triedSessions || 0),
           posUnitsSold: Number(pos?.units || 0),
           posRevenueInr: Number(pos?.rev || 0),
         };
       });
 
       // 5. Duration Histogram
-      const histRow = db.prepare(`
+      const histRow = await adb.get(`
         SELECT
           SUM(CASE WHEN s.duration_sec <= 15 THEN 1 ELSE 0 END) AS b_0_15,
           SUM(CASE WHEN s.duration_sec > 15 AND s.duration_sec <= 30 THEN 1 ELSE 0 END) AS b_16_30,
@@ -2728,7 +2956,7 @@ export function createAnalyticsService(db) {
           SUM(CASE WHEN s.duration_sec > 240 THEN 1 ELSE 0 END) AS b_240_plus
         FROM interaction_sessions s
         WHERE ${curS.where}
-      `).get(...curS.params);
+      `, curS.params);
 
       const durationHistogram = [
         { bucket: '0–15s', minSec: 0, maxSec: 15, count: Number(histRow?.b_0_15 || 0) },
@@ -2740,15 +2968,18 @@ export function createAnalyticsService(db) {
       ];
 
       // 6. Store Zone × Hour Heatmap
-      const zoneHourRows = db.prepare(`
-        SELECT z.id AS zoneId, z.code AS zoneCode, z.name AS zoneName,
-               CAST(strftime('%H', s.first_detected_at) AS INTEGER) AS hour,
+      const hourExpr = adb.dialect === 'postgres'
+        ? "EXTRACT(HOUR FROM s.first_detected_at::timestamptz)::int"
+        : "CAST(strftime('%H', s.first_detected_at) AS INTEGER)";
+      const zoneHourRows = await adb.all(`
+        SELECT z.id AS "zoneId", z.code AS "zoneCode", z.name AS "zoneName",
+               ${hourExpr} AS hour,
                COUNT(*) AS sessions
         FROM interaction_sessions s
         JOIN store_zones z ON z.id = s.store_zone_id
         WHERE ${curS.where}
-        GROUP BY z.id, hour
-      `).all(...curS.params);
+        GROUP BY z.id, z.code, z.name, ${hourExpr}
+      `, curS.params);
 
       const zoneHeatMap = new Map();
       for (const r of zoneHourRows) {
@@ -2762,70 +2993,96 @@ export function createAnalyticsService(db) {
           });
         }
         const entry = zoneHeatMap.get(r.zoneId);
+        const hr = Number(r.hour || 0);
         entry.totalSessions += Number(r.sessions || 0);
-        entry.hours[r.hour] = (entry.hours[r.hour] || 0) + Number(r.sessions || 0);
+        entry.hours[hr] = (entry.hours[hr] || 0) + Number(r.sessions || 0);
       }
       const zoneHeatmap = [...zoneHeatMap.values()].sort((a, b) => b.totalSessions - a.totalSessions);
 
       // 7. Colour & Size Breakdown with POS units
-      const colorAnalysis = db.prepare(`
+      const colorAnalysis = (await adb.all(`
         SELECT COALESCE(p.color, p.dress_color) AS color,
                COUNT(s.id) AS sessions,
-               COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
-               ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDwellSec
+               COUNT(DISTINCT s.rfid_tag_id) AS "uniqueEpcs",
+               ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS "avgDwellSec"
         FROM interaction_sessions s
         JOIN products p ON p.id = s.product_id
         WHERE ${curS.where} AND COALESCE(p.color, p.dress_color) IS NOT NULL
-        GROUP BY 1
+        GROUP BY COALESCE(p.color, p.dress_color)
         ORDER BY sessions DESC
         LIMIT 24
-      `).all(...curS.params);
+      `, curS.params)).map((r) => ({
+        ...r,
+        sessions: Number(r.sessions || 0),
+        uniqueEpcs: Number(r.uniqueEpcs || 0),
+        avgDwellSec: Number(r.avgDwellSec || 0),
+      }));
 
-      const sizeAnalysis = db.prepare(`
+      const sizeAnalysis = (await adb.all(`
         SELECT COALESCE(p.size, p.dress_size) AS size,
                COUNT(s.id) AS sessions,
-               COUNT(DISTINCT s.rfid_tag_id) AS uniqueEpcs,
-               ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avgDwellSec
+               COUNT(DISTINCT s.rfid_tag_id) AS "uniqueEpcs",
+               ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS "avgDwellSec"
         FROM interaction_sessions s
         JOIN products p ON p.id = s.product_id
         WHERE ${curS.where} AND COALESCE(p.size, p.dress_size) IS NOT NULL
-        GROUP BY 1
+        GROUP BY COALESCE(p.size, p.dress_size)
         ORDER BY sessions DESC
         LIMIT 20
-      `).all(...curS.params);
+      `, curS.params)).map((r) => ({
+        ...r,
+        sessions: Number(r.sessions || 0),
+        uniqueEpcs: Number(r.uniqueEpcs || 0),
+        avgDwellSec: Number(r.avgDwellSec || 0),
+      }));
 
       // 8. RFID Reader Fleet Breakdown + Smart Mirror Breakdown
-      const rfidBreakdown = db.prepare(`
-        SELECT r.id AS readerId, r.reader_code AS readerCode, r.name AS readerName,
-               r.status, r.is_live_hardware AS isLiveHardware,
-               z.id AS zoneId, z.code AS zoneCode, z.name AS zoneName,
-               COUNT(CASE WHEN e.status = 'processed' THEN 1 END) AS processedReads,
-               COUNT(CASE WHEN e.status = 'duplicate' OR e.raw_event_type = 'TAG_REPEATED' THEN 1 END) AS repeatedReads,
-               COUNT(DISTINCT e.tag_epc) AS uniqueEpcs,
-               ROUND(AVG(e.rssi), 1) AS avgRssi
+      const rfidBreakdown = (await adb.all(`
+        SELECT r.id AS "readerId", r.reader_code AS "readerCode", r.name AS "readerName",
+               r.status, r.is_live_hardware AS "isLiveHardware",
+               z.id AS "zoneId", z.code AS "zoneCode", z.name AS "zoneName",
+               COUNT(CASE WHEN e.status = 'processed' THEN 1 END) AS "processedReads",
+               COUNT(CASE WHEN e.status = 'duplicate' OR e.raw_event_type = 'TAG_REPEATED' THEN 1 END) AS "repeatedReads",
+               COUNT(DISTINCT e.tag_epc) AS "uniqueEpcs",
+               ${round1('AVG(e.rssi)')} AS "avgRssi"
         FROM rfid_readers r
         LEFT JOIN store_zones z ON z.id = r.store_zone_id
         LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id AND e.event_timestamp >= ? AND e.event_timestamp <= ?
-        WHERE r.deleted_at IS NULL AND r.is_active = 1 AND r.reader_code NOT LIKE 'Mirror%'
-        GROUP BY r.id
-        ORDER BY processedReads DESC, r.reader_code ASC
-      `).all(range.startIso, range.endIso);
+        WHERE r.deleted_at IS NULL AND r.is_active = 1 AND r.reader_code NOT ${likeOp} 'Mirror%'
+        GROUP BY r.id, r.reader_code, r.name, r.status, r.is_live_hardware, z.id, z.code, z.name
+        ORDER BY "processedReads" DESC, r.reader_code ASC
+      `, [range.startIso, range.endIso])).map((r) => ({
+        ...r,
+        processedReads: Number(r.processedReads || 0),
+        repeatedReads: Number(r.repeatedReads || 0),
+        uniqueEpcs: Number(r.uniqueEpcs || 0),
+        avgRssi: r.avgRssi !== null ? Number(r.avgRssi) : null,
+      }));
 
-      const mirrorBreakdown = db.prepare(`
-        SELECT r.id AS mirrorId, r.reader_code AS mirrorCode, r.name AS mirrorName, r.status,
-               COUNT(DISTINCT ms.id) AS totalSessions,
-               COUNT(DISTINCT ms.rfid_tag_id) AS uniqueGarments,
-               ROUND(COALESCE(AVG(ms.duration_sec), 0), 1) AS avgDurationSec,
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('PRODUCT_DETAILS_SHOWN','PRODUCT_INFO_VIEWED')) AS productDetailsShown,
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIZE_SELECTED','SIZE_SELECT')) AS sizeSelections,
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('COLOUR_SELECTED','COLOUR_SELECT')) AS colourSelections,
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIMILAR_ITEM_VIEWED','RECOMMENDATION_VIEW')) AS recommendationClicks
+      const mirrorBreakdown = (await adb.all(`
+        SELECT r.id AS "mirrorId", r.reader_code AS "mirrorCode", r.name AS "mirrorName", r.status,
+               COUNT(DISTINCT ms.id) AS "totalSessions",
+               COUNT(DISTINCT ms.rfid_tag_id) AS "uniqueGarments",
+               ${round1('COALESCE(AVG(ms.duration_sec), 0)')} AS "avgDurationSec",
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('PRODUCT_DETAILS_SHOWN','PRODUCT_INFO_VIEWED')) AS "productDetailsShown",
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIZE_SELECTED','SIZE_SELECT')) AS "sizeSelections",
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('COLOUR_SELECTED','COLOUR_SELECT')) AS "colourSelections",
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIMILAR_ITEM_VIEWED','RECOMMENDATION_VIEW')) AS "recommendationClicks"
         FROM rfid_readers r
         LEFT JOIN mirror_sessions ms ON ms.mirror_code = r.reader_code AND ms.session_start >= ? AND ms.session_start <= ?
-        WHERE r.deleted_at IS NULL AND r.is_active = 1 AND (r.reader_code LIKE 'Mirror%' OR r.model LIKE '%Mirror%')
-        GROUP BY r.id
+        WHERE r.deleted_at IS NULL AND r.is_active = 1 AND (r.reader_code ${likeOp} 'Mirror%' OR r.model ${likeOp} '%Mirror%')
+        GROUP BY r.id, r.reader_code, r.name, r.status
         ORDER BY r.reader_code ASC
-      `).all(range.startIso, range.endIso);
+      `, [range.startIso, range.endIso])).map((r) => ({
+        ...r,
+        totalSessions: Number(r.totalSessions || 0),
+        uniqueGarments: Number(r.uniqueGarments || 0),
+        avgDurationSec: Number(r.avgDurationSec || 0),
+        productDetailsShown: Number(r.productDetailsShown || 0),
+        sizeSelections: Number(r.sizeSelections || 0),
+        colourSelections: Number(r.colourSelections || 0),
+        recommendationClicks: Number(r.recommendationClicks || 0),
+      }));
 
       // 9. Decomposition Tree (Store -> Department -> Category -> Product)
       const deptTotalsMap = { men: 0, women: 0, kids: 0 };
@@ -2868,48 +3125,48 @@ export function createAnalyticsService(db) {
 
       // 10. Applicable-only Filter Options (pruned strictly to >0 records in date range)
       const baseRangeW = `s.first_detected_at >= ? AND s.first_detected_at <= ?`;
-      const appDepts = db.prepare(`
+      const appDepts = (await adb.all(`
         SELECT DISTINCT CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys','girls','baby','kids') THEN 'kids' ELSE p.department END AS value
         FROM interaction_sessions s JOIN products p ON p.id = s.product_id
         WHERE ${baseRangeW} AND p.deleted_at IS NULL
-      `).all(range.startIso, range.endIso).map((r) => r.value);
+      `, [range.startIso, range.endIso])).map((r) => r.value);
 
-      const appCategories = db.prepare(`
+      const appCategories = (await adb.all(`
         SELECT c.id, c.name, c.department, COUNT(s.id) AS sessions
         FROM interaction_sessions s
         JOIN products p ON p.id = s.product_id
         JOIN product_categories c ON c.id = p.category_id
         WHERE ${baseRangeW} AND p.deleted_at IS NULL
-        GROUP BY c.id HAVING sessions > 0 ORDER BY sessions DESC
-      `).all(range.startIso, range.endIso);
+        GROUP BY c.id, c.name, c.department HAVING COUNT(s.id) > 0 ORDER BY sessions DESC
+      `, [range.startIso, range.endIso])).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-      const appColors = db.prepare(`
+      const appColors = (await adb.all(`
         SELECT COALESCE(p.color, p.dress_color) AS value, COUNT(s.id) AS sessions
         FROM interaction_sessions s JOIN products p ON p.id = s.product_id
         WHERE ${baseRangeW} AND COALESCE(p.color, p.dress_color) IS NOT NULL
-        GROUP BY 1 HAVING sessions > 0 ORDER BY sessions DESC
-      `).all(range.startIso, range.endIso).map((r) => r.value);
+        GROUP BY COALESCE(p.color, p.dress_color) HAVING COUNT(s.id) > 0 ORDER BY sessions DESC
+      `, [range.startIso, range.endIso])).map((r) => r.value);
 
-      const appSizes = db.prepare(`
+      const appSizes = (await adb.all(`
         SELECT COALESCE(p.size, p.dress_size) AS value, COUNT(s.id) AS sessions
         FROM interaction_sessions s JOIN products p ON p.id = s.product_id
         WHERE ${baseRangeW} AND COALESCE(p.size, p.dress_size) IS NOT NULL
-        GROUP BY 1 HAVING sessions > 0 ORDER BY sessions DESC
-      `).all(range.startIso, range.endIso).map((r) => r.value);
+        GROUP BY COALESCE(p.size, p.dress_size) HAVING COUNT(s.id) > 0 ORDER BY sessions DESC
+      `, [range.startIso, range.endIso])).map((r) => r.value);
 
-      const appZones = db.prepare(`
+      const appZones = (await adb.all(`
         SELECT z.id, z.code, z.name, COUNT(s.id) AS sessions
         FROM interaction_sessions s JOIN store_zones z ON z.id = s.store_zone_id
         WHERE ${baseRangeW}
-        GROUP BY z.id HAVING sessions > 0 ORDER BY sessions DESC
-      `).all(range.startIso, range.endIso);
+        GROUP BY z.id, z.code, z.name HAVING COUNT(s.id) > 0 ORDER BY sessions DESC
+      `, [range.startIso, range.endIso])).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-      const appReaders = db.prepare(`
+      const appReaders = (await adb.all(`
         SELECT r.id, r.reader_code, r.name, COUNT(e.id) AS events
         FROM rfid_events e JOIN rfid_readers r ON r.id = e.rfid_reader_id
         WHERE e.event_timestamp >= ? AND e.event_timestamp <= ? AND r.deleted_at IS NULL
-        GROUP BY r.id HAVING events > 0 ORDER BY events DESC
-      `).all(range.startIso, range.endIso);
+        GROUP BY r.id, r.reader_code, r.name HAVING COUNT(e.id) > 0 ORDER BY events DESC
+      `, [range.startIso, range.endIso])).map((r) => ({ ...r, events: Number(r.events || 0) }));
 
       return {
         range,
@@ -2955,9 +3212,10 @@ export function createAnalyticsService(db) {
     });
   }
 
-  function getBiDrillThrough(entityType, entityId, rawFilters = {}, authUser = null) {
+  async function getBiDrillThrough(entityType, entityId, rawFilters = {}, authUser = null) {
     const type = String(entityType || '').trim().toLowerCase();
     const id = String(entityId || '').trim();
+    const numId = Number.isInteger(Number(id)) && Number(id) > 0 ? Number(id) : -1;
     const scopedFilters = { ...rawFilters };
     let entityMeta = null;
 
@@ -2970,8 +3228,8 @@ export function createAnalyticsService(db) {
         subtitle: 'Department Drill-Through Report',
       };
     } else if (type === 'category') {
-      scopedFilters.categoryId = Number(id);
-      const cat = db.prepare('SELECT id, name, department FROM product_categories WHERE id = ?').get(Number(id));
+      scopedFilters.categoryId = numId;
+      const cat = await adb.get('SELECT id, name, department FROM product_categories WHERE id = ?', [numId]);
       entityMeta = {
         type: 'category',
         id,
@@ -2979,8 +3237,8 @@ export function createAnalyticsService(db) {
         subtitle: `Category Drill-Through · ${cat?.department || ''}`,
       };
     } else if (type === 'product') {
-      scopedFilters.productId = Number(id);
-      const prod = db.prepare('SELECT id, sku, name, department FROM products WHERE id = ?').get(Number(id));
+      scopedFilters.productId = numId;
+      const prod = await adb.get('SELECT id, sku, name, department FROM products WHERE id = ?', [numId]);
       entityMeta = {
         type: 'product',
         id,
@@ -2988,8 +3246,8 @@ export function createAnalyticsService(db) {
         subtitle: prod ? `SKU ${prod.sku} · Product Drill-Through` : 'Product Drill-Through',
       };
     } else if (type === 'zone') {
-      scopedFilters.zoneId = Number(id);
-      const z = db.prepare('SELECT id, code, name FROM store_zones WHERE id = ? OR code = ?').get(Number(id), id);
+      scopedFilters.zoneId = numId;
+      const z = await adb.get('SELECT id, code, name FROM store_zones WHERE id = ? OR code = ?', [numId, id]);
       if (z) scopedFilters.zoneId = z.id;
       entityMeta = {
         type: 'zone',
@@ -2998,7 +3256,7 @@ export function createAnalyticsService(db) {
         subtitle: 'Store Zone Telemetry Drill-Through',
       };
     } else if (type === 'reader') {
-      const r = db.prepare('SELECT id, reader_code, name FROM rfid_readers WHERE id = ? OR reader_code = ?').get(Number(id), id);
+      const r = await adb.get('SELECT id, reader_code, name FROM rfid_readers WHERE id = ? OR reader_code = ?', [numId, id]);
       if (r) scopedFilters.readerId = r.id;
       entityMeta = {
         type: 'reader',
@@ -3007,7 +3265,7 @@ export function createAnalyticsService(db) {
         subtitle: 'RFID Reader Telemetry Drill-Through (Simulated)',
       };
     } else if (type === 'mirror') {
-      const r = db.prepare('SELECT id, reader_code, name FROM rfid_readers WHERE id = ? OR reader_code = ?').get(Number(id), id);
+      const r = await adb.get('SELECT id, reader_code, name FROM rfid_readers WHERE id = ? OR reader_code = ?', [numId, id]);
       if (r) scopedFilters.readerId = r.id;
       scopedFilters.deviceType = 'smart_mirror';
       entityMeta = {
@@ -3020,8 +3278,8 @@ export function createAnalyticsService(db) {
       return null;
     }
 
-    const workspace = getPowerBiWorkspaceData(scopedFilters, authUser);
-    const prodReport = getProductIntelligence(scopedFilters, authUser);
+    const workspace = await getPowerBiWorkspaceData(scopedFilters, authUser);
+    const prodReport = await getProductIntelligence(scopedFilters, authUser);
     return {
       entity: entityMeta,
       workspace,
@@ -3046,33 +3304,34 @@ export function createAnalyticsService(db) {
     return null;
   }
 
-  function ensureTrialRoomsSynced(storeId) {
+  async function ensureTrialRoomsSynced(storeId) {
     try {
-      const z04 = db.prepare(`SELECT id FROM store_zones WHERE store_id = ? AND code = 'Z04' AND deleted_at IS NULL LIMIT 1`).get(storeId);
-      const insertRoom = db.prepare(`
-        INSERT OR IGNORE INTO trial_rooms (room_code, name, mirror_code, store_id, store_zone_id, status)
+      const z04 = await adb.get(`SELECT id FROM store_zones WHERE store_id = ? AND code = 'Z04' AND deleted_at IS NULL LIMIT 1`, [storeId]);
+      const insertRoomSql = `
+        INSERT INTO trial_rooms (room_code, name, mirror_code, store_id, store_zone_id, status)
         VALUES (?, ?, ?, ?, ?, 'Available')
-      `);
+        ON CONFLICT DO NOTHING
+      `;
       for (const [rc, rn, mc] of [
         ['TR-01', 'Trial Room 01', 'Mirror-01'],
         ['TR-02', 'Trial Room 02', 'Mirror-02'],
         ['TR-03', 'Trial Room 03', 'Mirror-03'],
       ]) {
-        insertRoom.run(rc, rn, mc, storeId, z04?.id || null);
+        await adb.run(insertRoomSql, [rc, rn, mc, storeId, z04?.id || null]);
       }
     } catch {
       // Safe no-op if migration not present
     }
   }
 
-  function getDigitalTwinState(rawFilters = {}, authUser = null) {
+  async function getDigitalTwinState(rawFilters = {}, authUser = null) {
     const baseFilters = applyUserStoreScope(rawFilters, authUser);
-    const allStores = db.prepare(`
+    const allStores = await adb.all(`
       SELECT id, code, name, city, country, timezone, floor_area_sqm, is_active
       FROM stores
       WHERE deleted_at IS NULL
       ORDER BY id ASC
-    `).all();
+    `);
 
     const activeStore =
       allStores.find((s) => String(s.id) === String(baseFilters.storeId)) || allStores[0] || null;
@@ -3081,19 +3340,21 @@ export function createAnalyticsService(db) {
       return { store: null, stores: [], summary: {}, zones: [], departmentSessions: [], trialRooms: [], smartMirrors: [], billing: {}, readers: [], garmentNodes: [], movementArcs: [], recentEvents: [] };
     }
 
-    ensureTrialRoomsSynced(activeStore.id);
+    await ensureTrialRoomsSynced(activeStore.id);
 
     const scopedFilters = {
       ...baseFilters,
       storeId: activeStore.id,
     };
-    const timezone = resolveBoutiqueTimezoneContext(scopedFilters);
+    const timezone = await resolveBoutiqueTimezoneContext(scopedFilters);
     const range = resolveDateRange(rawFilters, timezone.primaryTimezone);
     const hourFrom = rawFilters.hourFrom !== undefined && rawFilters.hourFrom !== '' ? Math.max(0, Math.min(23, Number(rawFilters.hourFrom))) : 0;
     const hourTo = rawFilters.hourTo !== undefined && rawFilters.hourTo !== '' ? Math.max(0, Math.min(23, Number(rawFilters.hourTo))) : 23;
     const hasHourFilter = rawFilters.hourFrom !== undefined || rawFilters.hourTo !== undefined;
     const hourClauseSess = hasHourFilter
-      ? ` AND CAST(strftime('%H', s.first_detected_at) AS INTEGER) BETWEEN ? AND ?`
+      ? (adb.dialect === 'postgres'
+          ? ` AND EXTRACT(HOUR FROM s.first_detected_at::timestamptz)::int BETWEEN ? AND ?`
+          : ` AND CAST(strftime('%H', s.first_detected_at) AS INTEGER) BETWEEN ? AND ?`)
       : '';
     const hourParams = hasHourFilter ? [Math.min(hourFrom, hourTo), Math.max(hourFrom, hourTo)] : [];
     const heatmapMetric = ['interactions', 'qualified', 'avg_duration', 'unique_epcs'].includes(String(rawFilters.heatmapMetric || ''))
@@ -3104,12 +3365,12 @@ export function createAnalyticsService(db) {
     const prevW = buildSessionWhere(scopedFilters, range.prevStartIso, range.prevEndIso, 's');
     const evW = buildEventWhere(scopedFilters, range.startIso, range.endIso, 'e');
 
-    const rawZoneRows = db.prepare(`
+    const rawZoneRows = (await adb.all(`
       SELECT z.id, z.code, z.name, z.zone_type, COALESCE(z.department, '') AS department,
              COUNT(s.id) AS sessions,
              SUM(CASE WHEN s.is_qualified = 1 THEN 1 ELSE 0 END) AS qualified_sessions,
              COALESCE(SUM(s.detection_count), 0) AS detections,
-             ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+             ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec,
              COALESCE(SUM(s.duration_sec), 0) AS total_duration_sec,
              COUNT(DISTINCT s.rfid_tag_id) AS active_tags,
              COUNT(DISTINCT t.epc) AS unique_epcs,
@@ -3121,32 +3382,45 @@ export function createAnalyticsService(db) {
       LEFT JOIN interaction_sessions s ON s.store_zone_id = z.id AND (${curW.where}${hourClauseSess})
       LEFT JOIN rfid_tags t ON t.id = s.rfid_tag_id
       WHERE z.deleted_at IS NULL AND z.store_id = ?
-      GROUP BY z.id
+      GROUP BY z.id, z.code, z.name, z.zone_type, COALESCE(z.department, '')
       ORDER BY z.code ASC, z.id ASC
-    `).all(...curW.params, ...hourParams, activeStore.id);
+    `, [...curW.params, ...hourParams, activeStore.id])).map((r) => ({
+      ...r,
+      sessions: Number(r.sessions || 0),
+      qualified_sessions: Number(r.qualified_sessions || 0),
+      detections: Number(r.detections || 0),
+      avg_duration_sec: Number(r.avg_duration_sec || 0),
+      total_duration_sec: Number(r.total_duration_sec || 0),
+      active_tags: Number(r.active_tags || 0),
+      unique_epcs: Number(r.unique_epcs || 0),
+      sold_count: Number(r.sold_count || 0),
+      tried_count: Number(r.tried_count || 0),
+      returned_count: Number(r.returned_count || 0),
+      unclassified_count: Number(r.unclassified_count || 0),
+    }));
 
-    const prevRawRows = db.prepare(`
+    const prevRawRows = (await adb.all(`
       SELECT z.code AS zone_code, COUNT(s.id) AS prev_sessions
       FROM interaction_sessions s
       JOIN store_zones z ON z.id = s.store_zone_id
       WHERE ${prevW.where}${hourClauseSess}
       GROUP BY z.code
-    `).all(...prevW.params, ...hourParams);
+    `, [...prevW.params, ...hourParams])).map((r) => ({ ...r, prev_sessions: Number(r.prev_sessions || 0) }));
 
-    const posBillingAgg = db.prepare(`
+    const posBillingAgg = (await adb.get(`
       SELECT
         COUNT(*) AS pos_transactions,
         COUNT(DISTINCT pt.product_id) AS products_scanned,
         COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
-        ROUND(COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.amount ELSE 0 END), 0), 2) AS sales_value_inr,
+        ${round2("COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.amount ELSE 0 END), 0)")} AS sales_value_inr,
         SUM(CASE WHEN pt.transaction_status = 'Returned' OR pt.amount < 0 THEN 1 ELSE 0 END) AS returns_count,
-        ROUND(COALESCE(SUM(CASE WHEN pt.transaction_status = 'Returned' OR pt.amount < 0 THEN ABS(pt.amount) ELSE 0 END), 0), 2) AS returns_value_inr
+        ${round2("COALESCE(SUM(CASE WHEN pt.transaction_status = 'Returned' OR pt.amount < 0 THEN ABS(pt.amount) ELSE 0 END), 0)")} AS returns_value_inr
       FROM pos_transactions pt
       WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ?
         ${scopedFilters.dataSource === 'live' ? 'AND pt.is_simulated = 0' : scopedFilters.dataSource === 'simulated' ? 'AND pt.is_simulated = 1' : ''}
-    `).get(activeStore.id, range.startIso, range.endIso) || {};
+    `, [activeStore.id, range.startIso, range.endIso])) || {};
 
-    const recentPosTransactions = db.prepare(`
+    const recentPosTransactions = await adb.all(`
       SELECT pt.transaction_ref, pt.quantity, pt.amount, pt.purchased_at, pt.is_simulated,
              COALESCE(pt.transaction_status, 'Completed') AS transaction_status,
              p.id AS product_id, COALESCE(NULLIF(pt.sku, ''), p.sku) AS sku, p.name AS product_name,
@@ -3158,17 +3432,17 @@ export function createAnalyticsService(db) {
       WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ?
       ORDER BY pt.purchased_at DESC, pt.id DESC
       LIMIT 12
-    `).all(activeStore.id, range.startIso, range.endIso);
+    `, [activeStore.id, range.startIso, range.endIso]);
 
     const posByProdMap = new Map(
-      db.prepare(`
+      (await adb.all(`
         SELECT pt.product_id,
                COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.quantity ELSE 0 END), 0) AS units,
-               ROUND(COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.amount ELSE 0 END), 0), 2) AS sales_inr
+               ${round2("COALESCE(SUM(CASE WHEN COALESCE(pt.transaction_status, 'Completed') != 'Returned' AND pt.amount >= 0 THEN pt.amount ELSE 0 END), 0)")} AS sales_inr
         FROM pos_transactions pt
         WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ? AND pt.product_id IS NOT NULL
         GROUP BY pt.product_id
-      `).all(activeStore.id, range.startIso, range.endIso).map((r) => [r.product_id, r])
+      `, [activeStore.id, range.startIso, range.endIso])).map((r) => [r.product_id, r])
     );
 
     const billing = {
@@ -3183,22 +3457,22 @@ export function createAnalyticsService(db) {
     };
 
     // Build Trial Rooms (TR-01..TR-03) and in-room Smart Mirrors (Mirror-01..Mirror-03)
-    const trialRoomRows = db.prepare(`
+    const trialRoomRows = await adb.all(`
       SELECT id, room_code, name, mirror_code, status, active_epcs_json, is_active, updated_at
       FROM trial_rooms
       WHERE store_id = ? AND is_active = 1
       ORDER BY room_code ASC
-    `).all(activeStore.id);
+    `, [activeStore.id]);
 
-    const smartMirrors = db.prepare(`
+    const smartMirrorsRaw = await adb.all(`
       SELECT
         r.id, r.reader_code AS mirror_code, r.name, r.model, r.status, r.pipeline, r.is_live_hardware,
         r.store_zone_id, r.config_json,
-        COALESCE(tr.room_code, 'TR-01') AS parentTrialRoomCode,
-        COALESCE(tr.name, 'Trial Room 01') AS parentTrialRoomName,
+        COALESCE(tr.room_code, 'TR-01') AS "parentTrialRoomCode",
+        COALESCE(tr.name, 'Trial Room 01') AS "parentTrialRoomName",
         COUNT(DISTINCT ms.id) AS total_sessions,
         COUNT(DISTINCT ms.rfid_tag_id) AS unique_garments,
-        ROUND(COALESCE(AVG(ms.duration_sec), 0), 1) AS avg_duration_sec,
+        ${round1('COALESCE(AVG(ms.duration_sec), 0)')} AS avg_duration_sec,
         MAX(ms.session_end) AS last_session_at,
         (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code) AS total_events,
         (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('PRODUCT_DETAILS_SHOWN','PRODUCT_INFO_VIEWED')) AS product_details_shown,
@@ -3209,11 +3483,14 @@ export function createAnalyticsService(db) {
       LEFT JOIN trial_rooms tr ON tr.mirror_code = r.reader_code AND tr.store_id = r.store_id
       LEFT JOIN mirror_sessions ms ON ms.mirror_code = r.reader_code
       WHERE r.deleted_at IS NULL AND r.is_active = 1 AND r.store_id = ?
-        AND (r.reader_code LIKE 'Mirror%' OR r.model LIKE '%Smart Mirror%')
-      GROUP BY r.id
+        AND (r.reader_code ${likeOp} 'Mirror%' OR r.model ${likeOp} '%Smart Mirror%')
+      GROUP BY r.id, r.reader_code, r.name, r.model, r.status, r.pipeline, r.is_live_hardware,
+               r.store_zone_id, r.config_json, COALESCE(tr.room_code, 'TR-01'), COALESCE(tr.name, 'Trial Room 01')
       ORDER BY r.reader_code ASC
-    `).all(activeStore.id).map((m) => {
-      const recentMirrorSessions = db.prepare(`
+    `, [activeStore.id]);
+
+    const smartMirrors = await Promise.all(smartMirrorsRaw.map(async (m) => {
+      const recentMirrorSessions = await adb.all(`
         SELECT ms.id, ms.mirror_session_uid, ms.session_start, ms.session_end, ms.duration_sec,
                ms.tag_epc, ms.sku, ms.department, ms.primary_interaction, ms.mirror_outcome,
                ms.trial_room_id, ms.trial_room_session_id, ms.data_source_label,
@@ -3224,9 +3501,9 @@ export function createAnalyticsService(db) {
         WHERE ms.mirror_code = ?
         ORDER BY ms.session_end DESC, ms.id DESC
         LIMIT 10
-      `).all(m.mirror_code);
+      `, [m.mirror_code]);
       const latestSess = recentMirrorSessions[0] || null;
-      const recentEvents = db.prepare(`
+      const recentEvents = await adb.all(`
         SELECT me.mirror_event_uid, me.event_type, me.event_result, me.event_timestamp,
                me.tag_epc, me.sku, p.name AS product_name
         FROM mirror_events me
@@ -3234,9 +3511,17 @@ export function createAnalyticsService(db) {
         WHERE me.mirror_code = ?
         ORDER BY me.event_timestamp DESC, me.id DESC
         LIMIT 10
-      `).all(m.mirror_code);
+      `, [m.mirror_code]);
       return {
         ...m,
+        total_sessions: Number(m.total_sessions || 0),
+        unique_garments: Number(m.unique_garments || 0),
+        avg_duration_sec: Number(m.avg_duration_sec || 0),
+        total_events: Number(m.total_events || 0),
+        product_details_shown: Number(m.product_details_shown || 0),
+        size_selections: Number(m.size_selections || 0),
+        colour_selections: Number(m.colour_selections || 0),
+        recommendation_interactions: Number(m.recommendation_interactions || 0),
         latestDetectedProduct: latestSess
           ? {
               productId: latestSess.product_id,
@@ -3253,19 +3538,19 @@ export function createAnalyticsService(db) {
         recentSessions: recentMirrorSessions,
         recentEvents,
       };
-    });
+    }));
     const mirrorByCode = new Map(smartMirrors.map((m) => [m.mirror_code, m]));
 
-    const trialRooms = trialRoomRows.map((room) => {
-      const sessStats = db.prepare(`
+    const trialRooms = await Promise.all(trialRoomRows.map(async (room) => {
+      const sessStats = (await adb.get(`
         SELECT COUNT(*) AS total_sessions,
-               ROUND(COALESCE(AVG(duration_sec), 0), 1) AS avg_duration_sec,
+               ${round1('COALESCE(AVG(duration_sec), 0)')} AS avg_duration_sec,
                COALESCE(SUM(garments_entering), 0) AS total_garments_entering,
                COALESCE(SUM(garments_leaving), 0) AS total_garments_leaving
         FROM trial_room_sessions
         WHERE trial_room_id = ?
-      `).get(room.id) || {};
-      const recentSessions = db.prepare(`
+      `, [room.id])) || {};
+      const recentSessions = await adb.all(`
         SELECT trs.id, trs.trial_session_uid, trs.tag_epc, trs.sku, trs.department,
                trs.session_start, trs.session_end, trs.duration_sec,
                trs.garments_entering, trs.garments_leaving, trs.status, trs.data_source_label,
@@ -3276,7 +3561,7 @@ export function createAnalyticsService(db) {
         WHERE trs.trial_room_id = ?
         ORDER BY trs.session_end DESC, trs.id DESC
         LIMIT 10
-      `).all(room.id);
+      `, [room.id]);
       const activeEpcs = (() => {
         try { return JSON.parse(room.active_epcs_json || '[]'); } catch { return []; }
       })();
@@ -3297,7 +3582,7 @@ export function createAnalyticsService(db) {
         recentSessions,
         connectedMirror,
       };
-    });
+    }));
 
     // Helper: aggregate attribute stats for each of the 5 simplified areas
     const AREA_SPECS = [
@@ -3308,7 +3593,7 @@ export function createAnalyticsService(db) {
       { code: 'BILLING', name: 'Billing / Checkout', kind: 'billing', department: 'billing', rawCodes: ['Z06'], deptSql: null },
     ];
 
-    const areaAggregates = AREA_SPECS.map((spec) => {
+    const areaAggregates = await Promise.all(AREA_SPECS.map(async (spec) => {
       const matchingRaw = rawZoneRows.filter((z) => spec.rawCodes.includes(String(z.code).toUpperCase()));
       const prevSessions = prevRawRows
         .filter((r) => spec.rawCodes.includes(String(r.zone_code).toUpperCase()))
@@ -3325,66 +3610,74 @@ export function createAnalyticsService(db) {
       const returnedCount = matchingRaw.reduce((acc, r) => acc + Number(r.returned_count || 0), 0);
 
       const zoneFilterSql = `z.code IN (${spec.rawCodes.map(() => '?').join(',')})`;
-      const topProducts = db.prepare(`
+      const topProducts = (await adb.all(`
         SELECT p.id, p.sku, p.name, COALESCE(p.color, p.dress_color) AS color, COALESCE(p.size, p.dress_size) AS size,
                p.department AS demographic, c.name AS category_name, p.selling_price_inr,
                COUNT(s.id) AS sessions,
-               ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+               ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec,
                SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried_sessions
         FROM interaction_sessions s
         JOIN store_zones z ON z.id = s.store_zone_id
         JOIN products p ON p.id = s.product_id
         JOIN product_categories c ON c.id = p.category_id
         WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess})
-        GROUP BY p.id
+        GROUP BY p.id, p.sku, p.name, COALESCE(p.color, p.dress_color), COALESCE(p.size, p.dress_size),
+                 p.department, c.name, p.selling_price_inr
         ORDER BY sessions DESC, avg_duration_sec DESC
         LIMIT 6
-      `).all(...spec.rawCodes, ...curW.params, ...hourParams).map((pr) => {
+      `, [...spec.rawCodes, ...curW.params, ...hourParams])).map((pr) => {
         const pos = posByProdMap.get(pr.id);
         return {
           ...pr,
+          sessions: Number(pr.sessions || 0),
+          avg_duration_sec: Number(pr.avg_duration_sec || 0),
+          tried_sessions: Number(pr.tried_sessions || 0),
           pos_units_sold: Number(pos?.units || 0),
           pos_sales_inr: Number(pos?.sales_inr || 0),
         };
       });
 
-      const popularColors = db.prepare(`
+      const popularColors = (await adb.all(`
         SELECT COALESCE(p.color, p.dress_color) AS label, COUNT(s.id) AS sessions
         FROM interaction_sessions s
         JOIN store_zones z ON z.id = s.store_zone_id
         JOIN products p ON p.id = s.product_id
         WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess}) AND COALESCE(p.color, p.dress_color) IS NOT NULL
-        GROUP BY 1 ORDER BY sessions DESC LIMIT 5
-      `).all(...spec.rawCodes, ...curW.params, ...hourParams);
+        GROUP BY COALESCE(p.color, p.dress_color) ORDER BY sessions DESC LIMIT 5
+      `, [...spec.rawCodes, ...curW.params, ...hourParams])).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-      const popularSizes = db.prepare(`
+      const popularSizes = (await adb.all(`
         SELECT COALESCE(p.size, p.dress_size) AS label, COUNT(s.id) AS sessions
         FROM interaction_sessions s
         JOIN store_zones z ON z.id = s.store_zone_id
         JOIN products p ON p.id = s.product_id
         WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess}) AND COALESCE(p.size, p.dress_size) IS NOT NULL
-        GROUP BY 1 ORDER BY sessions DESC LIMIT 5
-      `).all(...spec.rawCodes, ...curW.params, ...hourParams);
+        GROUP BY COALESCE(p.size, p.dress_size) ORDER BY sessions DESC LIMIT 5
+      `, [...spec.rawCodes, ...curW.params, ...hourParams])).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-      const categoryPerformance = db.prepare(`
-        SELECT c.name AS label, COUNT(s.id) AS sessions, ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+      const categoryPerformance = (await adb.all(`
+        SELECT c.name AS label, COUNT(s.id) AS sessions, ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
         FROM interaction_sessions s
         JOIN store_zones z ON z.id = s.store_zone_id
         JOIN products p ON p.id = s.product_id
         JOIN product_categories c ON c.id = p.category_id
         WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess})
-        GROUP BY c.id ORDER BY sessions DESC LIMIT 5
-      `).all(...spec.rawCodes, ...curW.params, ...hourParams);
+        GROUP BY c.id, c.name ORDER BY sessions DESC LIMIT 5
+      `, [...spec.rawCodes, ...curW.params, ...hourParams])).map((r) => ({
+        ...r,
+        sessions: Number(r.sessions || 0),
+        avg_duration_sec: Number(r.avg_duration_sec || 0),
+      }));
 
-      const repeatStats = db.prepare(`
+      const repeatStats = await adb.get(`
         SELECT COUNT(*) AS multi_epcs
         FROM (
           SELECT s.rfid_tag_id FROM interaction_sessions s
           JOIN store_zones z ON z.id = s.store_zone_id
           WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess}) AND s.rfid_tag_id IS NOT NULL
           GROUP BY s.rfid_tag_id HAVING COUNT(*) > 1
-        )
-      `).get(...spec.rawCodes, ...curW.params, ...hourParams);
+        ) sub
+      `, [...spec.rawCodes, ...curW.params, ...hourParams]);
       const repeatRatePct = activeTags > 0
         ? Number(((Number(repeatStats?.multi_epcs || 0) / Math.max(1, activeTags)) * 100).toFixed(1))
         : 0;
@@ -3397,16 +3690,16 @@ export function createAnalyticsService(db) {
           }
         : undefined;
 
-      const readersInArea = db.prepare(`
+      const readersInArea = await adb.all(`
         SELECT DISTINCT r.id, r.reader_code, r.name, r.status, r.pipeline, r.is_live_hardware
         FROM rfid_readers r
         LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
         JOIN store_zones rz ON rz.id = COALESCE(rza.store_zone_id, r.store_zone_id)
         WHERE rz.code IN (${spec.rawCodes.map(() => '?').join(',')})
           AND r.deleted_at IS NULL AND r.is_active = 1
-          AND r.reader_code NOT LIKE 'Mirror%'
+          AND r.reader_code NOT ${likeOp} 'Mirror%'
         ORDER BY r.reader_code ASC
-      `).all(...spec.rawCodes);
+      `, spec.rawCodes);
 
       return {
         id: spec.code,
@@ -3438,7 +3731,7 @@ export function createAnalyticsService(db) {
         ...(spec.code === 'TRIAL' ? { trialRooms, smartMirrors } : {}),
         ...(spec.code === 'BILLING' ? { billing } : {}),
       };
-    });
+    }));
 
     const totalSessions = areaAggregates.reduce((acc, z) => acc + Number(z.sessions || 0), 0);
     const metricVal = (z) => {
@@ -3459,9 +3752,9 @@ export function createAnalyticsService(db) {
     });
 
     // Strictly 3 department sessions: Men's Wear, Women's Wear, Kids' Wear
-    const departmentSessions = areas
+    const departmentSessions = await Promise.all(areas
       .filter((a) => ['MEN', 'WOMEN', 'KIDS'].includes(a.code))
-      .map((a) => ({
+      .map(async (a) => ({
         department: a.department,
         areaCode: a.code,
         label: a.name,
@@ -3471,13 +3764,13 @@ export function createAnalyticsService(db) {
         avgDurationSec: a.avg_duration_sec,
         uniqueProducts: a.topProducts.length,
         garmentsTakenToTrial: trialRoomRows.length > 0
-          ? db.prepare(`SELECT COUNT(*) AS c FROM trial_room_sessions WHERE department = ?`).get(a.department)?.c || 0
+          ? Number((await adb.get(`SELECT COUNT(*) AS c FROM trial_room_sessions WHERE department = ?`, [a.department]))?.c || 0)
           : a.tried_count,
         popularProducts: a.topProducts,
         popularColors: a.popularColors,
         popularSizes: a.popularSizes,
         ...(a.demographicBreakdowns ? { demographicBreakdowns: a.demographicBreakdowns } : {}),
-      }));
+      })));
 
     // Readers visible on 5-area floor (exclude Stockroom Z11-only ZXO-03 from floor pins, preserve hardware status)
     const readerWhere = ['r.deleted_at IS NULL', 'r.is_active = 1', '(r.store_id = ? OR rz_z.store_id = ?)'];
@@ -3485,27 +3778,31 @@ export function createAnalyticsService(db) {
     if (scopedFilters.dataSource === 'live') readerWhere.push("r.pipeline = 'physical'");
     else if (scopedFilters.dataSource === 'simulated') readerWhere.push("r.pipeline = 'synthetic'");
 
-    const readers = db.prepare(`
+    const readersRaw = await adb.all(`
       SELECT r.id, r.reader_code, r.name, r.model, r.status, r.pipeline, r.is_live_hardware,
              r.store_zone_id, r.last_heartbeat_at, r.last_event_at, r.total_events, r.config_json,
              pz.code AS primary_zone_code, pz.name AS primary_zone_name,
-             GROUP_CONCAT(DISTINCT rz_z.code) AS assigned_zone_codes,
-             GROUP_CONCAT(DISTINCT rz_z.name) AS assigned_zone_names,
+             ${groupConcatDistinct('rz_z.code')} AS assigned_zone_codes,
+             ${groupConcatDistinct('rz_z.name')} AS assigned_zone_names,
              (SELECT COUNT(*) FROM rfid_events ev WHERE ev.rfid_reader_id = r.id AND ev.status = 'processed') AS processed_reads,
              (SELECT COUNT(*) FROM rfid_events ev WHERE ev.rfid_reader_id = r.id AND (ev.status = 'duplicate' OR ev.raw_event_type = 'TAG_REPEATED')) AS repeated_reads,
-             (SELECT ROUND(AVG(ev.rssi), 1) FROM rfid_events ev WHERE ev.rfid_reader_id = r.id AND ev.rssi IS NOT NULL) AS avg_rssi
+             (SELECT ${round1('AVG(ev.rssi)')} FROM rfid_events ev WHERE ev.rfid_reader_id = r.id AND ev.rssi IS NOT NULL) AS avg_rssi
       FROM rfid_readers r
       LEFT JOIN store_zones pz ON pz.id = r.store_zone_id
       LEFT JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
       LEFT JOIN store_zones rz_z ON rz_z.id = COALESCE(rza.store_zone_id, r.store_zone_id)
       WHERE ${readerWhere.join(' AND ')}
-        AND r.reader_code NOT LIKE 'Mirror%'
+        AND r.reader_code NOT ${likeOp} 'Mirror%'
         AND r.reader_code != 'ZXO-03'
-      GROUP BY r.id
+      GROUP BY r.id, r.reader_code, r.name, r.model, r.status, r.pipeline, r.is_live_hardware,
+               r.store_zone_id, r.last_heartbeat_at, r.last_event_at, r.total_events, r.config_json,
+               pz.code, pz.name
       ORDER BY r.reader_code ASC
-    `).all(...readerParams).map((r) => {
+    `, readerParams);
+
+    const readers = await Promise.all(readersRaw.map(async (r) => {
       const mappedArea = mapRawZoneCodeToAreaCode(r.primary_zone_code) || 'WOMEN';
-      const recentReaderEvents = db.prepare(`
+      const recentReaderEvents = await adb.all(`
         SELECT ev.event_uid, ev.tag_epc, ev.event_timestamp, ev.rssi, ev.status, ev.is_simulated,
                z.code AS zone_code, z.name AS zone_name, p.name AS product_name, p.sku
         FROM rfid_events ev
@@ -3514,16 +3811,19 @@ export function createAnalyticsService(db) {
         WHERE ev.rfid_reader_id = ?
         ORDER BY ev.event_timestamp DESC, ev.id DESC
         LIMIT 8
-      `).all(r.id);
+      `, [r.id]);
       return {
         ...r,
+        processed_reads: Number(r.processed_reads || 0),
+        repeated_reads: Number(r.repeated_reads || 0),
+        avg_rssi: r.avg_rssi !== null ? Number(r.avg_rssi) : null,
         areaCode: mappedArea,
         coverageNote: 'Illustrative logical zone coverage (simulated) — not verified RF hardware propagation.',
         recentEvents: recentReaderEvents,
       };
-    });
+    }));
 
-    const garmentNodes = db.prepare(`
+    const garmentNodes = (await adb.all(`
       SELECT s.id AS session_id, s.session_code, s.product_id, s.duration_sec, s.detection_count,
              s.classification, s.outcome, s.pipeline, s.last_detected_at, s.is_simulated,
              p.sku, p.name, p.unit_price, p.selling_price_inr, p.mrp_inr, p.fabric,
@@ -3548,7 +3848,7 @@ export function createAnalyticsService(db) {
       WHERE ${curW.where}${hourClauseSess}
       ORDER BY s.last_detected_at DESC
       LIMIT 75
-    `).all(...curW.params, ...hourParams).map((g) => {
+    `, [...curW.params, ...hourParams])).map((g) => {
       const areaCode = mapRawZoneCodeToAreaCode(g.raw_zone_code, g.demographic);
       if (!areaCode) return null;
       return {
@@ -3558,16 +3858,16 @@ export function createAnalyticsService(db) {
       };
     }).filter(Boolean).slice(0, 50);
 
-    const availableReplayDates = db.prepare(`
+    const availableReplayDates = (await adb.all(`
       SELECT substr(event_timestamp, 1, 10) AS date, COUNT(*) AS events
       FROM rfid_events
       WHERE store_id = ? AND status = 'processed'
-      GROUP BY 1
-      ORDER BY 1 DESC
+      GROUP BY substr(event_timestamp, 1, 10)
+      ORDER BY date DESC
       LIMIT 35
-    `).all(activeStore.id);
+    `, [activeStore.id])).map((r) => ({ ...r, events: Number(r.events || 0) }));
 
-    const movementArcs = db.prepare(`
+    const movementArcs = (await adb.all(`
       SELECT pz.code AS from_raw_code, z.code AS to_raw_code, COUNT(*) AS transition_count
       FROM interaction_sessions s
       JOIN store_zones pz ON pz.id = s.previous_zone_id
@@ -3576,7 +3876,7 @@ export function createAnalyticsService(db) {
       GROUP BY pz.code, z.code
       ORDER BY transition_count DESC
       LIMIT 20
-    `).all(...curW.params).map((arc) => {
+    `, curW.params)).map((arc) => {
       const fromCode = mapRawZoneCodeToAreaCode(arc.from_raw_code);
       const toCode = mapRawZoneCodeToAreaCode(arc.to_raw_code);
       if (!fromCode || !toCode || fromCode === toCode) return null;
@@ -3585,11 +3885,11 @@ export function createAnalyticsService(db) {
         from_zone: areas.find((a) => a.code === fromCode)?.name || fromCode,
         to_code: toCode,
         to_zone: areas.find((a) => a.code === toCode)?.name || toCode,
-        transition_count: arc.transition_count,
+        transition_count: Number(arc.transition_count || 0),
       };
     }).filter(Boolean);
 
-    const recentEvents = db.prepare(`
+    const recentEvents = (await adb.all(`
       SELECT e.id, e.event_uid, e.event_timestamp, e.tag_epc, e.rssi, e.status, e.pipeline, e.is_simulated,
              z.code AS raw_zone_code, z.name AS zone_name,
              r.reader_code,
@@ -3601,30 +3901,30 @@ export function createAnalyticsService(db) {
       WHERE ${evW.where}
       ORDER BY e.event_timestamp DESC
       LIMIT 25
-    `).all(...evW.params).map((ev) => ({
+    `, evW.params)).map((ev) => ({
       ...ev,
       zone_code: mapRawZoneCodeToAreaCode(ev.raw_zone_code) || 'WOMEN',
     }));
 
-    const sigLossOpen = db.prepare(`
+    const sigLossOpen = Number((await adb.get(`
       SELECT COUNT(*) AS cnt
       FROM signal_loss_events
       WHERE store_id = ? AND status IN ('inferred', 'confirmed')
         ${scopedFilters.dataSource === 'live' ? "AND pipeline = 'physical'" : scopedFilters.dataSource === 'simulated' ? "AND pipeline = 'synthetic'" : ''}
-    `).get(activeStore.id).cnt;
+    `, [activeStore.id]))?.cnt || 0);
 
-    const taggedCount = db.prepare(`
+    const taggedCount = Number((await adb.get(`
       SELECT COUNT(DISTINCT p.id) AS cnt
       FROM products p
       WHERE p.store_id = ? AND p.deleted_at IS NULL AND p.is_active = 1
-    `).get(activeStore.id).cnt;
+    `, [activeStore.id]))?.cnt || 0);
 
-    const latestSimRun = db.prepare(`
+    const latestSimRun = (await adb.get(`
       SELECT id, run_code, status, scenario, events_processed, progress_pct, is_baseline
       FROM simulation_runs
       ORDER BY id DESC
       LIMIT 1
-    `).get() || null;
+    `)) || null;
 
     const summary = {
       taggedGarments: taggedCount,
@@ -3679,40 +3979,44 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function updateTrialRoomStatus(roomCode, { status, activeEpcs = null } = {}) {
+  async function updateTrialRoomStatus(roomCode, { status, activeEpcs = null } = {}) {
     const allowed = ['Available', 'Occupied', 'Cleaning / Reset', 'Offline'];
     if (!allowed.includes(status)) return null;
-    const room = db.prepare(`SELECT * FROM trial_rooms WHERE room_code = ?`).get(roomCode);
+    const room = await adb.get(`SELECT * FROM trial_rooms WHERE room_code = ?`, [roomCode]);
     if (!room) return null;
     const epcsJson = Array.isArray(activeEpcs) ? JSON.stringify(activeEpcs) : room.active_epcs_json;
-    db.prepare(`
+    const nowUtcExpr =
+      adb.dialect === 'postgres'
+        ? `to_char(timezone('UTC', NOW()), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+        : `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
+    await adb.run(`
       UPDATE trial_rooms
-      SET status = ?, active_epcs_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      SET status = ?, active_epcs_json = ?, updated_at = ${nowUtcExpr}
       WHERE id = ?
-    `).run(status, epcsJson, room.id);
-    return db.prepare(`SELECT * FROM trial_rooms WHERE id = ?`).get(room.id);
+    `, [status, epcsJson, room.id]);
+    return adb.get(`SELECT * FROM trial_rooms WHERE id = ?`, [room.id]);
   }
 
-  function recordTwinMirrorInteraction({ mirrorCode, action = 'SIZE_SELECTED', value = '' } = {}) {
-    const mirror = db.prepare(`SELECT id, reader_code, store_id, store_zone_id FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL LIMIT 1`).get(mirrorCode);
+  async function recordTwinMirrorInteraction({ mirrorCode, action = 'SIZE_SELECTED', value = '' } = {}) {
+    const mirror = await adb.get(`SELECT id, reader_code, store_id, store_zone_id FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL LIMIT 1`, [mirrorCode]);
     if (!mirror) return null;
-    const latestSess = db.prepare(`
+    const latestSess = await adb.get(`
       SELECT id, mirror_session_uid, rfid_tag_id, tag_epc, product_id, sku, trial_room_id, trial_room_session_id
       FROM mirror_sessions
       WHERE mirror_code = ?
       ORDER BY session_end DESC, id DESC LIMIT 1
-    `).get(mirrorCode);
+    `, [mirrorCode]);
     if (!latestSess) return { ok: false, message: 'No parent mirror session available.' };
 
     const evtUid = `ME-TWIN-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
     const nowIso = new Date().toISOString();
-    db.prepare(`
+    await adb.run(`
       INSERT INTO mirror_events (
         mirror_event_uid, mirror_session_id, mirror_session_uid, event_timestamp,
         mirror_reader_id, mirror_code, rfid_tag_id, tag_epc, product_id, sku,
         event_type, event_result, store_id, is_simulated, data_source, data_source_label
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'simulated', 'SIMULATED')
-    `).run(
+    `, [
       evtUid,
       latestSess.id,
       latestSess.mirror_session_uid,
@@ -3726,23 +4030,23 @@ export function createAnalyticsService(db) {
       String(action || 'SIZE_SELECTED'),
       String(value || ''),
       mirror.store_id
-    );
+    ]);
     return { ok: true, mirrorEventUid: evtUid, mirrorSessionUid: latestSess.mirror_session_uid, trialRoomSessionId: latestSess.trial_room_session_id };
   }
 
-  function getDigitalTwinJourneys(rawFilters = {}, authUser = null) {
+  async function getDigitalTwinJourneys(rawFilters = {}, authUser = null) {
     const baseFilters = applyUserStoreScope(rawFilters, authUser);
-    const activeStore = db.prepare(`SELECT id, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`).get();
+    const activeStore = await adb.get(`SELECT id, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`);
     if (!activeStore) return { date: null, availableDates: [], journeys: [] };
 
-    const availableDates = db.prepare(`
+    const availableDates = (await adb.all(`
       SELECT substr(event_timestamp, 1, 10) AS date, COUNT(*) AS events
       FROM rfid_events
       WHERE store_id = ? AND status = 'processed'
-      GROUP BY 1
-      ORDER BY 1 DESC
+      GROUP BY substr(event_timestamp, 1, 10)
+      ORDER BY date DESC
       LIMIT 35
-    `).all(activeStore.id);
+    `, [activeStore.id])).map((r) => ({ ...r, events: Number(r.events || 0) }));
 
     const targetDate = String(rawFilters.date || '').trim() || availableDates[0]?.date || new Date().toISOString().slice(0, 10);
     const deptFilterRaw = String(baseFilters.department || '').trim().toLowerCase();
@@ -3757,7 +4061,7 @@ export function createAnalyticsService(db) {
     const dayEnd = `${targetDate}T23:59:59.999Z`;
 
     // Fetch chronological RFID events on targetDate grouped by EPC to reconstruct actual recorded journeys
-    const dayEvents = db.prepare(`
+    const dayEvents = await adb.all(`
       SELECT e.id, e.tag_epc, e.event_timestamp, e.reader_code, e.rssi, e.event_type,
              e.is_simulated, e.data_source_label,
              z.code AS zone_code, z.name AS zone_name,
@@ -3776,24 +4080,24 @@ export function createAnalyticsService(db) {
         AND p.deleted_at IS NULL
         ${deptSqlFilter}
       ORDER BY e.tag_epc ASC, e.event_timestamp ASC, e.id ASC
-    `).all(activeStore.id, dayStart, dayEnd, ...deptSqlParams);
+    `, [activeStore.id, dayStart, dayEnd, ...deptSqlParams]);
 
-    const mirrorDaySessions = db.prepare(`
+    const mirrorDaySessions = await adb.all(`
       SELECT ms.tag_epc, ms.mirror_code, ms.session_start, ms.duration_sec, ms.primary_interaction, ms.mirror_outcome
       FROM mirror_sessions ms
       WHERE ms.store_id = ? AND ms.session_start >= ? AND ms.session_start <= ?
-    `).all(activeStore.id, dayStart, dayEnd);
+    `, [activeStore.id, dayStart, dayEnd]);
     const mirrorByEpc = new Map();
     for (const ms of mirrorDaySessions) {
       if (!mirrorByEpc.has(ms.tag_epc)) mirrorByEpc.set(ms.tag_epc, []);
       mirrorByEpc.get(ms.tag_epc).push(ms);
     }
 
-    const posDayRows = db.prepare(`
+    const posDayRows = await adb.all(`
       SELECT pt.product_id, pt.purchased_at, pt.amount, pt.transaction_ref, pt.is_simulated
       FROM pos_transactions pt
       WHERE pt.store_id = ? AND pt.purchased_at >= ? AND pt.purchased_at <= ? AND pt.product_id IS NOT NULL
-    `).all(activeStore.id, dayStart, dayEnd);
+    `, [activeStore.id, dayStart, dayEnd]);
     const posByProd = new Map();
     for (const pr of posDayRows) {
       if (!posByProd.has(pr.product_id)) posByProd.set(pr.product_id, pr);
@@ -3873,20 +4177,20 @@ export function createAnalyticsService(db) {
     };
   }
 
-  function getDigitalTwinGarmentDetail(idOrEpc, _authUser = null) {
+  async function getDigitalTwinGarmentDetail(idOrEpc, _authUser = null) {
     const raw = String(idOrEpc || '').trim();
     if (!raw) return null;
 
-    const tagRow = db.prepare(`
+    const tagRow = await adb.get(`
       SELECT t.id AS tag_id, t.epc, t.product_id, t.variant_id
       FROM rfid_tags t
       WHERE t.epc = ? OR CAST(t.product_id AS TEXT) = ?
       ORDER BY t.id ASC LIMIT 1
-    `).get(raw, raw);
+    `, [raw, raw]);
 
     const productId = tagRow?.product_id || (Number.isInteger(Number(raw)) ? Number(raw) : null);
     const product = productId
-      ? db.prepare(`
+      ? await adb.get(`
           SELECT p.id, p.sku, p.name, p.unit_price, p.selling_price_inr, p.mrp_inr,
                  COALESCE(p.fabric, p.material) AS fabric, p.pattern, p.stock_status, p.image_url,
                  COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
@@ -3896,8 +4200,8 @@ export function createAnalyticsService(db) {
           FROM products p
           LEFT JOIN product_categories c ON c.id = p.category_id
           WHERE p.id = ? AND p.deleted_at IS NULL
-        `).get(productId)
-      : db.prepare(`
+        `, [productId])
+      : await adb.get(`
           SELECT p.id, p.sku, p.name, p.unit_price, p.selling_price_inr, p.mrp_inr,
                  COALESCE(p.fabric, p.material) AS fabric, p.pattern, p.stock_status, p.image_url,
                  COALESCE(NULLIF(p.department, ''), c.department, 'women') AS department,
@@ -3907,14 +4211,14 @@ export function createAnalyticsService(db) {
           FROM products p
           LEFT JOIN product_categories c ON c.id = p.category_id
           WHERE p.sku = ? AND p.deleted_at IS NULL
-        `).get(raw);
+        `, [raw]);
 
     if (!product) return null;
 
-    const epcs = db.prepare(`SELECT epc FROM rfid_tags WHERE product_id = ? AND status != 'retired' ORDER BY id ASC`).all(product.id).map((r) => r.epc);
+    const epcs = (await adb.all(`SELECT epc FROM rfid_tags WHERE product_id = ? AND status != 'retired' ORDER BY id ASC`, [product.id])).map((r) => r.epc);
     const activeEpc = tagRow?.epc || epcs[0] || null;
 
-    const chronologicalEvents = db.prepare(`
+    const chronologicalEvents = await adb.all(`
       SELECT e.id, e.event_uid, e.tag_epc, e.event_timestamp, e.reader_code, e.rssi, e.event_type, e.status,
              e.is_simulated, z.code AS zone_code, z.name AS zone_name
       FROM rfid_events e
@@ -3922,7 +4226,7 @@ export function createAnalyticsService(db) {
       WHERE (e.product_id = ? ${tagRow?.tag_id ? 'OR e.rfid_tag_id = ?' : ''}) AND e.status = 'processed'
       ORDER BY e.event_timestamp ASC, e.id ASC
       LIMIT 60
-    `).all(product.id, ...(tagRow?.tag_id ? [tagRow.tag_id] : []));
+    `, tagRow?.tag_id ? [product.id, tagRow.tag_id] : [product.id]);
 
     const AREA_NAMES = { MEN: "Men's Wear", WOMEN: "Women's Wear", KIDS: "Kids' Wear", TRIAL: 'Trial Room', BILLING: 'Billing / Checkout' };
     const movementTrail = [];
@@ -3945,22 +4249,22 @@ export function createAnalyticsService(db) {
 
     const latestEvent = chronologicalEvents[chronologicalEvents.length - 1] || null;
 
-    const mirrorSessions = db.prepare(`
+    const mirrorSessions = await adb.all(`
       SELECT mirror_session_uid, mirror_code, session_start, session_end, duration_sec,
              primary_interaction, mirror_outcome, data_source_label
       FROM mirror_sessions
       WHERE product_id = ?
       ORDER BY session_end DESC
       LIMIT 8
-    `).all(product.id);
+    `, [product.id]);
 
-    const posTransactions = db.prepare(`
+    const posTransactions = await adb.all(`
       SELECT transaction_ref, quantity, amount, purchased_at, is_simulated, payment_method
       FROM pos_transactions
       WHERE product_id = ?
       ORDER BY purchased_at DESC
       LIMIT 8
-    `).all(product.id);
+    `, [product.id]);
 
     return {
       product: {

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { withTransaction } from '../db/connection.js';
+import { ensureAsyncDb } from '../db/connection.js';
 import { recordAudit } from './auditService.js';
 
 const POS_SETTING_DEFAULTS = [
@@ -23,39 +23,54 @@ function maskSecret(val) {
 }
 
 export function createPosIntegrationService(db) {
-  function ensurePosSettings() {
-    const stmt = db.prepare(`
-      INSERT OR IGNORE INTO system_settings (setting_key, setting_value, value_type, category, description, is_sensitive)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    withTransaction(db, () => {
-      for (const row of POS_SETTING_DEFAULTS) {
-        stmt.run(...row);
-      }
-    });
+  const adb = ensureAsyncDb(db);
+  const nowUtcExpr =
+    adb.dialect === 'postgres'
+      ? `to_char(timezone('UTC', NOW()), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+      : `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
+
+  let settingsPromise = null;
+  async function ensurePosSettings() {
+    if (!settingsPromise) {
+      settingsPromise = (async () => {
+        const sql = `
+          INSERT INTO system_settings (setting_key, setting_value, value_type, category, description, is_sensitive)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT DO NOTHING
+        `;
+        await adb.transaction(async (tx) => {
+          for (const row of POS_SETTING_DEFAULTS) {
+            await tx.run(sql, row);
+          }
+        });
+      })().catch((err) => {
+        settingsPromise = null;
+        throw err;
+      });
+    }
+    return settingsPromise;
   }
 
-  ensurePosSettings();
-
-  function getSettingMap() {
-    const rows = db.prepare(`SELECT setting_key, setting_value FROM system_settings WHERE category = 'pos'`).all();
+  async function getSettingMap() {
+    await ensurePosSettings();
+    const rows = await adb.all(`SELECT setting_key, setting_value FROM system_settings WHERE category = 'pos'`);
     return Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value ?? '']));
   }
 
-  function upsertSetting(key, value, userId = null) {
-    db.prepare(`
+  async function upsertSetting(txOrDb, key, value, userId = null) {
+    await txOrDb.run(`
       UPDATE system_settings
-      SET setting_value = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      SET setting_value = ?, updated_by = ?, updated_at = ${nowUtcExpr}
       WHERE setting_key = ?
-    `).run(String(value ?? ''), userId, key);
+    `, [String(value ?? ''), userId, key]);
   }
 
-  function getStatus() {
-    const map = getSettingMap();
+  async function getStatus() {
+    const map = await getSettingMap();
     const provider = map.pos_provider || 'none';
     const isConfigured = provider !== 'none' && (Boolean(map.pos_api_endpoint) || Boolean(map.pos_webhook_secret) || Boolean(map.pos_api_key));
 
-    const counts = db.prepare(`
+    const countsRaw = await adb.get(`
       SELECT
         SUM(CASE WHEN is_simulated = 0 AND quantity > 0 THEN 1 ELSE 0 END) AS verified_sales_count,
         SUM(CASE WHEN is_simulated = 0 AND quantity < 0 THEN 1 ELSE 0 END) AS verified_returns_count,
@@ -63,15 +78,22 @@ export function createPosIntegrationService(db) {
         SUM(CASE WHEN is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_pos_count,
         MAX(CASE WHEN is_simulated = 0 THEN purchased_at ELSE NULL END) AS latest_verified_at
       FROM pos_transactions
-    `).get();
+    `);
+    const counts = {
+      verified_sales_count: Number(countsRaw?.verified_sales_count || 0),
+      verified_returns_count: Number(countsRaw?.verified_returns_count || 0),
+      unmatched_count: Number(countsRaw?.unmatched_count || 0),
+      simulated_pos_count: Number(countsRaw?.simulated_pos_count || 0),
+      latest_verified_at: countsRaw?.latest_verified_at || null,
+    };
 
-    const unmatchedTransactions = db.prepare(`
+    const unmatchedTransactions = await adb.all(`
       SELECT id, transaction_ref, store_id, product_id, rfid_tag_id, quantity, amount, purchased_at
       FROM pos_transactions
       WHERE is_simulated = 0 AND (product_id IS NULL OR rfid_tag_id IS NULL)
       ORDER BY purchased_at DESC
       LIMIT 20
-    `).all();
+    `);
 
     return {
       configured: isConfigured,
@@ -89,40 +111,42 @@ export function createPosIntegrationService(db) {
       freshness: {
         lastSyncAt: map.pos_last_sync_at || null,
         lastWebhookAt: map.pos_last_webhook_at || null,
-        latestVerifiedTransactionAt: counts?.latest_verified_at || null,
+        latestVerifiedTransactionAt: counts.latest_verified_at,
       },
       metrics: {
-        verifiedSalesCount: counts?.verified_sales_count || 0,
-        verifiedReturnsCount: counts?.verified_returns_count || 0,
-        unmatchedTransactionsCount: counts?.unmatched_count || 0,
-        simulatedPosCount: counts?.simulated_pos_count || 0,
+        verifiedSalesCount: counts.verified_sales_count,
+        verifiedReturnsCount: counts.verified_returns_count,
+        unmatchedTransactionsCount: counts.unmatched_count,
+        simulatedPosCount: counts.simulated_pos_count,
       },
       unmatchedTransactions,
     };
   }
 
-  function updateConfig(payload = {}, actor = {}) {
+  async function updateConfig(payload = {}, actor = {}) {
+    await ensurePosSettings();
     const allowedProviders = ['none', 'shopify_pos', 'square_pos', 'lightspeed', 'clover', 'custom_webhook'];
     const provider = allowedProviders.includes(payload.provider) ? payload.provider : 'none';
+    const currentMap = await getSettingMap();
 
-    withTransaction(db, () => {
-      upsertSetting('pos_provider', provider, actor.id);
-      if (payload.apiEndpoint !== undefined) upsertSetting('pos_api_endpoint', String(payload.apiEndpoint).trim(), actor.id);
-      if (payload.storeExternalId !== undefined) upsertSetting('pos_store_external_id', String(payload.storeExternalId).trim(), actor.id);
+    await adb.transaction(async (tx) => {
+      await upsertSetting(tx, 'pos_provider', provider, actor.id);
+      if (payload.apiEndpoint !== undefined) await upsertSetting(tx, 'pos_api_endpoint', String(payload.apiEndpoint).trim(), actor.id);
+      if (payload.storeExternalId !== undefined) await upsertSetting(tx, 'pos_store_external_id', String(payload.storeExternalId).trim(), actor.id);
       if (payload.apiKey && !String(payload.apiKey).startsWith('••')) {
-        upsertSetting('pos_api_key', String(payload.apiKey).trim(), actor.id);
+        await upsertSetting(tx, 'pos_api_key', String(payload.apiKey).trim(), actor.id);
       }
       if (payload.webhookSecret && !String(payload.webhookSecret).startsWith('••')) {
-        upsertSetting('pos_webhook_secret', String(payload.webhookSecret).trim(), actor.id);
-      } else if (provider !== 'none' && !getSettingMap().pos_webhook_secret) {
-        upsertSetting('pos_webhook_secret', `whsec_${crypto.randomBytes(16).toString('hex')}`, actor.id);
+        await upsertSetting(tx, 'pos_webhook_secret', String(payload.webhookSecret).trim(), actor.id);
+      } else if (provider !== 'none' && !currentMap.pos_webhook_secret) {
+        await upsertSetting(tx, 'pos_webhook_secret', `whsec_${crypto.randomBytes(16).toString('hex')}`, actor.id);
       }
-      if (payload.syncReturns !== undefined) upsertSetting('pos_sync_returns', payload.syncReturns ? 'true' : 'false', actor.id);
-      if (payload.autoSyncEnabled !== undefined) upsertSetting('pos_auto_sync_enabled', payload.autoSyncEnabled ? 'true' : 'false', actor.id);
-      upsertSetting('pos_health_status', provider === 'none' ? 'not_configured' : 'connected', actor.id);
+      if (payload.syncReturns !== undefined) await upsertSetting(tx, 'pos_sync_returns', payload.syncReturns ? 'true' : 'false', actor.id);
+      if (payload.autoSyncEnabled !== undefined) await upsertSetting(tx, 'pos_auto_sync_enabled', payload.autoSyncEnabled ? 'true' : 'false', actor.id);
+      await upsertSetting(tx, 'pos_health_status', provider === 'none' ? 'not_configured' : 'connected', actor.id);
     });
 
-    recordAudit(db, {
+    await recordAudit(db, {
       actorUserId: actor.id,
       actorEmail: actor.email,
       action: 'pos.config_updated',
@@ -134,35 +158,36 @@ export function createPosIntegrationService(db) {
     return getStatus();
   }
 
-  function ingestWebhookTransactions(transactions = [], actor = {}) {
+  async function ingestWebhookTransactions(transactions = [], actor = {}) {
+    await ensurePosSettings();
     const items = Array.isArray(transactions) ? transactions : [transactions];
     const nowIso = new Date().toISOString();
-    const store = db.prepare(`SELECT id FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`).get();
+    const store = await adb.get(`SELECT id FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`);
     const storeId = store?.id || 1;
 
     let inserted = 0;
     let duplicates = 0;
     let unmatched = 0;
 
-    const findByRef = db.prepare(`SELECT id FROM pos_transactions WHERE transaction_ref = ?`);
-    const findTagByEpc = db.prepare(`SELECT id, product_id FROM rfid_tags WHERE epc = ?`);
-    const findProdBySku = db.prepare(`SELECT id FROM products WHERE sku = ? AND deleted_at IS NULL`);
-    const insertTx = db.prepare(`
+    const findByRefSql = `SELECT id FROM pos_transactions WHERE transaction_ref = ?`;
+    const findTagByEpcSql = `SELECT id, product_id FROM rfid_tags WHERE epc = ?`;
+    const findProdBySkuSql = `SELECT id FROM products WHERE sku = ? AND deleted_at IS NULL`;
+    const insertTxSql = `
       INSERT INTO pos_transactions (
         transaction_ref, store_id, product_id, rfid_tag_id, quantity, amount,
         purchased_at, is_simulated, pipeline, is_baseline
       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pos_verified', 0)
-    `);
+    `;
 
-    withTransaction(db, () => {
+    await adb.transaction(async (tx) => {
       for (const item of items) {
         if (!item || !item.transactionRef) continue;
-        if (findByRef.get(String(item.transactionRef))) {
+        if (await tx.get(findByRefSql, [String(item.transactionRef)])) {
           duplicates += 1;
           continue;
         }
-        const tag = item.epc ? findTagByEpc.get(String(item.epc).trim()) : null;
-        const prod = item.sku ? findProdBySku.get(String(item.sku).trim()) : null;
+        const tag = item.epc ? await tx.get(findTagByEpcSql, [String(item.epc).trim()]) : null;
+        const prod = item.sku ? await tx.get(findProdBySkuSql, [String(item.sku).trim()]) : null;
         const productId = tag?.product_id || prod?.id || null;
         const rfidTagId = tag?.id || null;
         if (!productId || !rfidTagId) unmatched += 1;
@@ -172,7 +197,7 @@ export function createPosIntegrationService(db) {
         const amount = Number(item.amount ?? 0);
         const purchasedAt = item.purchasedAt || nowIso;
 
-        insertTx.run(
+        await tx.run(insertTxSql, [
           String(item.transactionRef).trim(),
           storeId,
           productId,
@@ -180,29 +205,29 @@ export function createPosIntegrationService(db) {
           signedQty,
           amount,
           purchasedAt
-        );
+        ]);
         inserted += 1;
       }
-      upsertSetting('pos_last_webhook_at', nowIso, actor.id || null);
-      upsertSetting('pos_health_status', 'connected', actor.id || null);
+      await upsertSetting(tx, 'pos_last_webhook_at', nowIso, actor.id || null);
+      await upsertSetting(tx, 'pos_health_status', 'connected', actor.id || null);
     });
 
     return { ok: true, inserted, duplicates, unmatched, receivedAt: nowIso };
   }
 
-  function runSync(actor = {}) {
+  async function runSync(actor = {}) {
     const nowIso = new Date().toISOString();
-    const status = getStatus();
+    const status = await getStatus();
     if (!status.configured) {
       return { ok: false, message: 'POS provider is not configured yet. Select a provider and save credentials first.', status };
     }
 
-    withTransaction(db, () => {
-      upsertSetting('pos_last_sync_at', nowIso, actor.id);
-      upsertSetting('pos_health_status', 'connected', actor.id);
+    await adb.transaction(async (tx) => {
+      await upsertSetting(tx, 'pos_last_sync_at', nowIso, actor.id);
+      await upsertSetting(tx, 'pos_health_status', 'connected', actor.id);
     });
 
-    recordAudit(db, {
+    await recordAudit(db, {
       actorUserId: actor.id,
       actorEmail: actor.email,
       action: 'pos.sync_executed',
@@ -215,13 +240,13 @@ export function createPosIntegrationService(db) {
       ok: true,
       syncedAt: nowIso,
       message: `Synchronized with ${status.provider}. Verified sales: ${status.metrics.verifiedSalesCount}, unmatched: ${status.metrics.unmatchedTransactionsCount}.`,
-      status: getStatus(),
+      status: await getStatus(),
     };
   }
 
-  function mapTransaction(txId, { epc, sku }, actor = {}) {
-    const tag = epc ? db.prepare(`SELECT id, product_id FROM rfid_tags WHERE epc = ?`).get(String(epc).trim()) : null;
-    const prod = sku ? db.prepare(`SELECT id FROM products WHERE sku = ? AND deleted_at IS NULL`).get(String(sku).trim()) : null;
+  async function mapTransaction(txId, { epc, sku }, actor = {}) {
+    const tag = epc ? await adb.get(`SELECT id, product_id FROM rfid_tags WHERE epc = ?`, [String(epc).trim()]) : null;
+    const prod = sku ? await adb.get(`SELECT id FROM products WHERE sku = ? AND deleted_at IS NULL`, [String(sku).trim()]) : null;
     const productId = tag?.product_id || prod?.id || null;
     const rfidTagId = tag?.id || null;
 
@@ -229,18 +254,18 @@ export function createPosIntegrationService(db) {
       return { ok: false, message: 'No matching EPC or SKU found in catalog.' };
     }
 
-    const res = db.prepare(`
+    const res = await adb.run(`
       UPDATE pos_transactions
       SET product_id = COALESCE(?, product_id),
           rfid_tag_id = COALESCE(?, rfid_tag_id)
       WHERE id = ? AND is_simulated = 0
-    `).run(productId, rfidTagId, Number(txId));
+    `, [productId, rfidTagId, Number(txId)]);
 
     if (res.changes === 0) {
       return { ok: false, message: 'Verified POS transaction not found.' };
     }
 
-    recordAudit(db, {
+    await recordAudit(db, {
       actorUserId: actor.id,
       actorEmail: actor.email,
       action: 'pos.transaction_mapped',
@@ -249,11 +274,11 @@ export function createPosIntegrationService(db) {
       metadata: { txId, productId, rfidTagId },
     });
 
-    return { ok: true, status: getStatus() };
+    return { ok: true, status: await getStatus() };
   }
 
-  function verifyWebhookSecret(providedSecret) {
-    const expected = getSettingMap().pos_webhook_secret;
+  async function verifyWebhookSecret(providedSecret) {
+    const expected = (await getSettingMap()).pos_webhook_secret;
     if (!expected || !providedSecret) return false;
     return String(providedSecret) === String(expected);
   }

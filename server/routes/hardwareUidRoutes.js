@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
+import { ensureAsyncDb } from '../db/connection.js';
 
 function isValidApiKey(provided, expected) {
   if (!provided || !expected) return false;
@@ -23,6 +24,7 @@ const uidScanSchema = z.object({
 });
 
 export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUidService }) {
+  const adb = ensureAsyncDb(db);
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
 
@@ -31,9 +33,9 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
     try {
       const data = scanIntentSchema.parse(req.body);
       const requiredPerm = data.mode === 'register' ? 'products.manage' : 'products.view';
-      return requirePermission(requiredPerm)(req, res, () => {
+      return requirePermission(requiredPerm)(req, res, async () => {
         try {
-          const intent = hardwareUidService.startScanIntent({
+          const intent = await hardwareUidService.startScanIntent({
             sessionId: req.auth.session.id,
             userId: req.auth.user.id,
             mode: data.mode,
@@ -66,33 +68,41 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
   });
 
   // Browser: list assigned RC522 UIDs
-  router.get('/uids', authenticate, requirePermission('products.view'), (req, res) => {
-    const items = db.prepare(`
-      SELECT h.*, p.name AS product_name, p.sku AS product_sku
-      FROM hardware_rfid_uids h
-      JOIN products p ON p.id = h.product_id
-      WHERE h.status = 'assigned' AND p.deleted_at IS NULL
-      ORDER BY h.assigned_at DESC
-    `).all();
-    return res.json({ items });
+  router.get('/uids', authenticate, requirePermission('products.view'), async (req, res, next) => {
+    try {
+      const items = await adb.all(`
+        SELECT h.*, p.name AS product_name, p.sku AS product_sku
+        FROM hardware_rfid_uids h
+        JOIN products p ON p.id = h.product_id
+        WHERE h.status = 'assigned' AND p.deleted_at IS NULL
+        ORDER BY h.assigned_at DESC
+      `);
+      return res.json({ items });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   // Browser: unassign RC522 UID from product
-  router.delete('/uids/product/:productId', authenticate, verifyCsrf, requirePermission('products.manage'), (req, res) => {
-    const retiredCount = hardwareUidService.unassignProductUid({
-      productId: req.params.productId,
-      actorUserId: req.auth.user.id,
-    });
-    return res.json({ ok: true, retiredCount });
+  router.delete('/uids/product/:productId', authenticate, verifyCsrf, requirePermission('products.manage'), async (req, res, next) => {
+    try {
+      const retiredCount = await hardwareUidService.unassignProductUid({
+        productId: req.params.productId,
+        actorUserId: req.auth.user.id,
+      });
+      return res.json({ ok: true, retiredCount });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   // ESP32 Hardware: submit scanned RC522 UID (authenticated via X-RFID-API-Key or logged-in rfid.ingest)
   router.post('/uid-scan', (req, res, next) => {
     const apiKey = req.get('x-rfid-api-key');
-    const handleScan = () => {
+    const handleScan = async () => {
       try {
         const parsed = uidScanSchema.parse(req.body);
-        const result = hardwareUidService.processHardwareUidScan(parsed);
+        const result = await hardwareUidService.processHardwareUidScan(parsed);
         const httpStatus = result.ok ? 200 : result.status === 'conflict' ? 409 : result.status === 'not_found' ? 404 : 400;
         return res.status(httpStatus).json(result);
       } catch (err) {

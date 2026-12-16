@@ -8,34 +8,30 @@
  * - Does NOT fabricate Skanixa APIs, MQTT topics, or live hardware connections.
  */
 
+import { ensureAsyncDb } from '../db/connection.js';
+
 export function createPhysicalAdapterService(db, { rfidService = null } = {}) {
-  function getStatus() {
-    const setting = db
-      .prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'physical_adapter_status'`)
-      .get();
-    const physicalReaders = db
-      .prepare(`
-        SELECT id, reader_code, name, model, store_id, store_zone_id, status, last_heartbeat_at, last_event_at, total_events
-        FROM rfid_readers
-        WHERE deleted_at IS NULL AND pipeline = 'physical'
-        ORDER BY id ASC
-      `)
-      .all();
+  const adb = ensureAsyncDb(db);
 
-    const physicalStats = db
-      .prepare(`
-        SELECT
-          COUNT(*) AS total_events,
-          SUM(CASE WHEN status = 'processed' THEN 1 ELSE 0 END) AS processed_events,
-          MAX(event_timestamp) AS last_event_at
-        FROM rfid_events
-        WHERE pipeline = 'physical'
-      `)
-      .get();
+  async function getStatus() {
+    const setting = await adb.get(`SELECT setting_value FROM system_settings WHERE setting_key = 'physical_adapter_status'`);
+    const physicalReaders = await adb.all(`
+      SELECT id, reader_code, name, model, store_id, store_zone_id, status, last_heartbeat_at, last_event_at, total_events
+      FROM rfid_readers
+      WHERE deleted_at IS NULL AND pipeline = 'physical'
+      ORDER BY id ASC
+    `);
 
-    const physicalSessions = db
-      .prepare(`SELECT COUNT(*) AS cnt FROM interaction_sessions WHERE pipeline = 'physical'`)
-      .get().cnt;
+    const physicalStats = await adb.get(`
+      SELECT
+        COUNT(*) AS total_events,
+        SUM(CASE WHEN status = 'processed' THEN 1 ELSE 0 END) AS processed_events,
+        MAX(event_timestamp) AS last_event_at
+      FROM rfid_events
+      WHERE pipeline = 'physical'
+    `);
+
+    const physicalSessionsRow = await adb.get(`SELECT COUNT(*) AS cnt FROM interaction_sessions WHERE pipeline = 'physical'`);
 
     return {
       adapterName: 'Skanixa ZX-OH Physical Adapter',
@@ -47,15 +43,15 @@ export function createPhysicalAdapterService(db, { rfidService = null } = {}) {
       authRequirement: 'Requires X-RFID-API-Key header or authenticated Operator/Administrator/Owner session with CSRF token.',
       readers: physicalReaders,
       stats: {
-        totalEvents: physicalStats?.total_events || 0,
-        processedEvents: physicalStats?.processed_events || 0,
+        totalEvents: Number(physicalStats?.total_events || 0),
+        processedEvents: Number(physicalStats?.processed_events || 0),
         lastEventAt: physicalStats?.last_event_at || null,
-        totalSessions: physicalSessions || 0,
+        totalSessions: Number(physicalSessionsRow?.cnt || 0),
       },
     };
   }
 
-  function validatePhysicalPayload(payload) {
+  async function validatePhysicalPayload(payload) {
     if (!payload || typeof payload !== 'object') {
       return { valid: false, reason: 'Payload must be a JSON object.' };
     }
@@ -72,9 +68,9 @@ export function createPhysicalAdapterService(db, { rfidService = null } = {}) {
     }
 
     // Verify reader is registered as a physical reader (not a virtual simulator reader)
-    const reader = db
-      .prepare(`SELECT id, pipeline, is_live_hardware FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL`)
-      .get(readerCode);
+    const reader = await adb.get(`SELECT id, pipeline, is_live_hardware FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL`, [
+      readerCode,
+    ]);
     if (reader && (reader.pipeline === 'synthetic' || reader.is_live_hardware === 0)) {
       return {
         valid: false,
@@ -98,8 +94,8 @@ export function createPhysicalAdapterService(db, { rfidService = null } = {}) {
     };
   }
 
-  function ingestPhysicalEvent(payload) {
-    const check = validatePhysicalPayload(payload);
+  async function ingestPhysicalEvent(payload) {
+    const check = await validatePhysicalPayload(payload);
     if (!check.valid) {
       return { ok: false, status: 'rejected', reason: check.reason };
     }

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { withTransaction } from '../db/connection.js';
+import { ensureAsyncDb, withTransaction } from '../db/connection.js';
 import { getSessionizationRules, processEventIntoSession } from './sessionizationService.js';
 
 export const LOGICAL_ZONES_SPEC = [
@@ -111,8 +111,143 @@ export function createSeededPrng(seed = 20261127) {
 }
 
 export function createSimulationService(db, { rfidService, wsService = null, logger = null } = {}) {
+  const adb = ensureAsyncDb(db);
+  const nowUtcExpr =
+    adb.dialect === 'postgres'
+      ? `to_char(timezone('UTC', NOW()), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+      : `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
   let timer = null;
   let activeRunId = null;
+
+  async function ensureLogicalZonesAndVirtualReadersAsync() {
+    const stores = await adb.all('SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC');
+    if (stores.length === 0) return { stores: [], zonesByStore: {}, virtualReaders: [] };
+
+    const primaryStore = stores[0];
+    const singleStoreList = [primaryStore];
+
+    const insertZoneSql = `
+      INSERT INTO store_zones (
+        store_id, code, name, zone_type, department, floor_level, layout_x, layout_y, layout_w, layout_h, is_illustrative_layout, description
+      ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 1, ?)
+      ON CONFLICT DO NOTHING
+    `;
+    const updateZoneSql = `
+      UPDATE store_zones
+      SET name = ?, zone_type = ?, department = ?, is_illustrative_layout = 1, description = ?, is_active = 1, deleted_at = NULL
+      WHERE store_id = ? AND code = ?
+    `;
+
+    for (const z of LOGICAL_ZONES_SPEC) {
+      const dept = ['men', 'women', 'boys', 'girls', 'baby'].includes(z.departmentFocus) ? z.departmentFocus : '';
+      await adb.run(insertZoneSql, [primaryStore.id, z.code, z.name, z.zoneType, dept, z.x, z.y, z.w, z.h, z.desc]);
+      await adb.run(updateZoneSql, [z.name, z.zoneType, dept, z.desc, primaryStore.id, z.code]);
+    }
+
+    const zonesByStore = {};
+    const zRows = await adb.all(`
+      SELECT * FROM store_zones
+      WHERE store_id = ? AND code IN ('Z01','Z02','Z03','Z04','Z05','Z06','Z07','Z08','Z09','Z10','Z11') AND deleted_at IS NULL
+      ORDER BY code ASC
+    `, [primaryStore.id]);
+    zonesByStore[primaryStore.id] = Object.fromEntries(zRows.map((z) => [z.code, z]));
+
+    await adb.run(`
+      UPDATE rfid_readers
+      SET is_active = 0, deleted_at = COALESCE(deleted_at, ${nowUtcExpr})
+      WHERE pipeline = 'synthetic'
+        AND reader_code NOT IN ('VR-01', 'VR-02', 'VR-03', 'VR-04', 'ZXO-01', 'ZXO-02', 'ZXO-03', 'Mirror-01', 'Mirror-02', 'Mirror-03')
+        AND deleted_at IS NULL
+    `);
+
+    const pZones = zonesByStore[primaryStore.id];
+    const nowIso = new Date().toISOString();
+    const fitZ04Id = pZones?.Z04?.id || null;
+    try {
+      for (const [rc, rn, mc] of [
+        ['TR-01', 'Trial Room 01', 'Mirror-01'],
+        ['TR-02', 'Trial Room 02', 'Mirror-02'],
+        ['TR-03', 'Trial Room 03', 'Mirror-03'],
+      ]) {
+        await adb.run(`
+          INSERT INTO trial_rooms (room_code, name, mirror_code, store_id, store_zone_id, status)
+          VALUES (?, ?, ?, ?, ?, 'Available')
+          ON CONFLICT DO NOTHING
+        `, [rc, rn, mc, primaryStore.id, fitZ04Id]);
+        await adb.run(`
+          INSERT INTO rfid_readers (
+            reader_code, name, model, store_id, store_zone_id, integration_mode,
+            pipeline, is_live_hardware, status, last_heartbeat_at, is_active, config_json
+          ) VALUES (?, ?, 'RFID Smart Mirror (SIMULATED)', ?, ?, 'simulator', 'synthetic', 0, 'simulated', ?, 1, ?)
+          ON CONFLICT DO NOTHING
+        `, [
+          mc,
+          `RFID Smart Mirror (SIMULATED) — ${rn} (${mc})`,
+          primaryStore.id,
+          fitZ04Id,
+          nowIso,
+          JSON.stringify({ assignedZoneLabel: `${rn} (${rc})`, parentTrialRoomCode: rc, parentTrialRoomName: rn, isSimulated: true }),
+        ]);
+      }
+    } catch {
+      // Ignore if trial_rooms table is not yet migrated in legacy invocations
+    }
+
+    for (const vr of VIRTUAL_READERS_SPEC) {
+      const primaryZId = pZones[vr.primaryZoneCode]?.id ?? null;
+      await adb.run(`
+        INSERT INTO rfid_readers (
+          reader_code, name, model, store_id, store_zone_id, ip_address,
+          integration_mode, pipeline, is_live_hardware, status, last_heartbeat_at, is_active, config_json
+        ) VALUES (?, ?, 'Virtual-RFID-Sim', ?, ?, ?, 'simulator', 'synthetic', 0, 'simulated', ?, 1, ?)
+        ON CONFLICT DO NOTHING
+      `, [
+        vr.code,
+        vr.name,
+        primaryStore.id,
+        primaryZId,
+        vr.ip,
+        nowIso,
+        JSON.stringify({ virtual: true, logicalZones: vr.assignedZoneCodes }),
+      ]);
+      const rdrRow = await adb.get('SELECT id FROM rfid_readers WHERE reader_code = ?', [vr.code]);
+      if (rdrRow) {
+        await adb.run(`
+          UPDATE rfid_readers
+          SET is_active = 1, deleted_at = NULL, pipeline = 'synthetic', integration_mode = 'simulator', is_live_hardware = 0,
+              status = CASE WHEN status IN ('online', 'unknown') THEN 'simulated' ELSE status END,
+              store_id = COALESCE(store_id, ?),
+              store_zone_id = COALESCE(store_zone_id, ?)
+          WHERE id = ?
+        `, [primaryStore.id, primaryZId, rdrRow.id]);
+
+        const existingAssignsRow = await adb.get('SELECT COUNT(*) AS cnt FROM reader_zone_assignments WHERE reader_id = ?', [rdrRow.id]);
+        if (Number(existingAssignsRow?.cnt || 0) === 0) {
+          for (let idx = 0; idx < vr.assignedZoneCodes.length; idx += 1) {
+            const zCode = vr.assignedZoneCodes[idx];
+            const z = zonesByStore[primaryStore.id]?.[zCode];
+            if (z) {
+              await adb.run(`
+                INSERT INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active)
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT DO NOTHING
+              `, [rdrRow.id, z.id, idx + 1]);
+            }
+          }
+        }
+      }
+    }
+
+    const virtualReaders = await adb.all(`
+      SELECT r.*, z.code AS primary_zone_code, z.name AS primary_zone_name
+      FROM rfid_readers r
+      LEFT JOIN store_zones z ON z.id = r.store_zone_id
+      WHERE r.deleted_at IS NULL AND r.pipeline = 'synthetic' AND r.reader_code IN ('VR-01','VR-02','VR-03','VR-04')
+      ORDER BY r.reader_code ASC
+    `);
+
+    return { stores: singleStoreList, zonesByStore, virtualReaders };
+  }
 
   function ensureLogicalZonesAndVirtualReaders() {
     const stores = db.prepare('SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC').all();
@@ -381,6 +516,25 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     });
 
     return { created: true, total: 500, women: 300, men: 200 };
+  }
+
+  async function getZoneReaderLookupAsync() {
+    const rows = await adb.all(`
+      SELECT r.id AS reader_id, r.reader_code, r.store_id, r.status,
+             rza.store_zone_id, z.code AS zone_code, z.zone_type
+      FROM rfid_readers r
+      JOIN reader_zone_assignments rza ON rza.reader_id = r.id AND rza.is_active = 1
+      JOIN store_zones z ON z.id = rza.store_zone_id AND z.deleted_at IS NULL
+      WHERE r.deleted_at IS NULL AND r.pipeline = 'synthetic' AND r.is_active = 1
+      ORDER BY rza.priority ASC, r.reader_code ASC
+    `);
+
+    const byZoneId = new Map();
+    for (const row of rows) {
+      if (!byZoneId.has(row.store_zone_id)) byZoneId.set(row.store_zone_id, []);
+      byZoneId.get(row.store_zone_id).push(row);
+    }
+    return byZoneId;
   }
 
   function getZoneReaderLookup() {
@@ -702,23 +856,23 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     return { skipped: false, ...summary };
   }
 
-  function getStudioState() {
-    const { virtualReaders } = ensureLogicalZonesAndVirtualReaders();
-    const activeRun = db.prepare(`
+  async function getStudioState() {
+    const { virtualReaders } = await ensureLogicalZonesAndVirtualReadersAsync();
+    const activeRun = (await adb.get(`
       SELECT * FROM simulation_runs
       WHERE is_baseline = 0 AND COALESCE(data_source, 'simulated') != 'imported'
       ORDER BY id DESC
       LIMIT 1
-    `).get() || null;
+    `)) || null;
 
-    const baselineRun = db.prepare(`
+    const baselineRun = (await adb.get(`
       SELECT * FROM simulation_runs
       WHERE is_baseline = 1
       ORDER BY id DESC
       LIMIT 1
-    `).get() || null;
+    `)) || null;
 
-    const assignments = db.prepare(`
+    const assignments = await adb.all(`
       SELECT rza.id, rza.reader_id, r.reader_code, rza.store_zone_id, z.code AS zone_code, z.name AS zone_name, z.store_id, s.name AS store_name, rza.priority
       FROM reader_zone_assignments rza
       JOIN rfid_readers r ON r.id = rza.reader_id
@@ -726,9 +880,9 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       JOIN stores s ON s.id = z.store_id
       WHERE r.deleted_at IS NULL AND r.pipeline = 'synthetic' AND rza.is_active = 1 AND z.deleted_at IS NULL
       ORDER BY r.reader_code ASC, z.code ASC
-    `).all();
+    `);
 
-    const recentSimEvents = db.prepare(`
+    const recentSimEvents = await adb.all(`
       SELECT e.id, e.event_uid, e.tag_epc, e.reader_code, e.event_type, e.status, e.rssi,
              e.event_timestamp, e.data_source_label, e.is_baseline, e.simulation_run_id,
              p.name AS product_name, p.sku AS product_sku, p.department,
@@ -739,29 +893,30 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       WHERE e.pipeline = 'synthetic'
       ORDER BY e.id DESC
       LIMIT 30
-    `).all();
+    `);
 
-    const counts = db.prepare(`
+    const counts = await adb.get(`
       SELECT
         SUM(CASE WHEN is_baseline = 1 AND COALESCE(data_source, 'simulated') != 'imported' THEN 1 ELSE 0 END) AS baseline_events,
         SUM(CASE WHEN is_baseline = 0 AND COALESCE(data_source, 'simulated') != 'imported' THEN 1 ELSE 0 END) AS studio_events,
         SUM(CASE WHEN data_source = 'imported' THEN 1 ELSE 0 END) AS historical_imported_events
       FROM rfid_events
       WHERE pipeline = 'synthetic'
-    `).get();
+    `);
 
-    const simCfgRow = db.prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'phase_b_simulation_config'`).get();
+    const simCfgRow = await adb.get(`SELECT setting_value FROM system_settings WHERE setting_key = 'phase_b_simulation_config'`);
     const simulationConfig = safeParseJson(simCfgRow?.setting_value, []);
 
-    const physicalCount = db.prepare(`SELECT COUNT(*) AS cnt FROM rfid_events WHERE pipeline = 'physical'`).get().cnt;
-    const garmentStats = db.prepare(`
+    const physicalCountRow = await adb.get(`SELECT COUNT(*) AS cnt FROM rfid_events WHERE pipeline = 'physical'`);
+    const physicalCount = Number(physicalCountRow?.cnt || 0);
+    const garmentStats = await adb.get(`
       SELECT
         COUNT(*) AS total,
         SUM(CASE WHEN department = 'women' THEN 1 ELSE 0 END) AS women,
         SUM(CASE WHEN department = 'men' THEN 1 ELSE 0 END) AS men
       FROM products
       WHERE deleted_at IS NULL AND is_active = 1
-    `).get();
+    `);
 
     return {
       isRunning: Boolean(timer && activeRun?.status === 'running'),
@@ -773,19 +928,19 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       readerZoneAssignments: assignments,
       recentSimEvents,
       stats: {
-        baselineEvents: counts?.baseline_events || 0,
-        studioEvents: counts?.studio_events || 0,
-        historicalImportedEvents: counts?.historical_imported_events || 0,
-        physicalEvents: physicalCount || 0,
-        garmentsTotal: garmentStats?.total || 0,
-        garmentsWomen: garmentStats?.women || 0,
-        garmentsMen: garmentStats?.men || 0,
+        baselineEvents: Number(counts?.baseline_events || 0),
+        studioEvents: Number(counts?.studio_events || 0),
+        historicalImportedEvents: Number(counts?.historical_imported_events || 0),
+        physicalEvents: physicalCount,
+        garmentsTotal: Number(garmentStats?.total || 0),
+        garmentsWomen: Number(garmentStats?.women || 0),
+        garmentsMen: Number(garmentStats?.men || 0),
       },
     };
   }
 
-  function executeSimulationStep(runId) {
-    const run = db.prepare('SELECT * FROM simulation_runs WHERE id = ?').get(runId);
+  async function executeSimulationStep(runId) {
+    const run = await adb.get('SELECT * FROM simulation_runs WHERE id = ?', [runId]);
     if (!run || run.status !== 'running') {
       stopTimer();
       return null;
@@ -796,21 +951,21 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     const currentStep = Number(cfg.currentStep || 0);
 
     if (currentStep >= totalSteps) {
-      db.prepare(`
+      await adb.run(`
         UPDATE simulation_runs
-        SET status = 'completed', progress_pct = 100, stopped_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        SET status = 'completed', progress_pct = 100, stopped_at = ${nowUtcExpr}
         WHERE id = ?
-      `).run(runId);
+      `, [runId]);
       stopTimer();
-      broadcastStudioState();
+      await broadcastStudioState();
       return null;
     }
 
     const stepSeed = Number(run.seed) + currentStep * 97;
     const rand = createSeededPrng(stepSeed);
-    const { zonesByStore } = ensureLogicalZonesAndVirtualReaders();
+    const { zonesByStore } = await ensureLogicalZonesAndVirtualReadersAsync();
 
-    const garments = db.prepare(`
+    const garments = await adb.all(`
       SELECT p.id AS product_id, p.sku, p.department, p.store_id, p.default_zone_id, p.unit_price,
              t.id AS rfid_tag_id, t.epc
       FROM products p
@@ -818,28 +973,30 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       WHERE p.deleted_at IS NULL AND p.is_active = 1 AND t.status = 'assigned'
         ${cfg.storeId ? 'AND p.store_id = ?' : ''}
       ORDER BY p.id ASC
-    `).all(...(cfg.storeId ? [Number(cfg.storeId)] : []));
+    `, cfg.storeId ? [Number(cfg.storeId)] : []);
 
     const emitted = [];
     const scenario = run.scenario;
 
     if (scenario === 'reader_offline') {
       const targetCode = cfg.targetReaderCode || 'VR-03';
-      db.prepare(`UPDATE rfid_readers SET status = 'offline', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE reader_code = ? AND pipeline = 'synthetic'`).run(targetCode);
+      await adb.run(`UPDATE rfid_readers SET status = 'offline', updated_at = ${nowUtcExpr} WHERE reader_code = ? AND pipeline = 'synthetic'`, [targetCode]);
       if (wsService) {
         wsService.broadcast('rfid:reader_status', { readerCode: targetCode, status: 'offline', lastHeartbeatAt: new Date().toISOString() });
       }
-      db.prepare(`UPDATE simulation_runs SET status = 'completed', progress_pct = 100, stopped_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), config_json = ? WHERE id = ?`)
-        .run(JSON.stringify({ ...cfg, currentStep: totalSteps }), runId);
+      await adb.run(
+        `UPDATE simulation_runs SET status = 'completed', progress_pct = 100, stopped_at = ${nowUtcExpr}, config_json = ? WHERE id = ?`,
+        [JSON.stringify({ ...cfg, currentStep: totalSteps }), runId]
+      );
       stopTimer();
-      broadcastStudioState();
+      await broadcastStudioState();
       return { scenario, targetCode, status: 'offline' };
     }
 
     if (scenario === 'reader_recovery') {
       const targetCode = cfg.targetReaderCode || 'VR-03';
       const nowIso = new Date().toISOString();
-      db.prepare(`UPDATE rfid_readers SET status = 'simulated', last_heartbeat_at = ?, updated_at = ? WHERE reader_code = ? AND pipeline = 'synthetic'`).run(nowIso, nowIso, targetCode);
+      await adb.run(`UPDATE rfid_readers SET status = 'simulated', last_heartbeat_at = ?, updated_at = ? WHERE reader_code = ? AND pipeline = 'synthetic'`, [nowIso, nowIso, targetCode]);
       if (wsService) {
         wsService.broadcast('rfid:reader_status', { readerCode: targetCode, status: 'simulated', lastHeartbeatAt: nowIso });
       }
@@ -848,23 +1005,22 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     if (garments.length > 0) {
       const g = garments[Math.floor(rand() * garments.length)];
       const sZones = zonesByStore[g.store_id];
-      const zoneReadersMap = getZoneReaderLookup();
+      const zoneReadersMap = await getZoneReaderLookupAsync();
       const displayZoneId = g.default_zone_id || (g.department === 'women' ? sZones?.Z02?.id : sZones?.Z01?.id);
       const fitZoneId = g.department === 'women' ? sZones?.Z04?.id : sZones?.Z03?.id;
       const billingZoneId = sZones?.Z06?.id;
 
-      const pickReaderForZone = (zId) => {
+      const pickReaderForZone = async (zId) => {
         const list = (zoneReadersMap.get(zId) || []).filter((r) => r.status !== 'offline' && r.status !== 'disconnected');
         if (list.length > 0) return list[0];
-        const fallback = db.prepare(`SELECT id AS reader_id, reader_code FROM rfid_readers WHERE pipeline = 'synthetic' AND status NOT IN ('offline','disconnected') AND deleted_at IS NULL LIMIT 1`).get();
-        return fallback;
+        return adb.get(`SELECT id AS reader_id, reader_code FROM rfid_readers WHERE pipeline = 'synthetic' AND status NOT IN ('offline','disconnected') AND deleted_at IS NULL LIMIT 1`);
       };
 
-      const ingestStep = (zId, tsOffsetMs, eventType = 'detection') => {
-        const rdr = pickReaderForZone(zId);
+      const ingestStep = async (zId, tsOffsetMs, eventType = 'detection') => {
+        const rdr = await pickReaderForZone(zId);
         if (!rdr) return;
         const tsIso = new Date(Date.now() + tsOffsetMs).toISOString();
-        const res = rfidService.ingestEvent({
+        const res = await rfidService.ingestEvent({
           eventId: `SIM-RUN${runId}-S${currentStep}-${emitted.length}-${crypto.randomBytes(2).toString('hex')}`,
           tagEpc: g.epc,
           readerCode: rdr.reader_code,
@@ -884,9 +1040,9 @@ export function createSimulationService(db, { rfidService, wsService = null, log
         emitted.push(res);
       };
 
-      const recordLiveTrialAndMirror = (item, offsetMs = 45000) => {
+      const recordLiveTrialAndMirror = async (item, offsetMs = 45000) => {
         try {
-          const rooms = db.prepare(`SELECT id, room_code, mirror_code FROM trial_rooms WHERE store_id = ? AND is_active = 1 ORDER BY room_code ASC`).all(item.store_id);
+          const rooms = await adb.all(`SELECT id, room_code, mirror_code FROM trial_rooms WHERE store_id = ? AND is_active = 1 ORDER BY room_code ASC`, [item.store_id]);
           if (!rooms.length) return;
           const chosenRoom = rooms[(currentStep + emitted.length) % rooms.length];
           const startIso = new Date(Date.now() + 12000).toISOString();
@@ -899,20 +1055,21 @@ export function createSimulationService(db, { rfidService, wsService = null, log
               : 'women';
           const jUid = `SIM-JRN-${runId}-${currentStep}-${chosenRoom.room_code}`;
           const trUid = `TRS-LIVE-${runId}-${currentStep}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-          const trInfo = db.prepare(`
+          const trRow = await adb.get(`
             INSERT INTO trial_room_sessions (
               trial_session_uid, trial_room_id, trial_room_code, rfid_tag_id, tag_epc,
               product_id, sku, department, session_start, session_end, duration_sec,
               garments_entering, garments_leaving, status, journey_session_uid,
               is_simulated, data_source, data_source_label
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 'Completed', ?, 1, 'simulated', 'SIMULATED')
-          `).run(
+            RETURNING id
+          `, [
             trUid, chosenRoom.id, chosenRoom.room_code, item.rfid_tag_id, item.epc,
             item.product_id, item.sku, deptNorm, startIso, endIso, durSec, jUid
-          );
-          const trSessId = Number(trInfo.lastInsertRowid);
-          const mirrorReader = db.prepare(`SELECT id, store_zone_id FROM rfid_readers WHERE reader_code = ? LIMIT 1`).get(chosenRoom.mirror_code);
-          db.prepare(`
+          ]);
+          const trSessId = Number(trRow.id);
+          const mirrorReader = await adb.get(`SELECT id, store_zone_id FROM rfid_readers WHERE reader_code = ? LIMIT 1`, [chosenRoom.mirror_code]);
+          await adb.run(`
             INSERT INTO mirror_sessions (
               mirror_session_uid, session_start, session_end, duration_sec,
               rfid_tag_id, tag_epc, product_id, sku, department,
@@ -920,33 +1077,33 @@ export function createSimulationService(db, { rfidService, wsService = null, log
               primary_interaction, mirror_outcome, trial_room_id, trial_room_session_id,
               journey_session_uid, is_simulated, data_source, data_source_label
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SIZE_SELECTED', 'Tried on garment inside trial room', ?, ?, ?, 1, 'simulated', 'SIMULATED')
-          `).run(
+          `, [
             `MS-LIVE-${runId}-${currentStep}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
             startIso, endIso, durSec, item.rfid_tag_id, item.epc, item.product_id, item.sku, deptNorm,
             mirrorReader?.id || null, chosenRoom.mirror_code, item.store_id, mirrorReader?.store_zone_id || fitZoneId,
             chosenRoom.room_code, chosenRoom.id, trSessId, jUid
-          );
-          db.prepare(`
+          ]);
+          await adb.run(`
             UPDATE trial_rooms
             SET status = CASE WHEN status = 'Offline' THEN 'Offline' ELSE 'Occupied' END,
                 active_epcs_json = ?,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                updated_at = ${nowUtcExpr}
             WHERE id = ?
-          `).run(JSON.stringify([item.epc]), chosenRoom.id);
+          `, [JSON.stringify([item.epc]), chosenRoom.id]);
         } catch {
           // Safe fallback if trial room tables unavailable
         }
       };
 
       if (scenario === 'duplicate_reads') {
-        ingestStep(displayZoneId, 0, 'detection');
-        ingestStep(displayZoneId, 1000, 'detection');
-        ingestStep(displayZoneId, 2000, 'detection');
+        await ingestStep(displayZoneId, 0, 'detection');
+        await ingestStep(displayZoneId, 1000, 'detection');
+        await ingestStep(displayZoneId, 2000, 'detection');
       } else if (scenario === 'missed_reads') {
         const pastTs = Date.now() - (run.signal_loss_threshold_sec + 20) * 1000;
-        const rdr = pickReaderForZone(displayZoneId);
+        const rdr = await pickReaderForZone(displayZoneId);
         if (rdr) {
-          rfidService.ingestEvent({
+          await rfidService.ingestEvent({
             eventId: `SIM-LOSS-${runId}-${currentStep}-${crypto.randomBytes(2).toString('hex')}`,
             tagEpc: g.epc,
             readerCode: rdr.reader_code,
@@ -962,44 +1119,45 @@ export function createSimulationService(db, { rfidService, wsService = null, log
             isBaseline: false,
             dataSourceLabel: 'SIMULATED',
           });
-          rfidService.evaluateSignalLoss({ thresholdSecOverride: run.signal_loss_threshold_sec, simulationRunId: runId });
+          await rfidService.evaluateSignalLoss({ thresholdSecOverride: run.signal_loss_threshold_sec, simulationRunId: runId });
         }
       } else if (scenario === 'fitting_room_interaction') {
-        ingestStep(displayZoneId, 0, 'detection');
-        ingestStep(fitZoneId, 15000, 'movement');
-        ingestStep(fitZoneId, 45000, 'detection');
-        recordLiveTrialAndMirror(g, 45000);
+        await ingestStep(displayZoneId, 0, 'detection');
+        await ingestStep(fitZoneId, 15000, 'movement');
+        await ingestStep(fitZoneId, 45000, 'detection');
+        await recordLiveTrialAndMirror(g, 45000);
       } else if (scenario === 'sale_confirmation') {
-        ingestStep(displayZoneId, 0, 'detection');
-        ingestStep(billingZoneId, 10000, 'movement');
+        await ingestStep(displayZoneId, 0, 'detection');
+        await ingestStep(billingZoneId, 10000, 'movement');
         const txRef = `POS-LIVE-${runId}-${currentStep}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-        db.prepare(`
+        await adb.run(`
           INSERT INTO pos_transactions (
             transaction_ref, store_id, product_id, rfid_tag_id, quantity, amount,
             purchased_at, is_simulated, pipeline, simulation_run_id, is_baseline
           ) VALUES (?, ?, ?, ?, 1, ?, ?, 1, 'synthetic', ?, 0)
-        `).run(txRef, g.store_id, g.product_id, g.rfid_tag_id, g.unit_price || 195, new Date(Date.now() + 18000).toISOString(), runId);
-        ingestStep(billingZoneId, 20000, 'detection');
+        `, [txRef, g.store_id, g.product_id, g.rfid_tag_id, g.unit_price || 195, new Date(Date.now() + 18000).toISOString(), runId]);
+        await ingestStep(billingZoneId, 20000, 'detection');
       } else if (scenario === 'return_to_rack') {
-        ingestStep(fitZoneId, -((run.return_threshold_sec + 30) * 1000), 'detection');
-        ingestStep(displayZoneId, 0, 'movement');
-        ingestStep(displayZoneId, 12000, 'detection');
+        await ingestStep(fitZoneId, -((run.return_threshold_sec + 30) * 1000), 'detection');
+        await ingestStep(displayZoneId, 0, 'movement');
+        await ingestStep(displayZoneId, 12000, 'detection');
       } else if (scenario === 'unclassified_movement') {
-        ingestStep(displayZoneId, 0, 'detection');
+        await ingestStep(displayZoneId, 0, 'detection');
       } else if (scenario === 'historical_replay') {
-        const replayRows = db.prepare(`
+        const replayRows = await adb.all(`
           SELECT e.tag_epc, e.reader_code, e.store_zone_id, e.event_type, e.rssi, e.antenna_port
           FROM rfid_events e
           WHERE e.data_source = 'imported' AND e.status = 'processed'
           ORDER BY e.event_timestamp ASC, e.id ASC
           LIMIT 3 OFFSET ?
-        `).all(currentStep * 3);
+        `, [currentStep * 3]);
         const batchRows = replayRows.length > 0
           ? replayRows
           : [{ tag_epc: g.epc, reader_code: 'ZXO-01', store_zone_id: displayZoneId, event_type: 'detection', rssi: -52.4, antenna_port: 1 }];
-        batchRows.forEach((ev, idx) => {
+        for (let idx = 0; idx < batchRows.length; idx += 1) {
+          const ev = batchRows[idx];
           const tsIso = new Date(Date.now() + idx * 1200).toISOString();
-          const res = rfidService.ingestEvent({
+          const res = await rfidService.ingestEvent({
             eventId: `SIM-REPLAY-${runId}-S${currentStep}-${idx}-${crypto.randomBytes(2).toString('hex')}`,
             tagEpc: ev.tag_epc,
             readerCode: ev.reader_code || 'ZXO-01',
@@ -1017,16 +1175,16 @@ export function createSimulationService(db, { rfidService, wsService = null, log
             dataSourceLabel: 'SIMULATED',
           });
           emitted.push(res);
-        });
+        }
       } else {
         // normal_retail / high_activity / low_activity / reader_recovery
         const burst = scenario === 'high_activity' ? 3 : 1;
         for (let b = 0; b < burst; b += 1) {
           const item = b === 0 ? g : garments[Math.floor(rand() * garments.length)];
           const zId = item.default_zone_id || displayZoneId;
-          ingestStep(zId, b * 6000, 'detection');
+          await ingestStep(zId, b * 6000, 'detection');
           if (b === 0 && currentStep % 2 === 0 && scenario !== 'low_activity') {
-            recordLiveTrialAndMirror(item, 42000);
+            await recordLiveTrialAndMirror(item, 42000);
           }
         }
       }
@@ -1036,16 +1194,16 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     const progress = Math.min(100, Number(((nextStep / totalSteps) * 100).toFixed(1)));
     const nextStatus = nextStep >= totalSteps ? 'completed' : 'running';
 
-    db.prepare(`
+    await adb.run(`
       UPDATE simulation_runs
       SET events_generated = events_generated + ?,
           events_processed = events_processed + ?,
           progress_pct = ?,
           status = ?,
-          stopped_at = CASE WHEN ? = 'completed' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ELSE stopped_at END,
+          stopped_at = CASE WHEN ? = 'completed' THEN ${nowUtcExpr} ELSE stopped_at END,
           config_json = ?
       WHERE id = ?
-    `).run(
+    `, [
       emitted.length,
       emitted.filter((e) => e?.ok).length,
       progress,
@@ -1053,10 +1211,10 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       nextStatus,
       JSON.stringify({ ...cfg, currentStep: nextStep }),
       runId
-    );
+    ]);
 
     if (nextStatus === 'completed') stopTimer();
-    broadcastStudioState();
+    await broadcastStudioState();
     return { step: nextStep, progress, emittedCount: emitted.length };
   }
 
@@ -1068,13 +1226,13 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     activeRunId = null;
   }
 
-  function broadcastStudioState() {
+  async function broadcastStudioState() {
     if (wsService) {
-      wsService.broadcast('simulation:state', getStudioState());
+      wsService.broadcast('simulation:state', await getStudioState());
     }
   }
 
-  function startSimulation({
+  async function startSimulation({
     scenario = 'normal_retail',
     seed = 20261127,
     speed = 1,
@@ -1086,18 +1244,19 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     immediateSteps = 1,
   } = {}) {
     stopTimer();
-    ensureLogicalZonesAndVirtualReaders();
+    await ensureLogicalZonesAndVirtualReadersAsync();
 
     const safeSpeed = Math.min(10, Math.max(0.5, Number(speed || 1)));
     const safeSteps = Math.min(100, Math.max(1, Number(totalSteps || 20)));
     const runCode = `SIM-RUN-${Date.now().toString(36).toUpperCase()}`;
 
-    const info = db.prepare(`
+    const infoRow = await adb.get(`
       INSERT INTO simulation_runs (
         run_code, is_baseline, status, scenario, seed, speed,
         signal_loss_threshold_sec, return_threshold_sec, progress_pct, config_json, started_at
-      ) VALUES (?, 0, 'running', ?, ?, ?, ?, ?, 0, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    `).run(
+      ) VALUES (?, 0, 'running', ?, ?, ?, ?, ?, 0, ?, ${nowUtcExpr})
+      RETURNING id
+    `, [
       runCode,
       scenario,
       Number(seed || 20261127),
@@ -1105,21 +1264,21 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       Number(signalLossThresholdSec || 90),
       Number(returnThresholdSec || 120),
       JSON.stringify({ currentStep: 0, totalSteps: safeSteps, storeId, targetReaderCode })
-    );
+    ]);
 
-    const runId = Number(info.lastInsertRowid);
+    const runId = Number(infoRow.id);
     activeRunId = runId;
 
     for (let i = 0; i < immediateSteps; i += 1) {
-      executeSimulationStep(runId);
+      await executeSimulationStep(runId);
     }
 
-    const updated = db.prepare('SELECT status FROM simulation_runs WHERE id = ?').get(runId);
+    const updated = await adb.get('SELECT status FROM simulation_runs WHERE id = ?', [runId]);
     if (updated?.status === 'running') {
       const intervalMs = Math.max(250, Math.round(1500 / safeSpeed));
-      timer = setInterval(() => {
+      timer = setInterval(async () => {
         try {
-          executeSimulationStep(runId);
+          await executeSimulationStep(runId);
         } catch (err) {
           logger?.error('Simulation tick failed', { message: err.message });
           stopTimer();
@@ -1130,45 +1289,45 @@ export function createSimulationService(db, { rfidService, wsService = null, log
     return getStudioState();
   }
 
-  function pauseSimulation() {
+  async function pauseSimulation() {
     if (activeRunId) {
-      db.prepare(`UPDATE simulation_runs SET status = 'paused', paused_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(activeRunId);
+      await adb.run(`UPDATE simulation_runs SET status = 'paused', paused_at = ${nowUtcExpr} WHERE id = ?`, [activeRunId]);
     } else {
-      db.prepare(`UPDATE simulation_runs SET status = 'paused', paused_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE is_baseline = 0 AND status = 'running'`).run();
+      await adb.run(`UPDATE simulation_runs SET status = 'paused', paused_at = ${nowUtcExpr} WHERE is_baseline = 0 AND status = 'running'`);
     }
     stopTimer();
-    broadcastStudioState();
+    await broadcastStudioState();
     return getStudioState();
   }
 
-  function resumeSimulation() {
-    const run = db.prepare(`SELECT * FROM simulation_runs WHERE is_baseline = 0 AND status = 'paused' ORDER BY id DESC LIMIT 1`).get();
+  async function resumeSimulation() {
+    const run = await adb.get(`SELECT * FROM simulation_runs WHERE is_baseline = 0 AND status = 'paused' ORDER BY id DESC LIMIT 1`);
     if (!run) return getStudioState();
 
-    db.prepare(`UPDATE simulation_runs SET status = 'running' WHERE id = ?`).run(run.id);
+    await adb.run(`UPDATE simulation_runs SET status = 'running' WHERE id = ?`, [run.id]);
     activeRunId = run.id;
     const intervalMs = Math.max(250, Math.round(1500 / Math.max(0.5, run.speed || 1)));
-    timer = setInterval(() => {
+    timer = setInterval(async () => {
       try {
-        executeSimulationStep(run.id);
+        await executeSimulationStep(run.id);
       } catch (err) {
         logger?.error('Simulation resume tick failed', { message: err.message });
         stopTimer();
       }
     }, intervalMs);
-    executeSimulationStep(run.id);
-    broadcastStudioState();
+    await executeSimulationStep(run.id);
+    await broadcastStudioState();
     return getStudioState();
   }
 
-  function stopSimulation() {
+  async function stopSimulation() {
     if (activeRunId) {
-      db.prepare(`UPDATE simulation_runs SET status = 'stopped', stopped_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(activeRunId);
+      await adb.run(`UPDATE simulation_runs SET status = 'stopped', stopped_at = ${nowUtcExpr} WHERE id = ?`, [activeRunId]);
     } else {
-      db.prepare(`UPDATE simulation_runs SET status = 'stopped', stopped_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE is_baseline = 0 AND status IN ('running', 'paused')`).run();
+      await adb.run(`UPDATE simulation_runs SET status = 'stopped', stopped_at = ${nowUtcExpr} WHERE is_baseline = 0 AND status IN ('running', 'paused')`);
     }
     stopTimer();
-    broadcastStudioState();
+    await broadcastStudioState();
     return getStudioState();
   }
 
@@ -1178,39 +1337,46 @@ export function createSimulationService(db, { rfidService, wsService = null, log
    * NEVER deletes the 30-day historical baseline (is_baseline = 1).
    * NEVER deletes physical hardware data (pipeline = 'physical').
    */
-  function resetSimulationActivity() {
+  async function resetSimulationActivity() {
     stopTimer();
-    const deleted = withTransaction(db, () => {
-      const sigLoss = db.prepare(`DELETE FROM signal_loss_events WHERE is_baseline = 0 AND pipeline = 'synthetic'`).run().changes;
-      const sessions = db.prepare(`DELETE FROM interaction_sessions WHERE is_baseline = 0 AND pipeline = 'synthetic' AND COALESCE(data_source, 'simulated') != 'imported'`).run().changes;
-      const pos = db.prepare(`DELETE FROM pos_transactions WHERE is_baseline = 0 AND pipeline = 'synthetic' AND COALESCE(data_source, 'simulated') != 'imported'`).run().changes;
-      const events = db.prepare(`DELETE FROM rfid_events WHERE is_baseline = 0 AND pipeline = 'synthetic' AND COALESCE(data_source, 'simulated') != 'imported'`).run().changes;
-      const runs = db.prepare(`DELETE FROM simulation_runs WHERE is_baseline = 0 AND COALESCE(data_source, 'simulated') != 'imported'`).run().changes;
+    const deleted = await adb.transaction(async (tx) => {
+      const sigLoss = (await tx.run(`DELETE FROM signal_loss_events WHERE is_baseline = 0 AND pipeline = 'synthetic'`)).changes;
+      const sessions = (await tx.run(`DELETE FROM interaction_sessions WHERE is_baseline = 0 AND pipeline = 'synthetic' AND COALESCE(data_source, 'simulated') != 'imported'`)).changes;
+      const pos = (await tx.run(`DELETE FROM pos_transactions WHERE is_baseline = 0 AND pipeline = 'synthetic' AND COALESCE(data_source, 'simulated') != 'imported'`)).changes;
+      const events = (await tx.run(`DELETE FROM rfid_events WHERE is_baseline = 0 AND pipeline = 'synthetic' AND COALESCE(data_source, 'simulated') != 'imported'`)).changes;
+      const runs = (await tx.run(`DELETE FROM simulation_runs WHERE is_baseline = 0 AND COALESCE(data_source, 'simulated') != 'imported'`)).changes;
       try {
-        db.prepare(`DELETE FROM mirror_sessions WHERE COALESCE(data_source, 'simulated') = 'simulated'`).run();
-        db.prepare(`DELETE FROM trial_room_sessions WHERE COALESCE(data_source, 'simulated') = 'simulated'`).run();
-        db.prepare(`UPDATE trial_rooms SET status = CASE WHEN status = 'Offline' THEN 'Offline' ELSE 'Available' END, active_epcs_json = '[]'`).run();
+        await tx.run(`DELETE FROM mirror_sessions WHERE COALESCE(data_source, 'simulated') = 'simulated'`);
+        await tx.run(`DELETE FROM trial_room_sessions WHERE COALESCE(data_source, 'simulated') = 'simulated'`);
+        await tx.run(`UPDATE trial_rooms SET status = CASE WHEN status = 'Offline' THEN 'Offline' ELSE 'Available' END, active_epcs_json = '[]'`);
       } catch {
         // Ignore if optional tables unavailable
       }
 
       // Restore virtual readers back to clean 'simulated' state
-      db.prepare(`
+      await tx.run(`
         UPDATE rfid_readers
         SET status = 'simulated',
             total_events = (SELECT COUNT(*) FROM rfid_events WHERE rfid_events.rfid_reader_id = rfid_readers.id),
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            updated_at = ${nowUtcExpr}
         WHERE pipeline = 'synthetic' AND deleted_at IS NULL
-      `).run();
+      `);
 
       return { sigLoss, sessions, pos, events, runs };
     });
 
-    broadcastStudioState();
-    return { ok: true, deleted, state: getStudioState() };
+    await broadcastStudioState();
+    return { ok: true, deleted, state: await getStudioState() };
   }
 
-  function regenerateBaseline({ seed = 20261127, signalLossThresholdSec = 90, returnThresholdSec = 120 } = {}) {
+  async function regenerateBaseline({ seed = 20261127, signalLossThresholdSec = 90, returnThresholdSec = 120 } = {}) {
+    if (adb.dialect === 'postgres') {
+      return {
+        ok: false,
+        message: 'Baseline regeneration is only supported in SQLite mode; migrated PostgreSQL historical baseline is protected.',
+        state: await getStudioState(),
+      };
+    }
     stopTimer();
     // Reset non-baseline simulation studio runs too before rebuilding baseline cleanly (preserve imported historical workbook)
     withTransaction(db, () => {
@@ -1229,12 +1395,12 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       force: true,
     });
 
-    broadcastStudioState();
-    return { ok: true, baseline: result, state: getStudioState() };
+    await broadcastStudioState();
+    return { ok: true, baseline: result, state: await getStudioState() };
   }
 
-  function updateVirtualReaderAssignments(readerId, zoneIds = []) {
-    const reader = db.prepare(`SELECT id, store_id, pipeline FROM rfid_readers WHERE id = ? AND deleted_at IS NULL`).get(readerId);
+  async function updateVirtualReaderAssignments(readerId, zoneIds = []) {
+    const reader = await adb.get(`SELECT id, store_id, pipeline FROM rfid_readers WHERE id = ? AND deleted_at IS NULL`, [readerId]);
     if (!reader || reader.pipeline !== 'synthetic') {
       return { ok: false, message: 'Virtual reader not found.' };
     }
@@ -1243,14 +1409,15 @@ export function createSimulationService(db, { rfidService, wsService = null, log
       return { ok: false, message: 'At least one logical zone assignment is required.' };
     }
 
-    withTransaction(db, () => {
-      db.prepare('DELETE FROM reader_zone_assignments WHERE reader_id = ?').run(readerId);
-      const ins = db.prepare('INSERT INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active) VALUES (?, ?, ?, 1)');
-      cleanIds.forEach((zId, idx) => ins.run(readerId, zId, idx + 1));
-      db.prepare('UPDATE rfid_readers SET store_zone_id = ?, updated_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\', \'now\') WHERE id = ?').run(cleanIds[0], readerId);
+    await adb.transaction(async (tx) => {
+      await tx.run('DELETE FROM reader_zone_assignments WHERE reader_id = ?', [readerId]);
+      for (let idx = 0; idx < cleanIds.length; idx += 1) {
+        await tx.run('INSERT INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active) VALUES (?, ?, ?, 1)', [readerId, cleanIds[idx], idx + 1]);
+      }
+      await tx.run(`UPDATE rfid_readers SET store_zone_id = ?, updated_at = ${nowUtcExpr} WHERE id = ?`, [cleanIds[0], readerId]);
     });
 
-    return { ok: true, state: getStudioState() };
+    return { ok: true, state: await getStudioState() };
   }
 
   function shutdown() {
