@@ -611,6 +611,8 @@ export function createProductStoreRoutes({ db, config, authMiddleware, storageSe
         clauses.push("(EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') OR EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned'))");
       } else if (rfidStatus === 'unassigned') {
         clauses.push("(NOT EXISTS (SELECT 1 FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') AND NOT EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned'))");
+      } else if (rfidStatus === 'retired') {
+        clauses.push("(EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'retired') AND NOT EXISTS (SELECT 1 FROM hardware_rfid_uids h2 WHERE h2.product_id = p.id AND h2.status = 'assigned'))");
       }
       if (stockStatus) {
         clauses.push('p.stock_status = ?');
@@ -644,6 +646,12 @@ export function createProductStoreRoutes({ db, config, authMiddleware, storageSe
                (SELECT COUNT(*) FROM rfid_tags t WHERE t.product_id = p.id AND t.status != 'retired') AS tag_count,
                (SELECT h.uid FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid,
                (SELECT h.assigned_at FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_assigned_at,
+               (SELECT h.last_scanned_at FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_last_scanned_at,
+               CASE
+                 WHEN EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned') THEN 'Assigned'
+                 WHEN EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'retired') THEN 'Retired'
+                 ELSE 'Unassigned'
+               END AS hardware_uid_status,
                (SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id) AS variant_count,
                (SELECT COALESCE(SUM(pv.store_stock_qty), 0) FROM product_variants pv WHERE pv.product_id = p.id) AS variant_stock_qty,
                CASE
@@ -892,6 +900,12 @@ export function createProductStoreRoutes({ db, config, authMiddleware, storageSe
                s.name AS store_name, z.name AS default_zone_name,
                (SELECT h.uid FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid,
                (SELECT h.assigned_at FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_assigned_at,
+               (SELECT h.last_scanned_at FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_last_scanned_at,
+               CASE
+                 WHEN EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned') THEN 'Assigned'
+                 WHEN EXISTS (SELECT 1 FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'retired') THEN 'Retired'
+                 ELSE 'Unassigned'
+               END AS hardware_uid_status,
                (SELECT h.reader_device_id FROM hardware_rfid_uids h WHERE h.product_id = p.id AND h.status = 'assigned' ORDER BY h.assigned_at DESC LIMIT 1) AS hardware_uid_device_id,
                CASE
                  WHEN COALESCE((SELECT COUNT(*) FROM product_variants pv WHERE pv.product_id = p.id), 0) > 0

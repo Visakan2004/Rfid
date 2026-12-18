@@ -16,11 +16,13 @@ export default function RfidScanModal({
   onRetryScan,
 }) {
   const { subscribe } = useWebSocket();
-  const [scanState, setScanState] = useState('waiting'); // 'waiting' | 'success' | 'error'
+  const [scanState, setScanState] = useState('SCANNING'); // 'SCANNING' | 'CONFIRMATION_PENDING' | 'COMPLETED' | 'CANCELLED' | 'EXPIRED' | 'ERROR'
   const [uid, setUid] = useState('');
   const [matchedProduct, setMatchedProduct] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
-  const [secondsLeft, setSecondsLeft] = useState(120);
+  const [secondsLeft, setSecondsLeft] = useState(60);
+  const [confirming, setConfirming] = useState(false);
+  const [deviceOnline, setDeviceOnline] = useState(null); // null = checking, true = Online, false = Offline
   const onRegisteredRef = useRef(onRegistered);
   const targetProductRef = useRef(targetProduct);
 
@@ -34,27 +36,46 @@ export default function RfidScanModal({
 
   useEffect(() => {
     if (!open) return;
-    setScanState('waiting');
+    setScanState('SCANNING');
     setUid('');
     setMatchedProduct(null);
     setErrorMessage('');
+    setConfirming(false);
     if (intent?.expiresAt) {
       const diff = Math.max(1, Math.ceil((new Date(intent.expiresAt).getTime() - Date.now()) / 1000));
       setSecondsLeft(diff);
     } else {
       setSecondsLeft(60);
     }
+
+    apiRequest('/api/rfid/hardware/live-feed?limit=1')
+      .then((feed) => {
+        setDeviceOnline(Boolean(feed?.device?.isOnline));
+      })
+      .catch(() => {
+        setDeviceOnline(false);
+      });
   }, [open, intent?.intentId, mode]);
+
+  // Listen to live ESP32 heartbeats while modal is open
+  useEffect(() => {
+    if (!open) return undefined;
+    const unsubHb = subscribe('hardware_uid_heartbeat', (msg) => {
+      const hb = msg?.payload;
+      if (hb) setDeviceOnline(Boolean(hb.rc522Connected));
+    });
+    return () => unsubHb();
+  }, [open, subscribe]);
 
   // Countdown timer while waiting for ESP32 tap
   useEffect(() => {
-    if (!open || scanState !== 'waiting' || !intent?.expiresAt) return undefined;
+    if (!open || scanState !== 'SCANNING' || !intent?.expiresAt) return undefined;
     const timer = setInterval(() => {
       const remaining = Math.max(0, Math.ceil((new Date(intent.expiresAt).getTime() - Date.now()) / 1000));
       setSecondsLeft(remaining);
       if (remaining <= 0) {
-        setScanState('error');
-        setErrorMessage('Scan window timed out. Click Retry Scan and tap the RFID tag on the RC522 reader.');
+        setScanState('EXPIRED');
+        setErrorMessage('RFID scan timed out.');
       }
     }, 500);
     return () => clearInterval(timer);
@@ -64,36 +85,49 @@ export default function RfidScanModal({
   useEffect(() => {
     if (!open) return undefined;
 
-    const unsubReg = subscribe('hardware_uid_registered', (payload) => {
+    const unsubDetected = subscribe('hardware_uid_detected', (msg) => {
+      const payload = msg?.payload || msg;
       if (intent?.intentId && payload?.intentId && payload.intentId !== intent.intentId) return;
       setUid(payload?.uid || '');
       setMatchedProduct(payload?.product || targetProductRef.current || null);
-      setScanState('success');
+      setScanState('CONFIRMATION_PENDING');
+    });
+
+    const unsubReg = subscribe('hardware_uid_registered', (msg) => {
+      const payload = msg?.payload || msg;
+      if (intent?.intentId && payload?.intentId && payload.intentId !== intent.intentId) return;
+      setUid(payload?.uid || '');
+      setMatchedProduct(payload?.product || targetProductRef.current || null);
+      setScanState('COMPLETED');
       onRegisteredRef.current?.(payload);
     });
 
-    const unsubId = subscribe('hardware_uid_identified', (payload) => {
+    const unsubId = subscribe('hardware_uid_identified', (msg) => {
+      const payload = msg?.payload || msg;
       if (intent?.intentId && payload?.intentId && payload.intentId !== intent.intentId) return;
       setUid(payload?.uid || '');
       setMatchedProduct(payload?.product || null);
-      setScanState('success');
+      setScanState('COMPLETED');
     });
 
-    const unsubNotFound = subscribe('hardware_uid_not_found', (payload) => {
+    const unsubNotFound = subscribe('hardware_uid_not_found', (msg) => {
+      const payload = msg?.payload || msg;
       if (intent?.intentId && payload?.intentId && payload.intentId !== intent.intentId) return;
       setUid(payload?.uid || '');
       setErrorMessage(payload?.message || 'No product registered to this RFID tag.');
-      setScanState('error');
+      setScanState('ERROR');
     });
 
-    const unsubErr = subscribe('hardware_uid_scan_error', (payload) => {
+    const unsubErr = subscribe('hardware_uid_scan_error', (msg) => {
+      const payload = msg?.payload || msg;
       if (intent?.intentId && payload?.intentId && payload.intentId !== intent.intentId) return;
       setUid(payload?.uid || '');
       setErrorMessage(payload?.message || 'RFID tag scan failed.');
-      setScanState('error');
+      setScanState('ERROR');
     });
 
     return () => {
+      unsubDetected();
       unsubReg();
       unsubId();
       unsubNotFound();
@@ -103,26 +137,30 @@ export default function RfidScanModal({
 
   // Resilient HTTP fallback polling in case WebSocket briefly reconnects
   useEffect(() => {
-    if (!open || scanState !== 'waiting' || !intent?.intentId) return undefined;
+    if (!open || scanState !== 'SCANNING' || !intent?.intentId) return undefined;
     const poll = setInterval(async () => {
       try {
         const res = await apiRequest('/api/rfid/hardware/scan-intent/active');
         const recent = res?.recentResult;
         if (!recent?.payload) return;
         if (recent.payload.intentId && recent.payload.intentId !== intent.intentId) return;
-        if (recent.eventType === 'hardware_uid_registered') {
+        if (recent.eventType === 'hardware_uid_detected') {
           setUid(recent.payload.uid || '');
           setMatchedProduct(recent.payload.product || targetProductRef.current || null);
-          setScanState('success');
+          setScanState('CONFIRMATION_PENDING');
+        } else if (recent.eventType === 'hardware_uid_registered') {
+          setUid(recent.payload.uid || '');
+          setMatchedProduct(recent.payload.product || targetProductRef.current || null);
+          setScanState('COMPLETED');
           onRegisteredRef.current?.(recent.payload);
         } else if (recent.eventType === 'hardware_uid_identified') {
           setUid(recent.payload.uid || '');
           setMatchedProduct(recent.payload.product || null);
-          setScanState('success');
+          setScanState('COMPLETED');
         } else if (recent.eventType === 'hardware_uid_not_found' || recent.eventType === 'hardware_uid_scan_error') {
           setUid(recent.payload.uid || '');
           setErrorMessage(recent.payload.message || 'RFID scan failed.');
-          setScanState('error');
+          setScanState('ERROR');
         }
       } catch {
         // ignore transient polling error
@@ -131,93 +169,207 @@ export default function RfidScanModal({
     return () => clearInterval(poll);
   }, [open, scanState, intent?.intentId]);
 
+  async function handleConfirmAssignment() {
+    if (!uid || !(targetProduct?.id || matchedProduct?.id)) return;
+    setConfirming(true);
+    setErrorMessage('');
+    try {
+      const res = await apiRequest('/api/rfid/hardware/assign-confirm', {
+        method: 'POST',
+        body: {
+          intentId: intent?.intentId || null,
+          productId: targetProduct?.id || matchedProduct?.id,
+          uid,
+        },
+      });
+      setMatchedProduct(res?.product || targetProduct || matchedProduct);
+      setScanState('COMPLETED');
+      onRegisteredRef.current?.(res);
+    } catch (err) {
+      setErrorMessage(err?.message || 'Failed to confirm RFID assignment.');
+      setScanState('ERROR');
+    } finally {
+      setConfirming(false);
+    }
+  }
+
   async function handleCancel() {
-    if (scanState === 'waiting' && intent?.intentId) {
+    if ((scanState === 'SCANNING' || scanState === 'CONFIRMATION_PENDING') && intent?.intentId) {
       try {
         await apiRequest(`/api/rfid/hardware/scan-intent/${intent.intentId}`, { method: 'DELETE' });
       } catch {
         // ignore cancel failure
       }
     }
+    if (scanState === 'CONFIRMATION_PENDING') {
+      setScanState('CANCELLED');
+      setErrorMessage('RFID assignment cancelled.');
+      return;
+    }
     onClose?.();
   }
+
+  const scanPurposeLabel = mode === 'register' ? 'RFID Assignment Scan' : 'RFID Product Interaction Scan';
 
   const title =
     mode === 'register'
       ? 'Assign Hardware RFID Tag'
-      : scanState === 'success' && matchedProduct
+      : scanState === 'COMPLETED' && matchedProduct
         ? 'Identified Product Details'
         : 'Scan Hardware RFID Tag';
 
   const subtitle =
     mode === 'register'
-      ? `Waiting for ESP32 + RC522 tag tap for "${targetProduct?.name || 'Product'}"`
-      : scanState === 'success'
+      ? `Assign physical RC522 tag to "${targetProduct?.name || 'Product'}"`
+      : scanState === 'COMPLETED'
         ? `Matched RC522 Tag UID ${uid}`
-        : 'Tap an RFID-tagged garment on the ESP32 + RC522 reader';
+        : 'Tap a registered garment tag on the ESP32 + RC522 reader';
 
   return (
     <Modal open={open} onClose={handleCancel} title={title} subtitle={subtitle} maxWidth="max-w-lg">
-      {scanState === 'waiting' && (
-        <div className="py-6 flex flex-col items-center text-center space-y-4">
+      {/* Hardware & Scan State Header */}
+      <div className="mb-4 p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 text-[12px]">
+        <div className="flex items-center gap-2">
+          <span className="font-semibold text-[#172B4D]">ESP32 + RC522</span>
+          <StatusBadge
+            status={deviceOnline === true ? 'online' : deviceOnline === false ? 'offline' : 'neutral'}
+            label={deviceOnline === true ? 'Online' : deviceOnline === false ? 'Device offline.' : 'Checking...'}
+          />
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-[#64748B]">{scanPurposeLabel}</span>
+          <StatusBadge
+            status={
+              scanState === 'COMPLETED'
+                ? 'online'
+                : scanState === 'CONFIRMATION_PENDING'
+                  ? 'warning'
+                  : scanState === 'ERROR' || scanState === 'EXPIRED'
+                    ? 'offline'
+                    : 'info'
+            }
+            label={scanState}
+          />
+        </div>
+      </div>
+
+      {scanState === 'SCANNING' && (
+        <div className="py-5 flex flex-col items-center text-center space-y-4">
           <div className="w-16 h-16 rounded-2xl bg-[#EAF1FF] border border-[#BFDBFE] flex items-center justify-center relative">
             <Radio className="w-8 h-8 text-[#2864DC] animate-pulse" />
           </div>
           <div className="space-y-1">
             <p className="text-[14px] font-semibold text-[#172B4D]">
-              {mode === 'register' ? 'Ready to Pair RFID Tag' : 'Waiting for RFID Scan'}
+              Waiting for RFID tag...
             </p>
             <p className="text-[12.5px] text-[#64748B] max-w-sm">
-              Hold the HF RFID tag near the RC522 reader and press the hardware button (if required by your firmware).
+              {deviceOnline === false
+                ? 'Device offline. Ensure the ESP32 + RC522 reader is powered and connected to Wi-Fi.'
+                : 'Hold the RFID tag near the RC522 reader. Scanning stops automatically once detected.'}
             </p>
           </div>
           {targetProduct && mode === 'register' && (
             <div className="w-full p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-left">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Target Product</div>
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Selected Product</div>
               <div className="text-[13px] font-semibold text-[#172B4D] mt-0.5">{targetProduct.name}</div>
               <div className="text-[11.5px] text-[#64748B] font-mono">SKU: {targetProduct.sku}</div>
             </div>
           )}
           <div className="text-[12px] font-mono text-[#64748B]">
-            Listening in this session · {secondsLeft}s remaining
+            Active scan session · {secondsLeft}s remaining
           </div>
-          <div className="flex justify-end w-full pt-2 border-t border-[#F1F5F9]">
+          <div className="flex justify-end gap-2 w-full pt-2 border-t border-[#F1F5F9]">
             <Button variant="secondary" icon={X} onClick={handleCancel}>
-              Cancel Scan
+              Cancel Scanning
             </Button>
           </div>
         </div>
       )}
 
-      {scanState === 'error' && (
+      {scanState === 'CONFIRMATION_PENDING' && mode === 'register' && (
+        <div className="py-3 space-y-4">
+          <div className="p-3.5 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] flex items-start gap-3">
+            <CheckCircle2 className="w-5 h-5 text-[#2864DC] shrink-0 mt-0.5" />
+            <div>
+              <div className="text-[13.5px] font-semibold text-[#172B4D]">RFID tag detected.</div>
+              <p className="text-[12px] text-[#475569] mt-0.5">
+                Review the detected UID and product details below before confirming assignment.
+              </p>
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] space-y-2.5 text-[13px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#64748B]">Detected UID</span>
+              <span className="font-mono font-bold text-[#172B4D] bg-white px-2.5 py-0.5 rounded border border-[#E2E8F0]">
+                {uid}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#64748B]">Selected Product</span>
+              <span className="font-semibold text-[#172B4D] text-right">
+                {targetProduct?.name || matchedProduct?.name || 'Product'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#64748B]">Product SKU</span>
+              <span className="font-mono text-[#475569]">
+                {targetProduct?.sku || matchedProduct?.sku || '—'}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[#F1F5F9]">
+            <Button variant="secondary" icon={X} onClick={handleCancel} disabled={confirming}>
+              Cancel
+            </Button>
+            {onRetryScan && (
+              <Button variant="secondary" icon={RefreshCw} onClick={onRetryScan} disabled={confirming}>
+                Scan Again
+              </Button>
+            )}
+            <Button icon={CheckCircle2} loading={confirming} onClick={handleConfirmAssignment}>
+              Confirm Assignment
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {(scanState === 'ERROR' || scanState === 'EXPIRED' || scanState === 'CANCELLED') && (
         <div className="py-4 space-y-4">
           <div className="p-4 rounded-xl bg-[#FEF2F2] border border-[#FECACA] flex items-start gap-3">
             <AlertCircle className="w-5 h-5 text-[#DC4C4C] shrink-0 mt-0.5" />
             <div className="space-y-1">
               <div className="text-[13px] font-semibold text-[#991B1B]">
-                {mode === 'register' ? 'Tag Assignment Failed' : 'Tag Not Recognized'}
+                {scanState === 'EXPIRED'
+                  ? 'RFID scan timed out.'
+                  : scanState === 'CANCELLED'
+                    ? 'RFID assignment cancelled.'
+                    : mode === 'register'
+                      ? 'Tag Assignment Failed'
+                      : 'Tag Not Recognized'}
               </div>
               <p className="text-[12.5px] text-[#7F1D1D]">{errorMessage}</p>
               {uid && <p className="text-[11.5px] font-mono text-[#991B1B]">Scanned UID: {uid}</p>}
             </div>
           </div>
           <div className="flex justify-end gap-2 pt-2 border-t border-[#F1F5F9]">
-            <Button variant="secondary" onClick={handleCancel}>Close</Button>
+            <Button variant="secondary" onClick={onClose}>Close</Button>
             {onRetryScan && (
               <Button icon={RefreshCw} onClick={onRetryScan}>
-                Retry Scan
+                Scan Again
               </Button>
             )}
           </div>
         </div>
       )}
 
-      {scanState === 'success' && mode === 'register' && (
+      {scanState === 'COMPLETED' && mode === 'register' && (
         <div className="py-4 space-y-4">
           <div className="p-4 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] flex items-start gap-3">
             <CheckCircle2 className="w-5 h-5 text-[#15966A] shrink-0 mt-0.5" />
             <div className="space-y-1">
-              <div className="text-[13.5px] font-semibold text-[#065F46]">RFID Tag Registered Successfully</div>
+              <div className="text-[13.5px] font-semibold text-[#065F46]">Tag successfully assigned.</div>
               <p className="text-[12.5px] text-[#047857]">
                 Assigned UID <span className="font-mono font-semibold">{uid}</span> to{' '}
                 <span className="font-semibold">{matchedProduct?.name || targetProduct?.name}</span>.
@@ -230,7 +382,7 @@ export default function RfidScanModal({
         </div>
       )}
 
-      {scanState === 'success' && mode === 'identify' && matchedProduct && (
+      {scanState === 'COMPLETED' && mode === 'identify' && matchedProduct && (
         <div className="space-y-4">
           <div className="flex items-start gap-4 p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0]">
             <div className="w-20 h-24 rounded-lg bg-white border border-[#E2E8F0] flex items-center justify-center overflow-hidden shrink-0">

@@ -92,14 +92,19 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     lastResultBySession.delete(sessionId);
 
     const nowMs = Date.now();
-    const clampedTtl = Math.min(180, Math.max(10, Number(ttlSec) || 60));
+    const clampedTtl = Math.min(180, Math.max(1, Number(ttlSec) || 60));
     const intent = {
       intentId: crypto.randomUUID(),
       sessionId,
       userId,
       mode,
+      state: 'SCANNING',
+      detectedUid: null,
+      detectedAt: null,
+      deviceId: null,
       productId: targetProduct ? targetProduct.id : null,
       productName: targetProduct ? targetProduct.name : null,
+      productSku: targetProduct ? targetProduct.sku : null,
       createdAtMs: nowMs,
       expiresAtMs: nowMs + clampedTtl * 1000,
       createdAt: new Date(nowMs).toISOString(),
@@ -124,11 +129,39 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     if (!targetId) return false;
     const intent = intentsById.get(targetId);
     if (!intent || intent.sessionId !== sessionId) return false;
+    intent.state = 'CANCELLED';
     intentsById.delete(targetId);
     if (intentIdBySession.get(sessionId) === targetId) {
       intentIdBySession.delete(sessionId);
     }
+    recordSessionResult(sessionId, 'hardware_uid_cancelled', {
+      intentId: targetId,
+      mode: intent.mode,
+      state: 'CANCELLED',
+      message: 'RFID scan cancelled.',
+    });
     return true;
+  }
+
+  function getDeviceScanCommand() {
+    pruneExpired();
+    let newest = null;
+    for (const intent of intentsById.values()) {
+      if (intent.state === 'SCANNING' && (!newest || intent.createdAtMs > newest.createdAtMs)) {
+        newest = intent;
+      }
+    }
+    if (!newest) {
+      return { active: false, state: 'IDLE', intentId: null, mode: null, productId: null, expiresAt: null };
+    }
+    return {
+      active: true,
+      state: newest.state,
+      intentId: newest.intentId,
+      mode: newest.mode,
+      productId: newest.productId,
+      expiresAt: newest.expiresAt,
+    };
   }
 
   function getActiveIntent(sessionId) {
@@ -259,7 +292,7 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     wsService?.sendToSession(sessionId, eventType, payload);
   }
 
-  async function processHardwareUidScan({ uid: rawUid, deviceId = 'ESP32-RC522-01', trigger = 'button', requestId = null }) {
+  async function processHardwareUidScan({ uid: rawUid, deviceId = 'ESP32-RC522-01', trigger = 'button', requestId = null, intentId = null }) {
     pruneExpired();
     const cleanRequestId = requestId ? String(requestId).trim().slice(0, 128) : '';
     if (cleanRequestId && processedRequests.has(cleanRequestId)) {
@@ -288,17 +321,37 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
       return resObj;
     };
 
-    const activeIntent = findNewestActiveIntent();
+    const requestedIntent = intentId ? intentsById.get(String(intentId).trim()) || null : findNewestActiveIntent();
+    if (!requestedIntent || requestedIntent.state !== 'SCANNING') {
+      const noIntentMsg = 'No active scan session. Click Scan RFID Tag from the dashboard first.';
+      await logScan({
+        uid,
+        scanMode: 'unsolicited',
+        deviceId: cleanDevice,
+        resultStatus: 'rejected_no_intent',
+        message: noIntentMsg,
+      });
+      return cacheResult({
+        ok: false,
+        status: 'no_active_intent',
+        code: 'NO_ACTIVE_SCAN_INTENT',
+        uid,
+        message: noIntentMsg,
+      });
+    }
+
+    const activeIntent = requestedIntent;
     logger?.info('Hardware RFID UID scan received', {
       uid,
       deviceId: cleanDevice,
       trigger,
-      activeIntentMode: activeIntent?.mode || null,
-      activeIntentProductId: activeIntent?.productId || null,
+      intentId: activeIntent.intentId,
+      activeIntentMode: activeIntent.mode,
+      activeIntentProductId: activeIntent.productId,
     });
 
-    // Case 1: Active Registration Intent
-    if (activeIntent && activeIntent.mode === 'register') {
+    // Case 1: Active Registration Intent -> Detect UID & await administrator confirmation (NO session created!)
+    if (activeIntent.mode === 'register') {
       const existingMapping = await adb.get(
         `
         SELECT h.id, h.uid, h.product_id, h.status, p.name AS product_name, p.sku AS product_sku, p.deleted_at
@@ -332,10 +385,16 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
           deviceId: cleanDevice,
           scanMode: 'register',
           resultStatus: 'conflict',
+          sessionRecorded: false,
           product: { id: existingMapping.product_id, name: existingMapping.product_name, sku: existingMapping.product_sku },
           message: msg,
           scannedAt: conflictLog.scanned_at,
         });
+        activeIntent.state = 'COMPLETED';
+        intentsById.delete(activeIntent.intentId);
+        if (intentIdBySession.get(activeIntent.sessionId) === activeIntent.intentId) {
+          intentIdBySession.delete(activeIntent.sessionId);
+        }
         recordSessionResult(activeIntent.sessionId, 'hardware_uid_scan_error', {
           intentId: activeIntent.intentId,
           mode: 'register',
@@ -361,98 +420,60 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
       }
 
       const nowIso = new Date().toISOString();
-      let regLog = { id: null, scanned_at: nowIso };
-      await adb.transaction(async (tx) => {
-        // Retire any different active UID previously assigned to this same product
-        await tx.run(
-          `
-          UPDATE hardware_rfid_uids
-          SET status = 'retired', updated_at = ?
-          WHERE product_id = ? AND uid != ? AND status = 'assigned'
-        `,
-          [nowIso, product.id, uid]
-        );
+      activeIntent.state = 'CONFIRMATION_PENDING';
+      activeIntent.detectedUid = uid;
+      activeIntent.detectedAt = nowIso;
+      activeIntent.deviceId = cleanDevice;
+      // Extend confirmation window cleanly
+      activeIntent.expiresAtMs = Math.max(activeIntent.expiresAtMs, Date.now() + 120 * 1000);
+      activeIntent.expiresAt = new Date(activeIntent.expiresAtMs).toISOString();
 
-        if (existingMapping) {
-          await tx.run(
-            `
-            UPDATE hardware_rfid_uids
-            SET product_id = ?,
-                reader_device_id = ?,
-                status = 'assigned',
-                assigned_by_user_id = ?,
-                assigned_at = ?,
-                last_scanned_at = ?,
-                updated_at = ?
-            WHERE id = ?
-          `,
-            [product.id, cleanDevice, activeIntent.userId ?? null, nowIso, nowIso, nowIso, existingMapping.id]
-          );
-        } else {
-          await tx.run(
-            `
-            INSERT INTO hardware_rfid_uids (
-              uid, tag_technology, product_id, reader_device_id, status, assigned_by_user_id, last_scanned_at
-            )
-            VALUES (?, 'HF_MIFARE_UID', ?, ?, 'assigned', ?, ?)
-          `,
-            [uid, product.id, cleanDevice, activeIntent.userId ?? null, nowIso]
-          );
-        }
-
-        regLog = await logScan(
-          {
-            uid,
-            scanMode: 'register',
-            deviceId: cleanDevice,
-            productId: product.id,
-            sessionId: activeIntent.sessionId,
-            userId: activeIntent.userId,
-            resultStatus: 'assigned',
-            message: `Registered UID ${uid} to ${product.name} (${product.sku})`,
-          },
-          tx
-        );
+      const detectedLog = await logScan({
+        uid,
+        scanMode: 'register',
+        deviceId: cleanDevice,
+        productId: product.id,
+        sessionId: activeIntent.sessionId,
+        userId: activeIntent.userId,
+        resultStatus: 'detected',
+        message: `Detected UID ${uid} for assignment to ${product.name} (${product.sku})`,
       });
-
-      await recordAudit(adb, {
-        actorUserId: activeIntent.userId,
-        action: 'hardware_uid.registered',
-        resourceType: 'product',
-        resourceId: product.id,
-        metadata: { uid, deviceId: cleanDevice, sku: product.sku, trigger },
-      });
-
-      intentsById.delete(activeIntent.intentId);
-      if (intentIdBySession.get(activeIntent.sessionId) === activeIntent.intentId) {
-        intentIdBySession.delete(activeIntent.sessionId);
-      }
 
       const payload = {
         intentId: activeIntent.intentId,
         mode: 'register',
+        state: 'CONFIRMATION_PENDING',
         uid,
         deviceId: cleanDevice,
-        product: { ...product, hardware_uid: uid },
+        product,
       };
-      recordSessionResult(activeIntent.sessionId, 'hardware_uid_registered', payload);
+      recordSessionResult(activeIntent.sessionId, 'hardware_uid_detected', payload);
       broadcastHardwareScan({
-        id: regLog.id,
+        id: detectedLog.id,
         uid,
         deviceId: cleanDevice,
         scanMode: 'register',
-        resultStatus: 'assigned',
+        resultStatus: 'detected',
+        sessionRecorded: false,
         product,
-        message: `Registered UID ${uid} to ${product.name} (${product.sku})`,
-        scannedAt: regLog.scanned_at,
+        message: `Detected UID ${uid} for assignment`,
+        scannedAt: detectedLog.scanned_at,
       });
 
-      logger?.info('Hardware RC522 UID registered to product', { uid, productId: product.id, sku: product.sku });
-      return cacheResult({ ok: true, mode: 'register', status: 'assigned', uid, product: payload.product });
+      return cacheResult({
+        ok: true,
+        mode: 'register',
+        state: 'CONFIRMATION_PENDING',
+        status: 'confirmation_pending',
+        intentId: activeIntent.intentId,
+        uid,
+        sessionRecorded: false,
+        product,
+      });
     }
 
-    // Case 2: Identification Intent or Unsolicited Lookup
-    const scanMode = activeIntent?.mode === 'identify' ? 'identify' : 'unsolicited';
+    // Case 2: Active Identification / Product Interaction Intent
+    const scanMode = 'identify';
     const mapped = await adb.get(
       `
       SELECT h.id AS mapping_id, h.uid, h.product_id, h.assigned_at, h.reader_device_id
@@ -505,24 +526,25 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
         scannedAt: idLog.scanned_at,
       });
 
-      if (activeIntent) {
-        intentsById.delete(activeIntent.intentId);
-        if (intentIdBySession.get(activeIntent.sessionId) === activeIntent.intentId) {
-          intentIdBySession.delete(activeIntent.sessionId);
-        }
-        recordSessionResult(activeIntent.sessionId, 'hardware_uid_identified', {
-          intentId: activeIntent.intentId,
-          mode: 'identify',
-          uid,
-          deviceId: cleanDevice,
-          sessionId,
-          product: { ...product, hardware_uid: uid, hardware_uid_assigned_at: mapped.assigned_at },
-        });
+      activeIntent.state = 'COMPLETED';
+      intentsById.delete(activeIntent.intentId);
+      if (intentIdBySession.get(activeIntent.sessionId) === activeIntent.intentId) {
+        intentIdBySession.delete(activeIntent.sessionId);
       }
+      recordSessionResult(activeIntent.sessionId, 'hardware_uid_identified', {
+        intentId: activeIntent.intentId,
+        mode: 'identify',
+        state: 'COMPLETED',
+        uid,
+        deviceId: cleanDevice,
+        sessionId,
+        product: { ...product, hardware_uid: uid, hardware_uid_assigned_at: mapped.assigned_at },
+      });
 
       return cacheResult({
         ok: true,
         mode: scanMode,
+        state: 'COMPLETED',
         found: true,
         status: 'identified',
         sessionRecorded: Boolean(sessionId),
@@ -537,8 +559,8 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
       uid,
       scanMode,
       deviceId: cleanDevice,
-      sessionId: activeIntent?.sessionId ?? null,
-      userId: activeIntent?.userId ?? null,
+      sessionId: activeIntent.sessionId,
+      userId: activeIntent.userId,
       resultStatus: 'not_found',
       message: notFoundMsg,
     });
@@ -548,34 +570,180 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
       deviceId: cleanDevice,
       scanMode,
       resultStatus: 'not_found',
+      sessionRecorded: false,
       product: null,
       message: notFoundMsg,
       scannedAt: nfLog.scanned_at,
     });
 
-    if (activeIntent) {
-      intentsById.delete(activeIntent.intentId);
-      if (intentIdBySession.get(activeIntent.sessionId) === activeIntent.intentId) {
-        intentIdBySession.delete(activeIntent.sessionId);
-      }
-      recordSessionResult(activeIntent.sessionId, 'hardware_uid_not_found', {
-        intentId: activeIntent.intentId,
-        mode: 'identify',
-        uid,
-        deviceId: cleanDevice,
-        message: notFoundMsg,
-      });
+    activeIntent.state = 'COMPLETED';
+    intentsById.delete(activeIntent.intentId);
+    if (intentIdBySession.get(activeIntent.sessionId) === activeIntent.intentId) {
+      intentIdBySession.delete(activeIntent.sessionId);
     }
+    recordSessionResult(activeIntent.sessionId, 'hardware_uid_not_found', {
+      intentId: activeIntent.intentId,
+      mode: 'identify',
+      state: 'COMPLETED',
+      uid,
+      deviceId: cleanDevice,
+      message: notFoundMsg,
+    });
 
     return cacheResult({
       ok: false,
       mode: scanMode,
+      state: 'COMPLETED',
       found: false,
       status: 'not_found',
       code: 'UID_NOT_FOUND',
       uid,
       message: notFoundMsg,
     });
+  }
+
+  async function confirmHardwareAssignment({ intentId = null, productId, uid: rawUid, sessionId, userId }) {
+    pruneExpired();
+    const uid = normalizeHardwareUid(rawUid);
+    if (!isValidHardwareUid(uid)) {
+      const err = new Error('Valid RFID UID is required.');
+      err.status = 400;
+      throw err;
+    }
+
+    const intent = intentId ? intentsById.get(String(intentId)) || null : null;
+    if (intent && intent.sessionId !== sessionId) {
+      const err = new Error('Scan intent does not belong to this session.');
+      err.status = 403;
+      throw err;
+    }
+
+    const targetProductId = Number(productId || intent?.productId);
+    const product = await adb.get(PRODUCT_LOOKUP_SQL, [targetProductId]);
+    if (!product) {
+      const err = new Error('Target product not found.');
+      err.status = 404;
+      throw err;
+    }
+
+    const cleanDevice = intent?.deviceId || 'ESP32-RC522-01';
+    const nowIso = new Date().toISOString();
+    let regLog = { id: null, scanned_at: nowIso };
+
+    await adb.transaction(async (tx) => {
+      const existingMapping = await tx.get(
+        `
+        SELECT h.id, h.uid, h.product_id, h.status, p.name AS product_name, p.sku AS product_sku, p.deleted_at
+        FROM hardware_rfid_uids h
+        LEFT JOIN products p ON p.id = h.product_id
+        WHERE h.uid = ?
+      `,
+        [uid]
+      );
+
+      if (
+        existingMapping &&
+        existingMapping.status === 'assigned' &&
+        existingMapping.deleted_at === null &&
+        Number(existingMapping.product_id) !== Number(product.id)
+      ) {
+        const err = new Error(`RFID tag UID ${uid} is already assigned to "${existingMapping.product_name}" (${existingMapping.product_sku}).`);
+        err.status = 409;
+        err.code = 'UID_ALREADY_ASSIGNED';
+        throw err;
+      }
+
+      await tx.run(
+        `
+        UPDATE hardware_rfid_uids
+        SET status = 'retired', updated_at = ?
+        WHERE product_id = ? AND uid != ? AND status = 'assigned'
+      `,
+        [nowIso, product.id, uid]
+      );
+
+      if (existingMapping) {
+        await tx.run(
+          `
+          UPDATE hardware_rfid_uids
+          SET product_id = ?,
+              reader_device_id = ?,
+              status = 'assigned',
+              assigned_by_user_id = ?,
+              assigned_at = ?,
+              last_scanned_at = ?,
+              updated_at = ?
+          WHERE id = ?
+        `,
+          [product.id, cleanDevice, userId ?? null, nowIso, nowIso, nowIso, existingMapping.id]
+        );
+      } else {
+        await tx.run(
+          `
+          INSERT INTO hardware_rfid_uids (
+            uid, tag_technology, product_id, reader_device_id, status, assigned_by_user_id, last_scanned_at
+          )
+          VALUES (?, 'HF_MIFARE_UID', ?, ?, 'assigned', ?, ?)
+        `,
+          [uid, product.id, cleanDevice, userId ?? null, nowIso]
+        );
+      }
+
+      regLog = await logScan(
+        {
+          uid,
+          scanMode: 'register',
+          deviceId: cleanDevice,
+          productId: product.id,
+          sessionId: sessionId ?? null,
+          userId: userId ?? null,
+          resultStatus: 'assigned',
+          message: `Confirmed assignment of UID ${uid} to ${product.name} (${product.sku})`,
+        },
+        tx
+      );
+    });
+
+    await recordAudit(adb, {
+      actorUserId: userId ?? null,
+      action: 'hardware_uid.registered',
+      resourceType: 'product',
+      resourceId: product.id,
+      metadata: { uid, deviceId: cleanDevice, sku: product.sku, intentId: intent?.intentId || null },
+    });
+
+    if (intent) {
+      intent.state = 'COMPLETED';
+      intentsById.delete(intent.intentId);
+      if (intentIdBySession.get(sessionId) === intent.intentId) {
+        intentIdBySession.delete(sessionId);
+      }
+    }
+
+    const payload = {
+      intentId: intent?.intentId || null,
+      mode: 'register',
+      state: 'COMPLETED',
+      uid,
+      deviceId: cleanDevice,
+      product: { ...product, hardware_uid: uid },
+    };
+    if (sessionId) {
+      recordSessionResult(sessionId, 'hardware_uid_registered', payload);
+    }
+    broadcastHardwareScan({
+      id: regLog.id,
+      uid,
+      deviceId: cleanDevice,
+      scanMode: 'register',
+      resultStatus: 'assigned',
+      sessionRecorded: false,
+      product,
+      message: `Assigned UID ${uid} to ${product.name} (${product.sku})`,
+      scannedAt: regLog.scanned_at,
+    });
+
+    return { ok: true, mode: 'register', state: 'COMPLETED', status: 'assigned', uid, sessionRecorded: false, product: payload.product };
   }
 
   async function unassignProductUid({ productId, actorUserId = null }) {
@@ -704,7 +872,9 @@ export function createHardwareUidService(db, { wsService = null, logger = null }
     startScanIntent,
     cancelScanIntent,
     getActiveIntent,
+    getDeviceScanCommand,
     processHardwareUidScan,
+    confirmHardwareAssignment,
     unassignProductUid,
     getLiveHardwareFeed,
     recordHeartbeat,

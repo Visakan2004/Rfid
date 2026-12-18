@@ -14,7 +14,7 @@ function isValidApiKey(provided, expected) {
 const scanIntentSchema = z.object({
   mode: z.enum(['register', 'identify']),
   productId: z.coerce.number().int().positive().nullable().optional(),
-  ttlSec: z.coerce.number().int().min(10).max(180).optional(),
+  ttlSec: z.coerce.number().int().min(1).max(180).optional(),
 });
 
 const uidScanSchema = z.object({
@@ -22,6 +22,13 @@ const uidScanSchema = z.object({
   deviceId: z.string().trim().max(64).optional(),
   trigger: z.enum(['button', 'auto', 'manual']).optional(),
   requestId: z.string().trim().min(4).max(128).optional(),
+  intentId: z.string().trim().min(4).max(128).optional(),
+});
+
+const assignConfirmSchema = z.object({
+  intentId: z.string().trim().min(4).max(128).nullable().optional(),
+  productId: z.coerce.number().int().positive(),
+  uid: z.string().trim().min(4).max(64),
 });
 
 const heartbeatSchema = z.object({
@@ -103,6 +110,34 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
     }
   });
 
+  // Browser: confirm detected RFID UID assignment to product
+  router.post('/assign-confirm', authenticate, verifyCsrf, requirePermission('products.manage'), async (req, res, next) => {
+    try {
+      const parsed = assignConfirmSchema.parse(req.body || {});
+      const result = await hardwareUidService.confirmHardwareAssignment({
+        intentId: parsed.intentId ?? null,
+        productId: parsed.productId,
+        uid: parsed.uid,
+        sessionId: req.auth.session.id,
+        userId: req.auth.user.id,
+      });
+      return res.json(result);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // ESP32 Hardware: poll for active scan command (strict manual scan control)
+  router.get('/device-command', (req, res, next) => {
+    const apiKey = req.get('x-rfid-api-key');
+    if (isValidApiKey(apiKey, config.rfidApiKey)) {
+      return res.json(hardwareUidService.getDeviceScanCommand());
+    }
+    return authenticate(req, res, () =>
+      requirePermission('rfid.ingest')(req, res, () => res.json(hardwareUidService.getDeviceScanCommand()))
+    );
+  });
+
   // ESP32 Hardware: submit scanned RC522 UID (authenticated via X-RFID-API-Key or logged-in rfid.ingest)
   router.post('/uid-scan', (req, res, next) => {
     const apiKey = req.get('x-rfid-api-key');
@@ -110,7 +145,13 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
       try {
         const parsed = uidScanSchema.parse(req.body);
         const result = await hardwareUidService.processHardwareUidScan(parsed);
-        const httpStatus = result.ok ? 200 : result.status === 'conflict' ? 409 : result.status === 'not_found' ? 404 : 400;
+        const httpStatus = result.ok
+          ? 200
+          : result.status === 'conflict' || result.status === 'no_active_intent'
+            ? 409
+            : result.status === 'not_found'
+              ? 404
+              : 400;
         return res.status(httpStatus).json(result);
       } catch (err) {
         return next(err);
@@ -137,14 +178,18 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
     }
   });
 
-  // ESP32 Hardware: periodic heartbeat + server health check
+  // ESP32 Hardware: periodic heartbeat + server health check + active scan command
   router.post('/heartbeat', (req, res, next) => {
     const apiKey = req.get('x-rfid-api-key');
     const handleHeartbeat = () => {
       try {
         const parsed = heartbeatSchema.parse(req.body || {});
         const hb = hardwareUidService.recordHeartbeat(parsed);
-        return res.json({ ok: true, ...hb });
+        return res.json({
+          ok: true,
+          ...hb,
+          activeIntent: hardwareUidService.getDeviceScanCommand(),
+        });
       } catch (err) {
         return next(err);
       }

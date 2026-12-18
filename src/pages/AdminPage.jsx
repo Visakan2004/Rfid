@@ -21,6 +21,7 @@ import {
   Shirt,
   Tag,
   Trash2,
+  Unlink,
   Upload,
   Zap,
 } from 'lucide-react';
@@ -184,6 +185,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
   const [editingDress, setEditingDress] = useState(null);
   const [savingDress, setSavingDress] = useState(false);
   const [confirmArchiveDress, setConfirmArchiveDress] = useState(null);
+  const [confirmUnassignHardware, setConfirmUnassignHardware] = useState(null);
   const [selectedProductId, setSelectedProductId] = useState(null);
   const [hwScanModal, setHwScanModal] = useState({ open: false, mode: 'identify', intent: null, product: null });
   const [dressForm, setDressForm] = useState({
@@ -615,6 +617,19 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
       loadData();
     } catch (err) {
       toast.error('Archive failed', err.message);
+    }
+  }
+
+  async function confirmUnassign() {
+    if (!confirmUnassignHardware) return;
+    try {
+      await apiRequest(`/api/rfid/hardware/uids/product/${confirmUnassignHardware.id}`, { method: 'DELETE' });
+      toast.success('RFID Unassigned', `Hardware RFID UID retired from ${confirmUnassignHardware.name}.`);
+      setConfirmUnassignHardware(null);
+      refreshCatalog();
+      loadData();
+    } catch (err) {
+      toast.error('Unassign failed', err.message);
     }
   }
 
@@ -1331,8 +1346,9 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                 className="h-8 px-2.5 text-[12px] font-medium bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[#172033]"
               >
                 <option value="">All RFID Status</option>
-                <option value="assigned">RFID Assigned</option>
-                <option value="unassigned">RFID Unassigned</option>
+                <option value="assigned">Assigned</option>
+                <option value="unassigned">Unassigned</option>
+                <option value="retired">Retired</option>
               </select>
 
               {(catFilter || subcatFilter || colorFilter || sizeFilter || fabricFilter || priceRange || rfidFilter || demographicFilter || search) && (
@@ -1513,18 +1529,26 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                     key: 'tag_epcs',
                     label: 'RFID Status',
                     render: (d) => (
-                      <div className="flex flex-wrap items-center gap-1">
-                        {d.hardware_uid && (
-                          <StatusBadge status="online" label={`UID: ${d.hardware_uid}`} />
-                        )}
-                        {d.tag_count > 0 && (
-                          <StatusBadge
-                            status="online"
-                            label={`${d.tag_count} EPC${d.tag_count > 1 ? 's' : ''}`}
-                          />
-                        )}
-                        {!d.hardware_uid && !(d.tag_count > 0) && (
-                          <StatusBadge status="neutral" label="Unassigned" />
+                      <div className="flex flex-col gap-1">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {d.hardware_uid ? (
+                            <StatusBadge status="online" label={`Assigned · ${d.hardware_uid}`} />
+                          ) : d.hardware_uid_status === 'Retired' ? (
+                            <StatusBadge status="offline" label="Retired" />
+                          ) : !(d.tag_count > 0) ? (
+                            <StatusBadge status="neutral" label="Unassigned" />
+                          ) : null}
+                          {d.tag_count > 0 && (
+                            <StatusBadge
+                              status="online"
+                              label={`${d.tag_count} EPC${d.tag_count > 1 ? 's' : ''}`}
+                            />
+                          )}
+                        </div>
+                        {d.hardware_uid_last_scanned_at && (
+                          <span className="text-[10px] text-[#64748B]">
+                            Last scan: {new Date(d.hardware_uid_last_scanned_at).toLocaleDateString()}
+                          </span>
                         )}
                       </div>
                     ),
@@ -1543,6 +1567,17 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
                         >
                           <Radio className="w-4 h-4 text-[#2864DC]" />
                         </Button>
+                        {d.hardware_uid && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label="Unassign RFID Tag"
+                            title="Unassign Hardware RFID Tag"
+                            onClick={() => setConfirmUnassignHardware(d)}
+                          >
+                            <Unlink className="w-4 h-4 text-[#D97706]" />
+                          </Button>
+                        )}
                         <label className="w-8 h-8 rounded-lg hover:bg-[#EFF6FF] text-[#64748B] hover:text-[#2563EB] cursor-pointer flex items-center justify-center transition-colors" title="Upload product image">
                           <Upload className="w-4 h-4" />
                           <input
@@ -2112,6 +2147,16 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
         title="Archive Product"
         description={`Archive "${confirmArchiveDress?.name}" (${confirmArchiveDress?.sku})? Historical interaction metrics remain preserved.`}
         confirmLabel="Archive Product"
+        destructive
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmUnassignHardware)}
+        onClose={() => setConfirmUnassignHardware(null)}
+        onConfirm={confirmUnassign}
+        title="Unassign Hardware RFID Tag"
+        description={`Unassign hardware UID "${confirmUnassignHardware?.hardware_uid}" from "${confirmUnassignHardware?.name}" (${confirmUnassignHardware?.sku})? Historical scan logs and interaction sessions remain preserved, and the tag status will become Retired.`}
+        confirmLabel="Unassign RFID"
         destructive
       />
 
