@@ -29,7 +29,14 @@ import { createHardwareUidRoutes } from './routes/hardwareUidRoutes.js';
 import { createSupabaseStorageService } from './services/supabaseStorageService.js';
 import { createBackupService } from './services/backupService.js';
 
-export function createApp({ db, config, logger, wsService = null, storageService: customStorageService = null }) {
+export function createApp({
+  db,
+  config,
+  logger,
+  wsService = null,
+  storageService: customStorageService = null,
+  readiness = { ready: true, error: null },
+}) {
   const app = express();
 
   app.set('trust proxy', 1);
@@ -96,7 +103,36 @@ export function createApp({ db, config, logger, wsService = null, storageService
     res.json({
       status: 'ok',
       service: 'rfid-interaction-analytics',
+      dbReady: Boolean(readiness?.ready),
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/ready', (req, res) => {
+    if (readiness?.ready) {
+      return res.json({
+        status: 'ready',
+        service: 'rfid-interaction-analytics',
+        dbReady: true,
+        dialect: db?.dialect || config.dbClient,
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return res.status(503).json({
+      status: 'not_ready',
+      service: 'rfid-interaction-analytics',
+      dbReady: false,
+      message: readiness?.error ? 'Database initialization failed.' : 'Database initialization in progress.',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Block database-dependent API routes until database initialization completes
+  app.use('/api', (req, res, next) => {
+    if (readiness?.ready) return next();
+    return res.status(503).json({
+      error: 'SERVICE_UNAVAILABLE',
+      message: 'Service is starting up and waiting for database readiness. Please retry shortly.',
     });
   });
 

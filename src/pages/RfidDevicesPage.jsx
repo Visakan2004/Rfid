@@ -34,12 +34,28 @@ function formatShortTime(ts) {
 
 export default function RfidDevicesPage() {
   const navigate = useNavigate();
-  const { subscribe } = useWebSocket();
+  const { subscribe, status: wsStatus } = useWebSocket();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+
+  const [hwFeed, setHwFeed] = useState(null);
+  const [hwLoading, setHwLoading] = useState(true);
+  const [hwError, setHwError] = useState('');
+
+  const loadHardwareFeed = useCallback(async () => {
+    setHwError('');
+    try {
+      const feed = await apiRequest('/api/rfid/hardware/live-feed?limit=20', { timeoutMs: 25000 });
+      setHwFeed(feed);
+    } catch (err) {
+      setHwError(err?.message || 'Unable to load live hardware feed.');
+    } finally {
+      setHwLoading(false);
+    }
+  }, []);
 
   const loadOverview = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -58,14 +74,68 @@ export default function RfidDevicesPage() {
 
   useEffect(() => {
     loadOverview(false);
-  }, [loadOverview]);
+    loadHardwareFeed();
+  }, [loadOverview, loadHardwareFeed]);
 
   useEffect(() => {
     const unsub1 = subscribe('rfid:reader_status', () => loadOverview(true));
     const unsub2 = subscribe('rfid:event', () => loadOverview(true));
+    const unsub3 = subscribe('hardware_uid_scan', (msg) => {
+      const scan = msg?.payload;
+      if (!scan?.uid) return;
+      setHwLoading(false);
+      setHwError('');
+      setHwFeed((prev) => {
+        const prevScans = prev?.recentScans || [];
+        const deduped = prevScans.filter((s) => !(s.id && scan.id && s.id === scan.id));
+        const nextScans = [scan, ...deduped].slice(0, 20);
+        const prevSum = prev?.summary || { totalScans: 0, registeredScans: 0, unregisteredScans: 0, assignedTagsCount: 0 };
+        const isReg = Boolean(scan.isRegistered);
+        const isUnreg = scan.resultStatus === 'not_found';
+        return {
+          device: {
+            name: 'ESP32 + RC522',
+            deviceId: scan.deviceId || prev?.device?.deviceId || 'ESP32-RC522-01',
+            status: 'Online',
+            isOnline: true,
+            lastScanAt: scan.scannedAt,
+            lastSuccessfulScanAt: isReg ? scan.scannedAt : prev?.device?.lastSuccessfulScanAt || null,
+          },
+          summary: {
+            ...prevSum,
+            totalScans: Number(prevSum.totalScans || 0) + 1,
+            registeredScans: Number(prevSum.registeredScans || 0) + (isReg ? 1 : 0),
+            unregisteredScans: Number(prevSum.unregisteredScans || 0) + (isUnreg ? 1 : 0),
+          },
+          recentScans: nextScans,
+        };
+      });
+    });
+    const unsub4 = subscribe('hardware_uid_heartbeat', (msg) => {
+      const hb = msg?.payload;
+      if (!hb?.deviceId) return;
+      setHwFeed((prev) => ({
+        device: {
+          name: 'ESP32 + RC522',
+          deviceId: hb.deviceId,
+          status: 'Online',
+          isOnline: true,
+          heartbeatActive: true,
+          rc522Connected: Boolean(hb.rc522Connected),
+          rssi: hb.rssi ?? prev?.device?.rssi ?? null,
+          lastHeartbeatAt: hb.lastHeartbeatAt,
+          lastScanAt: prev?.device?.lastScanAt || null,
+          lastSuccessfulScanAt: prev?.device?.lastSuccessfulScanAt || null,
+        },
+        summary: prev?.summary || { totalScans: 0, registeredScans: 0, unregisteredScans: 0, assignedTagsCount: 0 },
+        recentScans: prev?.recentScans || [],
+      }));
+    });
     return () => {
       unsub1();
       unsub2();
+      unsub3();
+      unsub4();
     };
   }, [subscribe, loadOverview]);
 
@@ -118,7 +188,15 @@ export default function RfidDevicesPage() {
         title="RFID Devices"
         subtitle="Manage garment tracking and smart mirror devices in your store."
         actions={
-          <Button variant="secondary" icon={RefreshCw} loading={refreshing} onClick={() => loadOverview(true)}>
+          <Button
+            variant="secondary"
+            icon={RefreshCw}
+            loading={refreshing}
+            onClick={() => {
+              loadOverview(true);
+              loadHardwareFeed();
+            }}
+          >
             Refresh
           </Button>
         }
@@ -243,6 +321,125 @@ export default function RfidDevicesPage() {
               </div>
             </Card>
           )}
+
+          {/* LIVE RFID HARDWARE (Physical ESP32 + RC522 UID Feed — Separate from UHF EPC Analytics) */}
+          <Card
+            title="LIVE RFID HARDWARE"
+            subtitle="Physical ESP32 + RC522 reader telemetry and recent tag scans"
+            action={
+              <StatusBadge
+                status={hwFeed?.device?.isOnline ? 'online' : 'offline'}
+                label={hwFeed?.device?.isOnline ? 'Online' : 'Offline'}
+              />
+            }
+          >
+            {hwLoading && (
+              <div className="py-6 text-[13px] text-[#64748B]">Loading live RFID hardware status...</div>
+            )}
+            {!hwLoading && hwError && (
+              <ErrorState message={hwError} onRetry={loadHardwareFeed} />
+            )}
+            {!hwLoading && !hwError && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#F6F8FC] border border-[#E5EAF1] text-[#172B4D]">
+                    <span className="text-[#718096]">Device:</span>
+                    <strong>ESP32 + RC522</strong>
+                  </span>
+                  <StatusBadge
+                    status={hwFeed?.device?.isOnline ? 'online' : 'offline'}
+                    label={`ESP32 + RC522: ${hwFeed?.device?.isOnline ? 'Online' : 'Offline'}`}
+                  />
+                  <StatusBadge status="online" label="Backend API: Connected" />
+                  <StatusBadge
+                    status={wsStatus === 'connected' ? 'online' : 'warning'}
+                    label={`WebSocket: ${wsStatus === 'connected' ? 'Live' : 'Disconnected'}`}
+                  />
+                  <StatusBadge status="online" label="Database Sync: Active" />
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="rounded-lg bg-[#F6F8FC] border border-[#E5EAF1] p-3.5">
+                    <div className="text-[12px] text-[#718096]">Last Successful Scan</div>
+                    <div className="text-[14px] font-semibold text-[#172B4D] mt-1">
+                      {formatShortTime(hwFeed?.device?.lastSuccessfulScanAt)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[#F6F8FC] border border-[#E5EAF1] p-3.5">
+                    <div className="text-[12px] text-[#718096]">Total Hardware Scans</div>
+                    <div className="text-[18px] font-bold text-[#172B4D] tabular-nums mt-0.5">
+                      {Number(hwFeed?.summary?.totalScans || 0).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[#F6F8FC] border border-[#E5EAF1] p-3.5">
+                    <div className="text-[12px] text-[#718096]">Registered Scans</div>
+                    <div className="text-[18px] font-bold text-[#15966A] tabular-nums mt-0.5">
+                      {Number(hwFeed?.summary?.registeredScans || 0).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[#F6F8FC] border border-[#E5EAF1] p-3.5">
+                    <div className="text-[12px] text-[#718096]">Unregistered Scans</div>
+                    <div className="text-[18px] font-bold text-[#D99020] tabular-nums mt-0.5">
+                      {Number(hwFeed?.summary?.unregisteredScans || 0).toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+
+                {(hwFeed?.recentScans || []).length === 0 ? (
+                  <EmptyState
+                    compact
+                    title="No physical RFID scans recorded yet"
+                    description="Tap an RFID card on the ESP32 + RC522 reader to see live scan activity here."
+                  />
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[12.5px]">
+                      <thead>
+                        <tr className="bg-[#F8FAFC] border-y border-[#E2E8F0] text-[#475569]">
+                          <th className="py-2.5 px-3 font-semibold">UID</th>
+                          <th className="py-2.5 px-3 font-semibold">Product</th>
+                          <th className="py-2.5 px-3 font-semibold">Status</th>
+                          <th className="py-2.5 px-3 font-semibold">Device</th>
+                          <th className="py-2.5 px-3 font-semibold text-right">Scan Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#F1F5F9]">
+                        {(hwFeed?.recentScans || []).map((scan, idx) => (
+                          <tr key={scan.id || `${scan.uid}-${scan.scannedAt}-${idx}`} className="hover:bg-[#F8FAFC] transition-colors">
+                            <td className="py-2.5 px-3 font-mono font-medium text-[#172B4D] whitespace-nowrap">
+                              {scan.uid}
+                            </td>
+                            <td className="py-2.5 px-3 text-[#172B4D]">
+                              {scan.productName ? (
+                                <span>
+                                  <span className="font-medium">{scan.productName}</span>
+                                  {scan.sku && <span className="text-[#718096] ml-1.5 text-[11.5px]">({scan.sku})</span>}
+                                </span>
+                              ) : (
+                                <span className="text-[#718096]">Unassigned tag</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <StatusBadge
+                                status={scan.isRegistered ? 'online' : 'warning'}
+                                label={scan.isRegistered ? 'Registered' : 'Unregistered'}
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-[12px] text-[#475569] whitespace-nowrap">
+                              {scan.deviceId}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-[#64748B] whitespace-nowrap">
+                              {formatShortTime(scan.scannedAt)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
 
           {/* Recent Activity */}
           <Card

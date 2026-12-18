@@ -991,7 +991,7 @@ export function createAnalyticsService(db) {
       GROUP BY p.id, p.sku, p.name, p.department, p.brand, p.material, p.available_sizes, p.stock_status,
                c.id, c.name, p.subcategory, p.dress_type, p.size, p.dress_size, p.color, p.dress_color,
                p.unit_price, p.image_url, p.created_at
-      ORDER BY sessions DESC, avg_duration_sec DESC
+      ORDER BY sessions DESC, avg_duration_sec DESC, p.name ASC, p.id ASC
       LIMIT 42
     `, curSessW.params)).map((r) => ({
       ...r,
@@ -2105,7 +2105,7 @@ export function createAnalyticsService(db) {
       GROUP BY p.id, p.sku, p.name, p.unit_price, p.is_active, p.image_url, p.department, c.department,
                p.brand, p.material, p.available_sizes, p.stock_status, p.subcategory, p.dress_type,
                p.size, p.dress_size, p.color, p.dress_color, c.id, c.name, st.name, z.name
-      ORDER BY sessions DESC, avg_duration_sec DESC, p.name ASC
+      ORDER BY sessions DESC, avg_duration_sec DESC, p.name ASC, p.id ASC, p.name ASC
     `, [...curW.params, ...prodParams])).map((r) => ({
       ...r,
       unit_price: Number(r.unit_price || 0),
@@ -3623,7 +3623,7 @@ export function createAnalyticsService(db) {
         WHERE ${zoneFilterSql} AND (${curW.where}${hourClauseSess})
         GROUP BY p.id, p.sku, p.name, COALESCE(p.color, p.dress_color), COALESCE(p.size, p.dress_size),
                  p.department, c.name, p.selling_price_inr
-        ORDER BY sessions DESC, avg_duration_sec DESC
+        ORDER BY sessions DESC, avg_duration_sec DESC, p.name ASC, p.id ASC
         LIMIT 6
       `, [...spec.rawCodes, ...curW.params, ...hourParams])).map((pr) => {
         const pos = posByProdMap.get(pr.id);

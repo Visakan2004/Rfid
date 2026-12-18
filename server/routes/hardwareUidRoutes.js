@@ -21,6 +21,13 @@ const uidScanSchema = z.object({
   uid: z.string().trim().min(4).max(64),
   deviceId: z.string().trim().max(64).optional(),
   trigger: z.enum(['button', 'auto', 'manual']).optional(),
+  requestId: z.string().trim().min(4).max(128).optional(),
+});
+
+const heartbeatSchema = z.object({
+  deviceId: z.string().trim().max(64).optional(),
+  rc522Connected: z.boolean().optional(),
+  rssi: z.number().finite().optional(),
 });
 
 export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUidService }) {
@@ -116,6 +123,39 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
 
     return authenticate(req, res, () =>
       verifyCsrf(req, res, () => requirePermission('rfid.ingest')(req, res, handleScan))
+    );
+  });
+
+  // Browser: live physical ESP32 + RC522 hardware feed (strictly separate from UHF EPC analytics)
+  router.get('/live-feed', authenticate, requirePermission('rfid.view'), async (req, res, next) => {
+    try {
+      const limit = Number(req.query.limit || 20);
+      const feed = await hardwareUidService.getLiveHardwareFeed({ limit });
+      return res.json(feed);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // ESP32 Hardware: periodic heartbeat + server health check
+  router.post('/heartbeat', (req, res, next) => {
+    const apiKey = req.get('x-rfid-api-key');
+    const handleHeartbeat = () => {
+      try {
+        const parsed = heartbeatSchema.parse(req.body || {});
+        const hb = hardwareUidService.recordHeartbeat(parsed);
+        return res.json({ ok: true, ...hb });
+      } catch (err) {
+        return next(err);
+      }
+    };
+
+    if (isValidApiKey(apiKey, config.rfidApiKey)) {
+      return handleHeartbeat();
+    }
+
+    return authenticate(req, res, () =>
+      verifyCsrf(req, res, () => requirePermission('rfid.ingest')(req, res, handleHeartbeat))
     );
   });
 

@@ -185,9 +185,56 @@ export default function ExecutiveDashboard() {
   useEffect(() => {
     const unsub1 = subscribe('rfid:reader_status', () => loadDashboard(true));
     const unsub2 = subscribe('simulation:state', () => loadDashboard(true));
+    const unsub3 = subscribe('hardware_uid_scan', (msg) => {
+      const scan = msg?.payload;
+      if (!scan?.sessionRecorded || !scan?.productId) return;
+
+      // Optimistically update affected product session count & re-sort Top Five Ranking immediately
+      setData((prev) => {
+        const list = prev?.charts?.productRanking;
+        if (!Array.isArray(list)) return prev;
+        const pid = Number(scan.productId);
+        const found = list.some((p) => Number(p.id) === pid);
+        const nextList = (
+          found
+            ? list.map((p) => (Number(p.id) === pid ? { ...p, sessions: Number(p.sessions || 0) + 1 } : p))
+            : [
+                ...list,
+                {
+                  id: pid,
+                  name: scan.productName || 'Tagged Garment',
+                  sku: scan.sku || '',
+                  department: scan.department || 'women',
+                  sessions: 1,
+                  avg_duration_sec: 0,
+                },
+              ]
+        )
+          .sort(
+            (a, b) =>
+              Number(b.sessions || 0) - Number(a.sessions || 0) ||
+              Number(b.avg_duration_sec || 0) - Number(a.avg_duration_sec || 0) ||
+              String(a.name || '').localeCompare(String(b.name || '')) ||
+              Number(a.id || 0) - Number(b.id || 0)
+          )
+          .map((item, idx) => ({ ...item, rank: idx + 1 }));
+
+        return {
+          ...prev,
+          charts: {
+            ...prev.charts,
+            productRanking: nextList,
+          },
+        };
+      });
+
+      // Refresh full executive analytics in background for DB-backed consistency
+      loadDashboard(true);
+    });
     return () => {
       unsub1();
       unsub2();
+      unsub3();
     };
   }, [subscribe, loadDashboard]);
 
