@@ -93,6 +93,10 @@ test('Overhead RFID Intelligence (SkaniXa ZX-OH) & Simplified 8-Item Navigation 
     assert.ok(layoutSrc.includes("e.key === 'Escape'"));
     assert.ok(layoutSrc.includes('ADMIN_NAV'), 'Administration links should be accessible via User Profile menu');
     assert.ok(layoutSrc.includes('SETTINGS_NAV'), 'Settings links should be accessible via User Profile menu');
+    assert.ok(nav.ADMIN_NAV.items.some((i) => i.path === '/admin/backups'), 'ADMIN_NAV must include Database Backups');
+    assert.equal(nav.findBreadcrumb('/admin/backups').page, 'Database Backups');
+    assert.equal(nav.findBreadcrumb('/analytics/sales').page, 'Sales & POS Conversion');
+    assert.equal(nav.findBreadcrumb('/settings/pos').page, 'POS Integration');
   });
 
   await t.test('Overhead RFID generates deterministic mock entities (8 zones, 4-8 readers, 360 products, >=30d data) and 4 essential KPIs', async () => {

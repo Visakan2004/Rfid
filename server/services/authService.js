@@ -23,8 +23,12 @@ export function createAuthService(db, config, logger) {
     return bcrypt.compareSync(plainText, hash);
   }
 
+  async function verifyPasswordAsync(plainText, hash) {
+    return bcrypt.compare(plainText, hash);
+  }
+
   async function getUserAuthContext(userId) {
-    const user = await adb.get(
+    const userQuery = adb.get(
       `
       SELECT u.id, u.username, u.email, u.full_name, u.status, u.assigned_store_id,
              u.last_login_at, u.preferences_json, u.created_at, s.name AS assigned_store_name
@@ -34,10 +38,7 @@ export function createAuthService(db, config, logger) {
     `,
       [userId]
     );
-
-    if (!user) return null;
-
-    const roles = await adb.all(
+    const rolesQuery = adb.all(
       `
       SELECT r.id, r.name, r.slug
       FROM roles r
@@ -47,8 +48,7 @@ export function createAuthService(db, config, logger) {
     `,
       [userId]
     );
-
-    const permissionsRows = await adb.all(
+    const permsQuery = adb.all(
       `
       SELECT DISTINCT p.code
       FROM permissions p
@@ -59,6 +59,10 @@ export function createAuthService(db, config, logger) {
     `,
       [userId]
     );
+
+    const [user, roles, permissionsRows] = await Promise.all([userQuery, rolesQuery, permsQuery]);
+
+    if (!user) return null;
 
     const ROLE_LABELS = {
       super_admin: 'Owner',
@@ -81,7 +85,9 @@ export function createAuthService(db, config, logger) {
   }
 
   async function login({ identifier, password, rememberMe = false, ipAddress = 'unknown', userAgent = '' }) {
+    const loginStartMs = Date.now();
     const normalized = String(identifier || '').trim().toLowerCase();
+    const lookupStartMs = Date.now();
     const user = await adb.get(
       `
       SELECT id, username, email, full_name, password_hash, status, assigned_store_id,
@@ -91,45 +97,50 @@ export function createAuthService(db, config, logger) {
     `,
       [normalized, normalized]
     );
+    const userLookupMs = Date.now() - lookupStartMs;
 
     const now = new Date();
     const nowIso = now.toISOString();
 
     if (!user) {
-      await adb.run(
-        `
-        INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
-        VALUES (?, ?, 0, 'invalid_credentials')
-      `,
-        [normalized, ipAddress]
-      );
-      await recordAudit(adb, {
-        actorEmail: normalized,
-        action: 'auth.login_failed',
-        resourceType: 'auth',
-        ipAddress,
-        metadata: { reason: 'user_not_found' },
-      });
+      await Promise.all([
+        adb.run(
+          `
+          INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+          VALUES (?, ?, 0, 'invalid_credentials')
+        `,
+          [normalized, ipAddress]
+        ),
+        recordAudit(adb, {
+          actorEmail: normalized,
+          action: 'auth.login_failed',
+          resourceType: 'auth',
+          ipAddress,
+          metadata: { reason: 'user_not_found' },
+        }),
+      ]);
       return { ok: false, status: 401, code: 'INVALID_CREDENTIALS', message: 'Invalid email/username or password.' };
     }
 
     if (user.status === 'inactive') {
-      await adb.run(
-        `
-        INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
-        VALUES (?, ?, 0, 'account_inactive')
-      `,
-        [normalized, ipAddress]
-      );
-      await recordAudit(adb, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        action: 'auth.login_failed',
-        resourceType: 'user',
-        resourceId: user.id,
-        ipAddress,
-        metadata: { reason: 'account_inactive' },
-      });
+      await Promise.all([
+        adb.run(
+          `
+          INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+          VALUES (?, ?, 0, 'account_inactive')
+        `,
+          [normalized, ipAddress]
+        ),
+        recordAudit(adb, {
+          actorUserId: user.id,
+          actorEmail: user.email,
+          action: 'auth.login_failed',
+          resourceType: 'user',
+          resourceId: user.id,
+          ipAddress,
+          metadata: { reason: 'account_inactive' },
+        }),
+      ]);
       return { ok: false, status: 403, code: 'ACCOUNT_INACTIVE', message: 'Your account is deactivated. Contact an administrator.' };
     }
 
@@ -157,7 +168,9 @@ export function createAuthService(db, config, logger) {
       }
     }
 
-    const passwordValid = verifyPassword(password, user.password_hash);
+    const verifyStartMs = Date.now();
+    const passwordValid = await verifyPasswordAsync(password, user.password_hash);
+    const passwordVerifyMs = Date.now() - verifyStartMs;
     if (!passwordValid) {
       const nextAttempts = (user.failed_login_attempts || 0) + 1;
       const shouldLock = nextAttempts >= config.lockoutThreshold;
@@ -165,34 +178,34 @@ export function createAuthService(db, config, logger) {
         ? new Date(now.getTime() + config.lockoutDurationMin * 60 * 1000).toISOString()
         : null;
 
-      await adb.run(
-        `
-        UPDATE users
-        SET failed_login_attempts = ?,
-            status = CASE WHEN ? = 1 THEN 'locked' ELSE status END,
-            locked_until = COALESCE(?, locked_until),
-            updated_at = ?
-        WHERE id = ?
-      `,
-        [nextAttempts, shouldLock ? 1 : 0, lockedUntil, nowIso, user.id]
-      );
-
-      await adb.run(
-        `
-        INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
-        VALUES (?, ?, 0, ?)
-      `,
-        [normalized, ipAddress, shouldLock ? 'locked_after_failures' : 'invalid_password']
-      );
-
-      await recordAudit(adb, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        action: shouldLock ? 'auth.account_locked' : 'auth.login_failed',
-        resourceType: 'user',
-        resourceId: user.id,
-        ipAddress,
-        metadata: { attempts: nextAttempts, locked: shouldLock },
+      await adb.transaction(async (tx) => {
+        await tx.run(
+          `
+          UPDATE users
+          SET failed_login_attempts = ?,
+              status = CASE WHEN ? = 1 THEN 'locked' ELSE status END,
+              locked_until = COALESCE(?, locked_until),
+              updated_at = ?
+          WHERE id = ?
+        `,
+          [nextAttempts, shouldLock ? 1 : 0, lockedUntil, nowIso, user.id]
+        );
+        await tx.run(
+          `
+          INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+          VALUES (?, ?, 0, ?)
+        `,
+          [normalized, ipAddress, shouldLock ? 'locked_after_failures' : 'invalid_password']
+        );
+        await recordAudit(tx, {
+          actorUserId: user.id,
+          actorEmail: user.email,
+          action: shouldLock ? 'auth.account_locked' : 'auth.login_failed',
+          resourceType: 'user',
+          resourceId: user.id,
+          ipAddress,
+          metadata: { attempts: nextAttempts, locked: shouldLock },
+        });
       });
 
       if (shouldLock) {
@@ -206,20 +219,8 @@ export function createAuthService(db, config, logger) {
       return { ok: false, status: 401, code: 'INVALID_CREDENTIALS', message: 'Invalid email/username or password.' };
     }
 
-    // Success: reset failure counters and issue session
-    await adb.run(
-      `
-      UPDATE users
-      SET failed_login_attempts = 0,
-          locked_until = NULL,
-          status = 'active',
-          last_login_at = ?,
-          updated_at = ?
-      WHERE id = ?
-    `,
-      [nowIso, nowIso, user.id]
-    );
-
+    // Success: reset failure counters, create session, record audit & load auth context with reduced round-trips
+    const writeStartMs = Date.now();
     const sessionId = generateToken(16);
     const rawSessionToken = generateToken(32);
     const tokenHash = sha256(rawSessionToken);
@@ -229,34 +230,60 @@ export function createAuthService(db, config, logger) {
       : config.sessionTtlHours * 60 * 60 * 1000;
     const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
 
-    await adb.run(
-      `
-      INSERT INTO sessions (id, user_id, token_hash, csrf_token, remember_me, ip_address, user_agent, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `,
-      [sessionId, user.id, tokenHash, csrfToken, rememberMe ? 1 : 0, ipAddress, userAgent.slice(0, 255), expiresAt]
-    );
-
-    await adb.run(
-      `
-      INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
-      VALUES (?, ?, 1, NULL)
-    `,
-      [normalized, ipAddress]
-    );
-
-    await recordAudit(adb, {
-      actorUserId: user.id,
-      actorEmail: user.email,
-      action: 'auth.login_success',
-      resourceType: 'session',
-      resourceId: sessionId,
-      ipAddress,
-      metadata: { rememberMe: Boolean(rememberMe) },
+    await adb.transaction(async (tx) => {
+      await tx.run(
+        `
+        UPDATE users
+        SET failed_login_attempts = 0,
+            locked_until = NULL,
+            status = 'active',
+            last_login_at = ?,
+            updated_at = ?
+        WHERE id = ?
+      `,
+        [nowIso, nowIso, user.id]
+      );
+      await tx.run(
+        `
+        INSERT INTO sessions (id, user_id, token_hash, csrf_token, remember_me, ip_address, user_agent, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+        [sessionId, user.id, tokenHash, csrfToken, rememberMe ? 1 : 0, ipAddress, userAgent.slice(0, 255), expiresAt]
+      );
+      await tx.run(
+        `
+        INSERT INTO login_attempts (identifier, ip_address, success, failure_reason)
+        VALUES (?, ?, 1, NULL)
+      `,
+        [normalized, ipAddress]
+      );
+      await recordAudit(tx, {
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'auth.login_success',
+        resourceType: 'session',
+        resourceId: sessionId,
+        ipAddress,
+        metadata: { rememberMe: Boolean(rememberMe) },
+      });
     });
 
     const authUser = await getUserAuthContext(user.id);
-    logger?.info('User logged in', { userId: user.id, email: user.email });
+    const sessionAndContextMs = Date.now() - writeStartMs;
+    const totalMs = Date.now() - loginStartMs;
+
+    if (totalMs >= 2000) {
+      logger?.warn('Slow login completed', {
+        userId: user.id,
+        dialect: adb.dialect,
+        userLookupMs,
+        passwordVerifyMs,
+        sessionAndContextMs,
+        totalMs,
+      });
+    } else {
+      logger?.info('User logged in', { userId: user.id, totalMs });
+    }
 
     return {
       ok: true,
@@ -420,7 +447,7 @@ export function createAuthService(db, config, logger) {
   async function changePassword({ userId, currentPassword, newPassword, ipAddress = 'unknown' }) {
     const user = await adb.get(`SELECT id, email, password_hash FROM users WHERE id = ? AND deleted_at IS NULL`, [userId]);
     if (!user) return { ok: false, status: 404, message: 'User not found.' };
-    if (!verifyPassword(currentPassword, user.password_hash)) {
+    if (!(await verifyPasswordAsync(currentPassword, user.password_hash))) {
       return { ok: false, status: 400, message: 'Current password is incorrect.' };
     }
     const nowIso = new Date().toISOString();
@@ -445,6 +472,7 @@ export function createAuthService(db, config, logger) {
   return {
     hashPassword,
     verifyPassword,
+    verifyPasswordAsync,
     getUserAuthContext,
     login,
     validateSession,

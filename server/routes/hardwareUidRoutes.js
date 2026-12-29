@@ -62,6 +62,9 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
         }
       });
     } catch (err) {
+      if (err?.status) {
+        return res.status(err.status).json({ error: err.code || 'REQUEST_ERROR', message: err.message });
+      }
       return next(err);
     }
   });
@@ -93,6 +96,9 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
       `);
       return res.json({ items });
     } catch (err) {
+      if (err?.status) {
+        return res.status(err.status).json({ error: err.code || 'REQUEST_ERROR', message: err.message });
+      }
       return next(err);
     }
   });
@@ -106,6 +112,9 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
       });
       return res.json({ ok: true, retiredCount });
     } catch (err) {
+      if (err?.status) {
+        return res.status(err.status).json({ error: err.code || 'REQUEST_ERROR', message: err.message });
+      }
       return next(err);
     }
   });
@@ -123,6 +132,9 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
       });
       return res.json(result);
     } catch (err) {
+      if (err?.status) {
+        return res.status(err.status).json({ error: err.code || 'REQUEST_ERROR', message: err.message });
+      }
       return next(err);
     }
   });
@@ -174,6 +186,9 @@ export function createHardwareUidRoutes({ db, config, authMiddleware, hardwareUi
       const feed = await hardwareUidService.getLiveHardwareFeed({ limit });
       return res.json(feed);
     } catch (err) {
+      if (err?.status) {
+        return res.status(err.status).json({ error: err.code || 'REQUEST_ERROR', message: err.message });
+      }
       return next(err);
     }
   });

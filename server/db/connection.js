@@ -271,8 +271,8 @@ export function openAsyncDatabase(options = {}) {
     dbPath = ':memory:',
     databaseUrl = '',
     maxPool = 10,
-    connectionTimeoutMillis = 30000,
-    queryTimeoutMs = 20000,
+    connectionTimeoutMillis = 15000,
+    queryTimeoutMs = 15000,
   } = options;
   if (dbClient === 'postgres') {
     if (!databaseUrl) {

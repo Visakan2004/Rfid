@@ -1454,7 +1454,7 @@ export default function AdminPage({ mode = 'users', defaultDepartment = '' }) {
               <DataTable
                 searchValue={search}
                 onSearchChange={(val) => { setSearch(val); setPage(1); }}
-                searchPlaceholder="Search product name, SKU, RFID tag EPC, brand, or colour..."
+                searchPlaceholder="Search name, SKU, RFID, brand, colour..."
                 rows={dresses}
                 onRowClick={(d) => openDressHistory(d.id)}
                 columns={[

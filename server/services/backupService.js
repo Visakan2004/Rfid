@@ -62,7 +62,7 @@ export function createBackupService({ db, config, storageService, logger = null 
         objectPath = `postgres/${fileName}`;
         contentType = 'application/json; charset=utf-8';
       } else {
-        const sqliteHandle = adb.sqliteDb || db;
+        const sqliteHandle = adb.raw || adb.sqliteDb || db;
         sqliteHandle.exec(`VACUUM INTO '${tempPath.replaceAll('\\', '/')}'`);
         buffer = fs.readFileSync(tempPath);
         objectPath = `sqlite/${fileName}`;
@@ -181,11 +181,22 @@ export function createBackupService({ db, config, storageService, logger = null 
       if (!sha256 || sha256 !== expectedSha) {
         throw new AppError(422, 'BACKUP_CORRUPTED', 'PostgreSQL snapshot SHA-256 checksum verification failed.');
       }
-      const tables = Object.keys(parsed.tables || {});
+      if (parsed.format !== 'stylehub-postgres-snapshot-v1' || !parsed.tables || typeof parsed.tables !== 'object' || Array.isArray(parsed.tables)) {
+        throw new AppError(422, 'BACKUP_INVALID_SCHEMA', 'Invalid PostgreSQL snapshot format or tables container.');
+      }
+      const tables = Object.keys(parsed.tables);
       const requiredTables = ['products', 'rfid_tags', 'rfid_events', 'users', 'stores'];
       const missingTables = requiredTables.filter((t) => !tables.includes(t));
       if (missingTables.length > 0) {
         throw new AppError(422, 'BACKUP_INVALID_SCHEMA', `Missing core tables: ${missingTables.join(', ')}`);
+      }
+      for (const tbl of tables) {
+        if (!Array.isArray(parsed.tables[tbl])) {
+          throw new AppError(422, 'BACKUP_CORRUPTED', `Snapshot table "${tbl}" is not a valid row array.`);
+        }
+        if (parsed.tableCounts && Number(parsed.tableCounts[tbl]) !== parsed.tables[tbl].length) {
+          throw new AppError(422, 'BACKUP_CORRUPTED', `Snapshot row count mismatch for table "${tbl}".`);
+        }
       }
       const counts = {
         products: (parsed.tables.products || []).length,

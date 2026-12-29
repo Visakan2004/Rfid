@@ -1,51 +1,52 @@
-/* StyleHub — Design System 1.0 Tokens */
+/* StyleHub — RetailPulse Enterprise Design System Tokens */
 :root {
   /* Core Brand & Surfaces */
-  --sh-blue-primary: #2864DC;
-  --sh-blue-hover: #1E52BA;
-  --sh-blue-pale: #EAF1FF;
-  --sh-navy: #172B4D;
+  --sh-blue-primary: #2563EB;
+  --sh-blue-hover: #1D4ED8;
+  --sh-blue-pale: #EFF6FF;
+  --sh-navy: #0F172A;
+  --sh-sidebar: #0F172A;
   --sh-surface: #FFFFFF;
-  --sh-bg-page: #F6F8FC;
-  --sh-border: #E5EAF1;
-  --sh-border-subtle: #EEF2F7;
+  --sh-bg-page: #F8FAFC;
+  --sh-border: #E2E8F0;
+  --sh-border-subtle: #F1F5F9;
 
   /* Semantic Colours (Restrained usage) */
-  --sh-success: #15966A;
-  --sh-success-bg: #ECFDF5;
-  --sh-success-border: #A7F3D0;
-  --sh-warning: #D99020;
+  --sh-success: #16A34A;
+  --sh-success-bg: #F0FDF4;
+  --sh-success-border: #BBF7D0;
+  --sh-warning: #D97706;
   --sh-warning-bg: #FFFBEB;
   --sh-warning-border: #FDE68A;
-  --sh-error: #DC4C4C;
+  --sh-error: #DC2626;
   --sh-error-bg: #FEF2F2;
   --sh-error-border: #FECACA;
-  --sh-info: #2864DC;
-  --sh-info-bg: #EAF1FF;
-  --sh-info-border: #C7DAFC;
-  --sh-neutral: #718096;
+  --sh-info: #2563EB;
+  --sh-info-bg: #EFF6FF;
+  --sh-info-border: #BFDBFE;
+  --sh-neutral: #64748B;
 
   /* Legacy Aliases */
-  --blue-primary: #2864DC;
-  --blue-royal: #1E52BA;
-  --blue-accent: #3B76EC;
-  --blue-light: #EAF1FF;
-  --blue-hover: #DCE8FF;
-  --bg-main: #F6F8FC;
-  --bg-secondary: #F6F8FC;
+  --blue-primary: #2563EB;
+  --blue-royal: #1D4ED8;
+  --blue-accent: #3B82F6;
+  --blue-light: #EFF6FF;
+  --blue-hover: #DBEAFE;
+  --bg-main: #F8FAFC;
+  --bg-secondary: #F8FAFC;
   --bg-nav: #FFFFFF;
   --bg-card: #FFFFFF;
   --bg-input: #FFFFFF;
-  --text-primary: #172B4D;
-  --text-secondary: #718096;
+  --text-primary: #0F172A;
+  --text-secondary: #64748B;
   --text-muted: #94A3B8;
-  --border-default: #E5EAF1;
-  --border-light: #EEF2F7;
-  --border-focus: #2864DC;
-  --status-success: #15966A;
-  --status-warning: #D99020;
-  --status-error: #DC4C4C;
-  --status-info: #2864DC;
+  --border-default: #E2E8F0;
+  --border-light: #F1F5F9;
+  --border-focus: #2563EB;
+  --status-success: #16A34A;
+  --status-warning: #D97706;
+  --status-error: #DC2626;
+  --status-info: #2563EB;
 
   /* Typography */
   --sh-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;

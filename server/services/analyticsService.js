@@ -185,13 +185,12 @@ export function calcGrowthPct(current, previous) {
   return Number((((current - previous) / previous) * 100).toFixed(1));
 }
 
-// SQL filter clause for active Men's & Women's fashion products
+// SQL filter clause matching rows linked to a product record (preserves archived products for historical analytics)
 const ACTIVE_FASHION_EXISTS = (alias) => `
   EXISTS (
     SELECT 1
     FROM products pr
     WHERE pr.id = ${alias}.product_id
-      AND pr.deleted_at IS NULL
   )
 `;
 
@@ -247,7 +246,7 @@ export function createAnalyticsService(db) {
     for (const d of deptList) {
       if (d === 'kids') {
         if (kidsDemographic) out.add(kidsDemographic);
-        else ['boys', 'girls', 'baby', 'kids'].forEach((k) => out.add(k));
+        else['boys', 'girls', 'baby', 'kids'].forEach((k) => out.add(k));
       } else if (['men', 'women', 'boys', 'girls', 'baby'].includes(d)) {
         out.add(d);
       }
@@ -578,14 +577,9 @@ export function createAnalyticsService(db) {
       catClauses.push('p.store_id = ?');
       catParams.push(filters.storeId);
     }
-    if (filters.department) {
-      catClauses.push('p.department = ?');
-      catParams.push(filters.department);
-    }
-    if (filters.categoryId) {
-      catClauses.push('p.category_id = ?');
-      catParams.push(filters.categoryId);
-    }
+    const catAttrSub = buildProductAttributeSql(filters, 'p');
+    catClauses.push(...catAttrSub.clauses);
+    catParams.push(...catAttrSub.params);
 
     const totalCatalogProducts = Number((await adb.get(`
       SELECT COUNT(*) AS cnt
@@ -755,6 +749,7 @@ export function createAnalyticsService(db) {
         COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units,
         COUNT(DISTINCT CASE WHEN pt.quantity > 0 THEN COALESCE(pt.rfid_tag_id, pt.product_id) ELSE NULL END) AS unique_garments_sold,
         COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.amount ELSE 0 END), 0) AS total_revenue,
+        COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.amount) ELSE 0 END), 0) AS returned_amount,
         SUM(CASE WHEN pt.product_id IS NULL OR pt.rfid_tag_id IS NULL THEN 1 ELSE 0 END) AS unmatched_transactions,
         MAX(pt.purchased_at) AS latest_verified_at
       FROM pos_transactions pt
@@ -766,6 +761,7 @@ export function createAnalyticsService(db) {
       returned_units: Number(verifiedPosRowRaw?.returned_units || 0),
       unique_garments_sold: Number(verifiedPosRowRaw?.unique_garments_sold || 0),
       total_revenue: Number(verifiedPosRowRaw?.total_revenue || 0),
+      returned_amount: Number(verifiedPosRowRaw?.returned_amount || 0),
       unmatched_transactions: Number(verifiedPosRowRaw?.unmatched_transactions || 0),
       latest_verified_at: verifiedPosRowRaw?.latest_verified_at || null,
     };
@@ -780,6 +776,7 @@ export function createAnalyticsService(db) {
         COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS units_sold,
         COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS returned_units,
         COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.amount ELSE 0 END), 0) AS total_revenue,
+        COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.amount) ELSE 0 END), 0) AS returned_amount,
         SUM(CASE WHEN pt.data_source = 'imported' THEN 1 ELSE 0 END) AS imported_count
       FROM pos_transactions pt
       WHERE pt.is_simulated = 1 AND ${posWhere}
@@ -790,6 +787,7 @@ export function createAnalyticsService(db) {
       units_sold: Number(simPosRowRaw?.units_sold || 0),
       returned_units: Number(simPosRowRaw?.returned_units || 0),
       total_revenue: Number(simPosRowRaw?.total_revenue || 0),
+      returned_amount: Number(simPosRowRaw?.returned_amount || 0),
       imported_count: Number(simPosRowRaw?.imported_count || 0),
     };
     const simPosCount = simPosRow.cnt;
@@ -846,6 +844,9 @@ export function createAnalyticsService(db) {
       netUnitsSold: simNetUnitsSold,
       returnRatePct: simReturnRatePct,
       totalRevenue: Number((simPosRow?.total_revenue || 0).toFixed(2)),
+      grossRevenue: Number((simPosRow?.total_revenue || 0).toFixed(2)),
+      returnedAmount: Number((simPosRow?.returned_amount || 0).toFixed(2)),
+      netRevenue: Number(Math.max(0, (simPosRow?.total_revenue || 0) - (simPosRow?.returned_amount || 0)).toFixed(2)),
       importedRowsCount: simPosRow?.imported_count || 0,
     };
     const verifiedUnitsSold = verifiedPosRow?.units_sold || 0;
@@ -865,6 +866,9 @@ export function createAnalyticsService(db) {
       salesTransactions: hasVerifiedPos ? (verifiedPosRow?.sales_transactions || 0) : null,
       uniqueGarmentsSold: hasVerifiedPos ? (verifiedPosRow?.unique_garments_sold || 0) : null,
       totalRevenue: hasVerifiedPos ? Number((verifiedPosRow?.total_revenue || 0).toFixed(2)) : null,
+      grossRevenue: hasVerifiedPos ? Number((verifiedPosRow?.total_revenue || 0).toFixed(2)) : null,
+      returnedAmount: hasVerifiedPos ? Number((verifiedPosRow?.returned_amount || 0).toFixed(2)) : null,
+      netRevenue: hasVerifiedPos ? Number(Math.max(0, (verifiedPosRow?.total_revenue || 0) - (verifiedPosRow?.returned_amount || 0)).toFixed(2)) : null,
       returnedUnits: hasVerifiedPos ? verifiedReturnedUnits : null,
       netUnitsSold: hasVerifiedPos ? verifiedNetUnitsSold : null,
       returnRatePct: hasVerifiedPos ? verifiedReturnRatePct : null,
@@ -875,26 +879,44 @@ export function createAnalyticsService(db) {
       simulatedPosCount: simPosCount,
     };
 
-    // Try-on Conversion Rate: POS-matched fitting-room sessions / qualified fitting-room sessions * 100
+    // Try-on Conversion Rate: mutually exclusive fitting-room sessions matched to a subsequent POS sale
+    // Excludes direct-rack/checkout SOLD sessions that had no fitting-room try-on; numerator is strictly a subset of denominator.
     let tryOnConversionRate = null;
     let prevTryOnConversionRate = null;
     let matchedFittingSessions = 0;
-    const qualifiedFittingSessions = current.triedCount;
-    if ((hasVerifiedPos || hasSimulatedPos) && qualifiedFittingSessions > 0) {
+    let qualifiedFittingSessions = 0;
+    if (hasVerifiedPos || hasSimulatedPos) {
       const curSessInfo = buildSessionWhere(filters, range.startIso, range.endIso, 's');
-      const matchedRow = await adb.get(`
-        SELECT COUNT(DISTINCT s.id) AS cnt
+      const tryOnScopeSql = `(
+        s.outcome = 'TRIED'
+        OR (
+          s.outcome = 'SOLD'
+          AND EXISTS (
+            SELECT 1 FROM store_zones z
+            WHERE z.id = s.store_zone_id AND z.zone_type = 'fitting_room'
+          )
+        )
+      )`;
+      const convAgg = await adb.get(`
+        SELECT
+          COUNT(DISTINCT s.id) AS eligible_sessions,
+          COUNT(DISTINCT CASE
+            WHEN s.rfid_tag_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM pos_transactions pt
+              WHERE pt.is_simulated = ? AND pt.quantity > 0 AND pt.rfid_tag_id = s.rfid_tag_id
+                AND pt.purchased_at >= s.first_detected_at
+            ) THEN s.id
+            ELSE NULL
+          END) AS matched_sessions
         FROM interaction_sessions s
         WHERE ${curSessInfo.where}
-          AND s.outcome IN ('TRIED', 'SOLD') AND s.rfid_tag_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM pos_transactions pt
-            WHERE pt.is_simulated = ? AND pt.quantity > 0 AND pt.rfid_tag_id = s.rfid_tag_id
-              AND pt.purchased_at >= s.first_detected_at
-          )
-      `, [...curSessInfo.params, hasVerifiedPos ? 0 : 1]);
-      matchedFittingSessions = Number(matchedRow?.cnt || 0);
-      tryOnConversionRate = Number(((matchedFittingSessions / qualifiedFittingSessions) * 100).toFixed(1));
+          AND ${tryOnScopeSql}
+      `, [hasVerifiedPos ? 0 : 1, ...curSessInfo.params]);
+      qualifiedFittingSessions = Number(convAgg?.eligible_sessions || 0);
+      matchedFittingSessions = Number(convAgg?.matched_sessions || 0);
+      if (qualifiedFittingSessions > 0) {
+        tryOnConversionRate = Number(((matchedFittingSessions / qualifiedFittingSessions) * 100).toFixed(1));
+      }
     }
 
     // Sell-through Rate: Net Units Sold / Opening Sellable Inventory * 100
@@ -1048,7 +1070,7 @@ export function createAnalyticsService(db) {
     `, curSessW.params)).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
     // Department comparison across consolidated Men's, Women's & Kids' Wear + internal Boys/Girls/Baby breakdown
-    const deptBaseFilters = { ...filters, department: '', kidsDemographic: '', categoryId: null, subcategory: '', productId: null };
+    const deptBaseFilters = { ...filters, department: '', departments: [], kidsDemographic: '', categoryId: null, categoryIds: [], subcategory: '', subcategories: [], productId: null };
     const [
       menMetrics, womenMetrics, kidsMetrics, boysMetrics, girlsMetrics, babyMetrics,
       prevMen, prevWomen, prevKids, prevBoys, prevGirls, prevBaby,
@@ -1910,18 +1932,21 @@ export function createAnalyticsService(db) {
       avg_duration_sec: Number(r.avg_duration_sec || 0),
     }));
 
-    const posWhere = ['purchased_at >= ?', 'purchased_at <= ?'];
+    const posWhere = ['pt.purchased_at >= ?', 'pt.purchased_at <= ?', 'pt.quantity > 0'];
     const posParams = [range.startIso, range.endIso];
+    appendProductAttributeFilters(posWhere, posParams, filters, 'pt');
     if (filters.storeId) {
-      posWhere.push('store_id = ?');
+      posWhere.push('pt.store_id = ?');
       posParams.push(filters.storeId);
     }
     if (filters.dataSource === 'live' || filters.dataSource === 'physical') {
-      posWhere.push("pipeline = 'physical'");
+      posWhere.push('pt.is_simulated = 0');
     } else if (filters.dataSource === 'simulated') {
-      posWhere.push("pipeline = 'synthetic'");
+      posWhere.push('pt.is_simulated = 1');
+    } else if (filters.dataSource === 'imported') {
+      posWhere.push("pt.data_source = 'imported'");
     }
-    const posPurchases = Number((await adb.get(`SELECT COUNT(*) AS cnt FROM pos_transactions WHERE ${posWhere.join(' AND ')}`, posParams))?.cnt || 0);
+    const posPurchases = Number((await adb.get(`SELECT COUNT(DISTINCT pt.transaction_ref) AS cnt FROM pos_transactions pt WHERE ${posWhere.join(' AND ')}`, posParams))?.cnt || 0);
     const deepEngagements = current.mediumCount + current.longCount;
 
     const funnel = [
@@ -2129,17 +2154,28 @@ export function createAnalyticsService(db) {
       `, prevW.params)).map((r) => [r.product_id, Number(r.sessions || 0)])
     );
 
+    const posProdClauses = ['pt.purchased_at >= ?', 'pt.purchased_at <= ?', 'pt.product_id IS NOT NULL'];
+    const posProdParams = [range.startIso, range.endIso];
+    if (filters.storeId) {
+      posProdClauses.push('pt.store_id = ?');
+      posProdParams.push(filters.storeId);
+    }
+    if (filters.dataSource === 'live' || filters.dataSource === 'physical') {
+      posProdClauses.push('pt.is_simulated = 0');
+    } else if (filters.dataSource === 'simulated') {
+      posProdClauses.push('pt.is_simulated = 1');
+    } else if (filters.dataSource === 'imported') {
+      posProdClauses.push("pt.data_source = 'imported'");
+    }
     const posRows = await adb.all(`
       SELECT pt.product_id,
              COALESCE(SUM(pt.quantity), 0) AS pos_units_sold,
              ${round2('COALESCE(SUM(pt.amount), 0)')} AS pos_sales_inr,
              COUNT(*) AS pos_transactions
       FROM pos_transactions pt
-      WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
-        ${filters.storeId ? 'AND pt.store_id = ?' : ''}
-        AND pt.product_id IS NOT NULL
+      WHERE ${posProdClauses.join(' AND ')}
       GROUP BY pt.product_id
-    `, filters.storeId ? [range.startIso, range.endIso, filters.storeId] : [range.startIso, range.endIso]);
+    `, posProdParams);
     const posMap = new Map(posRows.map((r) => [r.product_id, r]));
     const hasPosRecords = posRows.length > 0;
     const enriched = productRows.map((row, idx) => {
@@ -2148,7 +2184,7 @@ export function createAnalyticsService(db) {
       const sharePct = totalSessions > 0 ? Number(((row.sessions / totalSessions) * 100).toFixed(1)) : 0;
       const tried = row.tried_sessions || 0;
       const posStat = posMap.get(row.id);
-      const sold = Number(posStat?.pos_units_sold || row.sold_count || 0);
+      const sold = posStat ? Math.max(0, Number(posStat.pos_units_sold || 0)) : (row.sold_count || 0);
       const returned = row.returned_count || 0;
       const tryBase = tried + sold;
       const conversionRate = tryBase > 0 && (hasPosRecords || sold > 0)
@@ -2529,6 +2565,8 @@ export function createAnalyticsService(db) {
       storeParams.push(filters.storeId);
     }
 
+    const storeAttrSql = buildProductAttributeSql(filters, 'p');
+    const storeAttrClause = storeAttrSql.clauses.length > 0 ? storeAttrSql.clauses.join(' AND ') : '1=1';
     const baseStores = await adb.all(`
       SELECT st.*,
              (SELECT COUNT(*) FROM store_zones z WHERE z.store_id = st.id AND z.deleted_at IS NULL) AS zone_count,
@@ -2553,12 +2591,12 @@ export function createAnalyticsService(db) {
                SELECT COUNT(DISTINCT p.id)
                FROM products p
                WHERE p.store_id = st.id AND p.deleted_at IS NULL AND p.is_active = 1
-                 AND (${filters.department ? 'p.department = ?' : '1=1'})
+                 AND (${storeAttrClause})
              ) AS tagged_products
       FROM stores st
       WHERE ${storeWhere.join(' AND ')}
       ORDER BY st.id ASC
-    `, [...(filters.department ? [filters.department] : []), ...storeParams]);
+    `, [...storeAttrSql.params, ...storeParams]);
 
     const storeSessionAgg = (await adb.all(`
       SELECT s.store_id,
@@ -2785,6 +2823,33 @@ export function createAnalyticsService(db) {
         WHERE ${curE.where}
       `, curE.params);
 
+      const biDataSourcePosClause =
+        filters.dataSource === 'live' || filters.dataSource === 'physical'
+          ? 'AND pt.is_simulated = 0'
+          : filters.dataSource === 'simulated'
+            ? 'AND pt.is_simulated = 1'
+            : filters.dataSource === 'imported'
+              ? "AND pt.data_source = 'imported'"
+              : '';
+      const biDataSourceMirClause =
+        filters.dataSource === 'live' || filters.dataSource === 'physical'
+          ? 'AND ms.is_simulated = 0'
+          : filters.dataSource === 'simulated'
+            ? 'AND ms.is_simulated = 1'
+            : '';
+      const biDataSourceMeClause =
+        filters.dataSource === 'live' || filters.dataSource === 'physical'
+          ? 'AND me.is_simulated = 0'
+          : filters.dataSource === 'simulated'
+            ? 'AND me.is_simulated = 1'
+            : '';
+      const biDataSourceEvClause =
+        filters.dataSource === 'live' || filters.dataSource === 'physical'
+          ? 'AND e.is_simulated = 0'
+          : filters.dataSource === 'simulated'
+            ? 'AND e.is_simulated = 1'
+            : '';
+
       const mirrorAgg = await adb.get(`
         SELECT
           COUNT(*) AS "mirrorSessions",
@@ -2793,8 +2858,8 @@ export function createAnalyticsService(db) {
         FROM mirror_sessions ms
         JOIN products p ON p.id = ms.product_id
         WHERE ms.session_start >= ? AND ms.session_start <= ?
-          AND p.deleted_at IS NULL
           ${filters.storeId ? 'AND ms.store_id = ?' : ''}
+          ${biDataSourceMirClause}
           ${prodFilterJoin}
       `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]);
 
@@ -2802,12 +2867,16 @@ export function createAnalyticsService(db) {
         SELECT
           COUNT(*) AS "posTransactionsCount",
           COALESCE(SUM(pt.quantity), 0) AS "posUnitsSold",
-          COALESCE(SUM(pt.amount), 0) AS "posRevenueInr"
+          COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.quantity ELSE 0 END), 0) AS "posGrossUnits",
+          COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.quantity) ELSE 0 END), 0) AS "posReturnedUnits",
+          COALESCE(SUM(pt.amount), 0) AS "posRevenueInr",
+          COALESCE(SUM(CASE WHEN pt.quantity > 0 THEN pt.amount ELSE 0 END), 0) AS "posGrossRevenueInr",
+          COALESCE(SUM(CASE WHEN pt.quantity < 0 THEN ABS(pt.amount) ELSE 0 END), 0) AS "posReturnedAmountInr"
         FROM pos_transactions pt
         JOIN products p ON p.id = pt.product_id
         WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
-          AND p.deleted_at IS NULL
           ${filters.storeId ? 'AND pt.store_id = ?' : ''}
+          ${biDataSourcePosClause}
           ${prodFilterJoin}
       `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]);
 
@@ -2816,35 +2885,55 @@ export function createAnalyticsService(db) {
         FROM pos_transactions pt
         JOIN products p ON p.id = pt.product_id
         WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
-          AND p.deleted_at IS NULL
           ${filters.storeId ? 'AND pt.store_id = ?' : ''}
+          ${biDataSourcePosClause}
           ${prodFilterJoin}
       `, [range.prevStartIso, range.prevEndIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]);
 
-      // 2. Department × Category Matrix + Mirror + POS Sales
+      // 2. Department × Category Matrix + Mirror + POS Sales (keyed by dept|demographic|categoryId to prevent double-counting)
+      const deptKeyExpr = `CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END`;
+      const demoKeyExpr = `COALESCE(p.demographic_group, p.department)`;
+
       const posByCatMap = new Map(
         (await adb.all(`
-          SELECT p.category_id, COALESCE(SUM(pt.quantity), 0) AS units, COALESCE(SUM(pt.amount), 0) AS rev
+          SELECT
+            ${deptKeyExpr} AS "mainDepartment",
+            ${demoKeyExpr} AS demographic,
+            p.category_id,
+            COALESCE(SUM(pt.quantity), 0) AS units,
+            COALESCE(SUM(pt.amount), 0) AS rev
           FROM pos_transactions pt
           JOIN products p ON p.id = pt.product_id
-          WHERE pt.purchased_at >= ? AND pt.purchased_at <= ? AND p.deleted_at IS NULL ${prodFilterJoin}
-          GROUP BY p.category_id
-        `, [range.startIso, range.endIso, ...prodFilterParams])).map((r) => [r.category_id, r])
+          WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
+            ${filters.storeId ? 'AND pt.store_id = ?' : ''}
+            ${biDataSourcePosClause}
+            ${prodFilterJoin}
+          GROUP BY ${deptKeyExpr}, ${demoKeyExpr}, p.category_id
+        `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]))
+          .map((r) => [`${r.mainDepartment}|${r.demographic}|${r.category_id}`, r])
       );
       const mirByCatMap = new Map(
         (await adb.all(`
-          SELECT p.category_id, COUNT(*) AS sessions
+          SELECT
+            ${deptKeyExpr} AS "mainDepartment",
+            ${demoKeyExpr} AS demographic,
+            p.category_id,
+            COUNT(*) AS sessions
           FROM mirror_sessions ms
           JOIN products p ON p.id = ms.product_id
-          WHERE ms.session_start >= ? AND ms.session_start <= ? AND p.deleted_at IS NULL ${prodFilterJoin}
-          GROUP BY p.category_id
-        `, [range.startIso, range.endIso, ...prodFilterParams])).map((r) => [r.category_id, Number(r.sessions || 0)])
+          WHERE ms.session_start >= ? AND ms.session_start <= ?
+            ${filters.storeId ? 'AND ms.store_id = ?' : ''}
+            ${biDataSourceMirClause}
+            ${prodFilterJoin}
+          GROUP BY ${deptKeyExpr}, ${demoKeyExpr}, p.category_id
+        `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams]))
+          .map((r) => [`${r.mainDepartment}|${r.demographic}|${r.category_id}`, Number(r.sessions || 0)])
       );
 
       const matrixRows = (await adb.all(`
         SELECT
-          CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END AS "mainDepartment",
-          COALESCE(p.demographic_group, p.department) AS demographic,
+          ${deptKeyExpr} AS "mainDepartment",
+          ${demoKeyExpr} AS demographic,
           c.id AS "categoryId",
           c.name AS "categoryName",
           COUNT(s.id) AS sessions,
@@ -2855,13 +2944,13 @@ export function createAnalyticsService(db) {
         JOIN products p ON p.id = s.product_id
         JOIN product_categories c ON c.id = p.category_id
         WHERE ${curS.where}
-        GROUP BY CASE WHEN COALESCE(p.demographic_group, p.department) IN ('boys', 'girls', 'baby', 'kids') THEN 'kids' ELSE p.department END,
-                 COALESCE(p.demographic_group, p.department), c.id, c.name
+        GROUP BY ${deptKeyExpr}, ${demoKeyExpr}, c.id, c.name
         ORDER BY sessions DESC
         LIMIT 80
       `, curS.params)).map((r) => {
         const sessions = Number(r.sessions || 0);
-        const pos = posByCatMap.get(r.categoryId);
+        const compositeKey = `${r.mainDepartment}|${r.demographic}|${r.categoryId}`;
+        const pos = posByCatMap.get(compositeKey);
         const posUnits = Number(pos?.units || 0);
         return {
           ...r,
@@ -2869,7 +2958,7 @@ export function createAnalyticsService(db) {
           uniqueEpcs: Number(r.uniqueEpcs || 0),
           avgDurationSec: Number(r.avgDurationSec || 0),
           triedSessions: Number(r.triedSessions || 0),
-          mirrorSessions: Number(mirByCatMap.get(r.categoryId) || 0),
+          mirrorSessions: Number(mirByCatMap.get(compositeKey) || 0),
           posUnitsSold: posUnits,
           posRevenueInr: Number(pos?.rev || 0),
           conversionPct: sessions > 0 ? Number(((posUnits / sessions) * 100).toFixed(1)) : 0,
@@ -2905,9 +2994,13 @@ export function createAnalyticsService(db) {
           SELECT pt.product_id, COALESCE(SUM(pt.quantity), 0) AS units, COALESCE(SUM(pt.amount), 0) AS rev
           FROM pos_transactions pt
           JOIN products p ON p.id = pt.product_id
-          WHERE pt.purchased_at >= ? AND pt.purchased_at <= ? AND pt.product_id IS NOT NULL ${prodFilterJoin}
+          WHERE pt.purchased_at >= ? AND pt.purchased_at <= ?
+            AND pt.product_id IS NOT NULL
+            ${filters.storeId ? 'AND pt.store_id = ?' : ''}
+            ${biDataSourcePosClause}
+            ${prodFilterJoin}
           GROUP BY pt.product_id
-        `, [range.startIso, range.endIso, ...prodFilterParams])).map((r) => [r.product_id, r])
+        `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : []), ...prodFilterParams])).map((r) => [r.product_id, r])
       );
 
       const scatterProducts = (await adb.all(`
@@ -3047,11 +3140,14 @@ export function createAnalyticsService(db) {
                ${round1('AVG(e.rssi)')} AS "avgRssi"
         FROM rfid_readers r
         LEFT JOIN store_zones z ON z.id = r.store_zone_id
-        LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id AND e.event_timestamp >= ? AND e.event_timestamp <= ?
+        LEFT JOIN rfid_events e ON e.rfid_reader_id = r.id
+          AND e.event_timestamp >= ? AND e.event_timestamp <= ?
+          ${biDataSourceEvClause}
         WHERE r.deleted_at IS NULL AND r.is_active = 1 AND r.reader_code NOT ${likeOp} 'Mirror%'
+          ${filters.storeId ? 'AND r.store_id = ?' : ''}
         GROUP BY r.id, r.reader_code, r.name, r.status, r.is_live_hardware, z.id, z.code, z.name
         ORDER BY "processedReads" DESC, r.reader_code ASC
-      `, [range.startIso, range.endIso])).map((r) => ({
+      `, [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : [])])).map((r) => ({
         ...r,
         processedReads: Number(r.processedReads || 0),
         repeatedReads: Number(r.repeatedReads || 0),
@@ -3059,21 +3155,32 @@ export function createAnalyticsService(db) {
         avgRssi: r.avgRssi !== null ? Number(r.avgRssi) : null,
       }));
 
+      const meParamsBase = [range.startIso, range.endIso, ...(filters.storeId ? [filters.storeId] : [])];
+      const meRangeWhere = `AND me.event_timestamp >= ? AND me.event_timestamp <= ? ${filters.storeId ? 'AND me.store_id = ?' : ''} ${biDataSourceMeClause}`;
       const mirrorBreakdown = (await adb.all(`
         SELECT r.id AS "mirrorId", r.reader_code AS "mirrorCode", r.name AS "mirrorName", r.status,
                COUNT(DISTINCT ms.id) AS "totalSessions",
                COUNT(DISTINCT ms.rfid_tag_id) AS "uniqueGarments",
                ${round1('COALESCE(AVG(ms.duration_sec), 0)')} AS "avgDurationSec",
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('PRODUCT_DETAILS_SHOWN','PRODUCT_INFO_VIEWED')) AS "productDetailsShown",
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIZE_SELECTED','SIZE_SELECT')) AS "sizeSelections",
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('COLOUR_SELECTED','COLOUR_SELECT')) AS "colourSelections",
-               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIMILAR_ITEM_VIEWED','RECOMMENDATION_VIEW')) AS "recommendationClicks"
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('PRODUCT_DETAILS_SHOWN','PRODUCT_INFO_VIEWED') ${meRangeWhere}) AS "productDetailsShown",
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIZE_SELECTED','SIZE_SELECT') ${meRangeWhere}) AS "sizeSelections",
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('COLOUR_SELECTED','COLOUR_SELECT') ${meRangeWhere}) AS "colourSelections",
+               (SELECT COUNT(*) FROM mirror_events me WHERE me.mirror_code = r.reader_code AND me.event_type IN ('SIMILAR_ITEM_VIEWED','RECOMMENDATION_VIEW') ${meRangeWhere}) AS "recommendationClicks"
         FROM rfid_readers r
-        LEFT JOIN mirror_sessions ms ON ms.mirror_code = r.reader_code AND ms.session_start >= ? AND ms.session_start <= ?
+        LEFT JOIN mirror_sessions ms ON ms.mirror_code = r.reader_code
+          AND ms.session_start >= ? AND ms.session_start <= ?
+          ${filters.storeId ? 'AND ms.store_id = ?' : ''}
+          ${biDataSourceMirClause}
         WHERE r.deleted_at IS NULL AND r.is_active = 1 AND (r.reader_code ${likeOp} 'Mirror%' OR r.model ${likeOp} '%Mirror%')
+          ${filters.storeId ? 'AND r.store_id = ?' : ''}
         GROUP BY r.id, r.reader_code, r.name, r.status
         ORDER BY r.reader_code ASC
-      `, [range.startIso, range.endIso])).map((r) => ({
+      `, [
+        ...meParamsBase, ...meParamsBase, ...meParamsBase, ...meParamsBase,
+        range.startIso, range.endIso,
+        ...(filters.storeId ? [filters.storeId] : []),
+        ...(filters.storeId ? [filters.storeId] : []),
+      ])).map((r) => ({
         ...r,
         totalSessions: Number(r.totalSessions || 0),
         uniqueGarments: Number(r.uniqueGarments || 0),
@@ -3177,12 +3284,17 @@ export function createAnalyticsService(db) {
           uniqueEpcs: Number(evSummary?.uniqueEpcs || sessSummary?.uniqueEpcs || 0),
           avgDurationSec: Number(sessSummary?.avgDurationSec || 0),
           triedSessions: Number(sessSummary?.triedSessions || 0),
-          mirrorSessions: mirrorAgg?.mirrorSessions > 0 ? Number(mirrorAgg.mirrorSessions) : null,
-          mirrorUniqueGarments: mirrorAgg?.mirrorUniqueGarments > 0 ? Number(mirrorAgg.mirrorUniqueGarments) : null,
-          mirrorAvgDurationSec: mirrorAgg?.mirrorSessions > 0 ? Number(mirrorAgg.mirrorAvgDurationSec) : null,
-          posTransactionsCount: posAgg?.posTransactionsCount > 0 ? Number(posAgg.posTransactionsCount) : null,
-          posUnitsSold: posAgg?.posTransactionsCount > 0 ? Number(posAgg.posUnitsSold) : null,
-          posRevenueInr: posAgg?.posTransactionsCount > 0 ? Number(posAgg.posRevenueInr) : null,
+          mirrorSessions: Number(mirrorAgg?.mirrorSessions || 0) > 0 ? Number(mirrorAgg.mirrorSessions) : null,
+          mirrorUniqueGarments: Number(mirrorAgg?.mirrorUniqueGarments || 0) > 0 ? Number(mirrorAgg.mirrorUniqueGarments) : null,
+          mirrorAvgDurationSec: Number(mirrorAgg?.mirrorSessions || 0) > 0 ? Number(mirrorAgg.mirrorAvgDurationSec) : null,
+          posTransactionsCount: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(posAgg.posTransactionsCount) : null,
+          posUnitsSold: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(posAgg.posUnitsSold) : null,
+          posGrossUnits: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(posAgg.posGrossUnits) : null,
+          posReturnedUnits: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(posAgg.posReturnedUnits) : null,
+          posRevenueInr: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(posAgg.posRevenueInr) : null,
+          posGrossRevenueInr: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(posAgg.posGrossRevenueInr) : null,
+          posReturnedAmountInr: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(posAgg.posReturnedAmountInr) : null,
+          posNetRevenueInr: Number(posAgg?.posTransactionsCount || 0) > 0 ? Number(Math.max(0, Number(posAgg.posGrossRevenueInr || 0) - Number(posAgg.posReturnedAmountInr || 0)).toFixed(2)) : null,
           prevPeriod: {
             totalSessions: Number(prevSessSummary?.totalSessions || 0),
             avgDurationSec: Number(prevSessSummary?.avgDurationSec || 0),
@@ -3353,8 +3465,8 @@ export function createAnalyticsService(db) {
     const hasHourFilter = rawFilters.hourFrom !== undefined || rawFilters.hourTo !== undefined;
     const hourClauseSess = hasHourFilter
       ? (adb.dialect === 'postgres'
-          ? ` AND EXTRACT(HOUR FROM s.first_detected_at::timestamptz)::int BETWEEN ? AND ?`
-          : ` AND CAST(strftime('%H', s.first_detected_at) AS INTEGER) BETWEEN ? AND ?`)
+        ? ` AND EXTRACT(HOUR FROM s.first_detected_at::timestamptz)::int BETWEEN ? AND ?`
+        : ` AND CAST(strftime('%H', s.first_detected_at) AS INTEGER) BETWEEN ? AND ?`)
       : '';
     const hourParams = hasHourFilter ? [Math.min(hourFrom, hourTo), Math.max(hourFrom, hourTo)] : [];
     const heatmapMetric = ['interactions', 'qualified', 'avg_duration', 'unique_epcs'].includes(String(rawFilters.heatmapMetric || ''))
@@ -3524,16 +3636,16 @@ export function createAnalyticsService(db) {
         recommendation_interactions: Number(m.recommendation_interactions || 0),
         latestDetectedProduct: latestSess
           ? {
-              productId: latestSess.product_id,
-              name: latestSess.product_name,
-              sku: latestSess.sku,
-              epc: latestSess.tag_epc,
-              color: latestSess.color,
-              size: latestSess.size,
-              sellingPriceInr: latestSess.selling_price_inr,
-              mrpInr: latestSess.mrp_inr,
-              imageUrl: latestSess.image_url,
-            }
+            productId: latestSess.product_id,
+            name: latestSess.product_name,
+            sku: latestSess.sku,
+            epc: latestSess.tag_epc,
+            color: latestSess.color,
+            size: latestSess.size,
+            sellingPriceInr: latestSess.selling_price_inr,
+            mrpInr: latestSess.mrp_inr,
+            imageUrl: latestSess.image_url,
+          }
           : null,
         recentSessions: recentMirrorSessions,
         recentEvents,
@@ -3684,10 +3796,10 @@ export function createAnalyticsService(db) {
 
       const demographicBreakdowns = spec.code === 'KIDS'
         ? {
-            boys: rawZoneRows.find((r) => r.code === 'Z07')?.sessions || 0,
-            girls: rawZoneRows.find((r) => r.code === 'Z08')?.sessions || 0,
-            baby: rawZoneRows.find((r) => r.code === 'Z09')?.sessions || 0,
-          }
+          boys: rawZoneRows.find((r) => r.code === 'Z07')?.sessions || 0,
+          girls: rawZoneRows.find((r) => r.code === 'Z08')?.sessions || 0,
+          baby: rawZoneRows.find((r) => r.code === 'Z09')?.sessions || 0,
+        }
         : undefined;
 
       const readersInArea = await adb.all(`

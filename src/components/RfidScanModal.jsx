@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2, ExternalLink, Radio, RefreshCw, Shirt, X } f
 import { apiRequest } from '../api/client.js';
 import { useWebSocket } from '../context/WebSocketContext.jsx';
 import { DEPARTMENT_LABELS, formatInrPrice, getColourSwatch } from '../utils/catalogueTaxonomy.js';
+import { createHeartbeatWatchdog, HEARTBEAT_TIMEOUT_MS } from '../utils/heartbeatWatchdog.js';
 import { Button, Modal, StatusBadge } from './ui.jsx';
 
 export default function RfidScanModal({
@@ -35,12 +36,13 @@ export default function RfidScanModal({
   }, [targetProduct]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
     setScanState('SCANNING');
     setUid('');
     setMatchedProduct(null);
     setErrorMessage('');
     setConfirming(false);
+    setDeviceOnline(null);
     if (intent?.expiresAt) {
       const diff = Math.max(1, Math.ceil((new Date(intent.expiresAt).getTime() - Date.now()) / 1000));
       setSecondsLeft(diff);
@@ -48,24 +50,30 @@ export default function RfidScanModal({
       setSecondsLeft(60);
     }
 
+    let cancelled = false;
+    const watchdog = createHeartbeatWatchdog({
+      subscribe,
+      timeoutMs: HEARTBEAT_TIMEOUT_MS,
+      onStatusChange: (isOnline) => {
+        if (!cancelled) setDeviceOnline(isOnline);
+      },
+    });
+
     apiRequest('/api/rfid/hardware/live-feed?limit=1')
       .then((feed) => {
-        setDeviceOnline(Boolean(feed?.device?.isOnline));
+        if (!cancelled) {
+          watchdog.seedFromLiveFeed(feed?.device);
+        }
       })
       .catch(() => {
-        setDeviceOnline(false);
+        if (!cancelled) setDeviceOnline(false);
       });
-  }, [open, intent?.intentId, mode]);
 
-  // Listen to live ESP32 heartbeats while modal is open
-  useEffect(() => {
-    if (!open) return undefined;
-    const unsubHb = subscribe('hardware_uid_heartbeat', (msg) => {
-      const hb = msg?.payload;
-      if (hb) setDeviceOnline(Boolean(hb.rc522Connected));
-    });
-    return () => unsubHb();
-  }, [open, subscribe]);
+    return () => {
+      cancelled = true;
+      watchdog.destroy();
+    };
+  }, [open, intent?.intentId, mode, subscribe]);
 
   // Countdown timer while waiting for ESP32 tap
   useEffect(() => {
@@ -225,15 +233,24 @@ export default function RfidScanModal({
         ? `Matched RC522 Tag UID ${uid}`
         : 'Tap a registered garment tag on the ESP32 + RC522 reader';
 
+  const scanStateLabelMap = {
+    SCANNING: 'Waiting for RFID tag',
+    CONFIRMATION_PENDING: 'Confirmation pending',
+    COMPLETED: mode === 'register' ? 'Assignment successful' : 'Interaction recorded',
+    CANCELLED: 'Scan cancelled',
+    EXPIRED: 'Scan expired',
+    ERROR: errorMessage?.toLowerCase().includes('already') ? 'Duplicate UID' : 'Connection / scan error',
+  };
+
   return (
     <Modal open={open} onClose={handleCancel} title={title} subtitle={subtitle} maxWidth="max-w-lg">
       {/* Hardware & Scan State Header */}
       <div className="mb-4 p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 text-[12px]">
         <div className="flex items-center gap-2">
-          <span className="font-semibold text-[#172B4D]">ESP32 + RC522</span>
+          <span className="font-semibold text-[#0F172A]">ESP32 + RC522</span>
           <StatusBadge
             status={deviceOnline === true ? 'online' : deviceOnline === false ? 'offline' : 'neutral'}
-            label={deviceOnline === true ? 'Online' : deviceOnline === false ? 'Device offline.' : 'Checking...'}
+            label={deviceOnline === true ? 'Device Online' : deviceOnline === false ? 'Device Offline' : 'Checking...'}
           />
         </div>
         <div className="flex items-center gap-2">
@@ -244,11 +261,11 @@ export default function RfidScanModal({
                 ? 'online'
                 : scanState === 'CONFIRMATION_PENDING'
                   ? 'warning'
-                  : scanState === 'ERROR' || scanState === 'EXPIRED'
+                  : scanState === 'ERROR' || scanState === 'EXPIRED' || scanState === 'CANCELLED'
                     ? 'offline'
                     : 'info'
             }
-            label={scanState}
+            label={scanStateLabelMap[scanState] || scanState}
           />
         </div>
       </div>

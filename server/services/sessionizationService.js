@@ -312,6 +312,9 @@ function insertNewSession(db, event, previousZoneId, rules, pipeline) {
 }
 
 export function recalculateAllSessions(db, { pipelineFilter = null } = {}) {
+  if (!db || typeof db.prepare !== 'function') {
+    throw new Error('recalculateAllSessions() requires a synchronous SQLite handle; use recalculateAllSessionsAsync() for async/PostgreSQL.');
+  }
   const rules = getSessionizationRules(db);
   return withTransaction(db, () => {
     if (pipelineFilter) {

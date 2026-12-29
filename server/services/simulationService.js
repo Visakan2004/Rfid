@@ -250,6 +250,9 @@ export function createSimulationService(db, { rfidService, wsService = null, log
   }
 
   function ensureLogicalZonesAndVirtualReaders() {
+    if (adb.dialect === 'postgres' || typeof db.prepare !== 'function') {
+      throw new Error('ensureLogicalZonesAndVirtualReaders() is SQLite-only; use ensureLogicalZonesAndVirtualReadersAsync().');
+    }
     const stores = db.prepare('SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC').all();
     if (stores.length === 0) return { stores: [], zonesByStore: {}, virtualReaders: [] };
 
@@ -380,6 +383,9 @@ export function createSimulationService(db, { rfidService, wsService = null, log
   }
 
   function ensure500GarmentCatalog(seed = 20261127) {
+    if (adb.dialect === 'postgres' || typeof db.prepare !== 'function') {
+      throw new Error('ensure500GarmentCatalog() is SQLite-only; PostgreSQL uses migrated catalogue data.');
+    }
     const existingBaselineCount = db.prepare(`
       SELECT COUNT(*) AS cnt FROM products WHERE is_baseline = 1 AND deleted_at IS NULL
     `).get().cnt;
@@ -557,6 +563,9 @@ export function createSimulationService(db, { rfidService, wsService = null, log
   }
 
   function generateHistoricalBaseline({ seed = 20261127, days = 30, signalLossThresholdSec = 90, returnThresholdSec = 120, force = false } = {}) {
+    if (adb.dialect === 'postgres' || typeof db.prepare !== 'function') {
+      throw new Error('generateHistoricalBaseline() is SQLite-only; PostgreSQL preserves migrated historical baseline.');
+    }
     const existingBaseline = db.prepare(`
       SELECT COUNT(*) AS cnt FROM rfid_events WHERE is_baseline = 1 AND pipeline = 'synthetic'
     `).get().cnt;

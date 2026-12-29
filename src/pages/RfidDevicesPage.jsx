@@ -81,7 +81,7 @@ export default function RfidDevicesPage() {
     const unsub1 = subscribe('rfid:reader_status', () => loadOverview(true));
     const unsub2 = subscribe('rfid:event', () => loadOverview(true));
     const unsub3 = subscribe('hardware_uid_scan', (msg) => {
-      const scan = msg?.payload;
+      const scan = msg?.payload || msg;
       if (!scan?.uid) return;
       setHwLoading(false);
       setHwError('');
@@ -112,7 +112,7 @@ export default function RfidDevicesPage() {
       });
     });
     const unsub4 = subscribe('hardware_uid_heartbeat', (msg) => {
-      const hb = msg?.payload;
+      const hb = msg?.payload || msg;
       if (!hb?.deviceId) return;
       setHwFeed((prev) => ({
         device: {

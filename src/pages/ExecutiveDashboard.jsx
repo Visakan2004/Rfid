@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -25,6 +25,7 @@ import { useToast } from '../context/ToastContext.jsx';
 import { useWebSocket } from '../context/WebSocketContext.jsx';
 import DressDetailDrawer from '../components/DressDetailDrawer.jsx';
 import { DEPARTMENT_SHORT_LABELS } from '../utils/catalogueTaxonomy.js';
+import { applyOptimisticRankingUpdate, canOptimisticallyApplyScan, createLatestRequestGuard } from '../utils/liveScanSync.js';
 import {
   BiToolbar,
   Button,
@@ -129,19 +130,28 @@ export default function ExecutiveDashboard() {
   const [eventPage, setEventPage] = useState(1);
   const [inspectedEvent, setInspectedEvent] = useState(null);
 
+  const reqGuardRef = useRef(createLatestRequestGuard());
+  const seenScanKeysRef = useRef(new Set());
   const loadDashboard = useCallback(async (isRefresh = false) => {
+    const seq = reqGuardRef.current.next();
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     setError('');
     try {
       const qs = buildQuery(effectiveFilters);
       const execRes = await apiRequest(`/api/analytics/executive${qs}`);
-      setData(execRes);
+      if (reqGuardRef.current.isCurrent(seq)) {
+        setData(execRes);
+      }
     } catch (err) {
-      setError(err.message);
+      if (reqGuardRef.current.isCurrent(seq)) {
+        setError(err.message);
+      }
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reqGuardRef.current.isCurrent(seq)) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [effectiveFilters]);
 
@@ -150,12 +160,12 @@ export default function ExecutiveDashboard() {
   }, [loadDashboard]);
 
   useEffect(() => {
-    apiRequest('/api/products?pageSize=300')
+    apiRequest('/api/catalog/products?pageSize=300')
       .then((res) => {
         if (Array.isArray(res?.items)) setProductOptions(res.items);
       })
       .catch(() => {});
-    apiRequest('/api/categories')
+    apiRequest('/api/catalog/categories')
       .then((res) => {
         if (Array.isArray(res?.items)) setCategories(res.items);
         else if (Array.isArray(res)) setCategories(res);
@@ -186,49 +196,15 @@ export default function ExecutiveDashboard() {
     const unsub1 = subscribe('rfid:reader_status', () => loadDashboard(true));
     const unsub2 = subscribe('simulation:state', () => loadDashboard(true));
     const unsub3 = subscribe('hardware_uid_scan', (msg) => {
-      const scan = msg?.payload;
+      const scan = msg?.payload || msg;
       if (!scan?.sessionRecorded || !scan?.productId) return;
+      if (effectiveFilters.dataSource === 'simulated') return;
 
-      // Optimistically update affected product session count & re-sort Top Five Ranking immediately
-      setData((prev) => {
-        const list = prev?.charts?.productRanking;
-        if (!Array.isArray(list)) return prev;
-        const pid = Number(scan.productId);
-        const found = list.some((p) => Number(p.id) === pid);
-        const nextList = (
-          found
-            ? list.map((p) => (Number(p.id) === pid ? { ...p, sessions: Number(p.sessions || 0) + 1 } : p))
-            : [
-                ...list,
-                {
-                  id: pid,
-                  name: scan.productName || 'Tagged Garment',
-                  sku: scan.sku || '',
-                  department: scan.department || 'women',
-                  sessions: 1,
-                  avg_duration_sec: 0,
-                },
-              ]
-        )
-          .sort(
-            (a, b) =>
-              Number(b.sessions || 0) - Number(a.sessions || 0) ||
-              Number(b.avg_duration_sec || 0) - Number(a.avg_duration_sec || 0) ||
-              String(a.name || '').localeCompare(String(b.name || '')) ||
-              Number(a.id || 0) - Number(b.id || 0)
-          )
-          .map((item, idx) => ({ ...item, rank: idx + 1 }));
+      if (canOptimisticallyApplyScan(scan, effectiveFilters)) {
+        setData((prev) => applyOptimisticRankingUpdate(prev, scan, seenScanKeysRef.current));
+      }
 
-        return {
-          ...prev,
-          charts: {
-            ...prev.charts,
-            productRanking: nextList,
-          },
-        };
-      });
-
-      // Refresh full executive analytics in background for DB-backed consistency
+      // Always refresh authoritative filtered analytics in background
       loadDashboard(true);
     });
     return () => {
@@ -236,7 +212,7 @@ export default function ExecutiveDashboard() {
       unsub2();
       unsub3();
     };
-  }, [subscribe, loadDashboard]);
+  }, [subscribe, loadDashboard, effectiveFilters]);
 
   async function handleQuickExport() {
     setExporting(true);

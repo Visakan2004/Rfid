@@ -8,6 +8,7 @@ import { runMigrations } from '../server/db/migrate.js';
 import { seedDemoRetailData } from '../server/db/seed.js';
 import { createApp } from '../server/app.js';
 import { createLogger } from '../server/logger.js';
+import { createHeartbeatWatchdog } from '../src/utils/heartbeatWatchdog.js';
 
 function createMemoryEnv() {
   const db = openDatabase(':memory:');
@@ -979,4 +980,139 @@ test('Product edit/archive preserves RFID history, unassign retires UID, cancel 
   } finally {
     env.close();
   }
+});
+
+test('Heartbeat activeIntent reflects SCANNING, CONFIRMATION_PENDING, CANCELLED, EXPIRED and assign-confirm enforces 403/404', async () => {
+  const env = createMemoryEnv();
+  try {
+    const admin = await loginAs(env.baseUrl, 'admin@stylehub.in', 'Admin@1234');
+    const otherUser = await loginAs(env.baseUrl, 'staff@stylehub.in', 'Staff@1234');
+    const prodRes = await fetch(`${env.baseUrl}/api/catalog/products?limit=1`, {
+      headers: { Cookie: admin.cookieHeader },
+    });
+    const { items } = await prodRes.json();
+    const product = items[0];
+    assert.ok(product?.id);
+
+    const postHeartbeat = async () => {
+      const r = await fetch(`${env.baseUrl}/api/rfid/hardware/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-RFID-API-Key': env.config.rfidApiKey },
+        body: JSON.stringify({ deviceId: 'ESP32-RC522-01', rc522Connected: true, rssi: -50 }),
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    // 1. SCANNING -> heartbeat returns active=true
+    const regIntentRes = await fetch(`${env.baseUrl}/api/rfid/hardware/scan-intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: admin.cookieHeader, 'x-csrf-token': admin.csrfToken },
+      body: JSON.stringify({ mode: 'register', productId: product.id, ttlSec: 60 }),
+    });
+    assert.equal(regIntentRes.status, 201);
+    const { intent: regIntent } = await regIntentRes.json();
+
+    const hbScanning = await postHeartbeat();
+    assert.equal(hbScanning.activeIntent.active, true);
+    assert.equal(hbScanning.activeIntent.state, 'SCANNING');
+    assert.equal(hbScanning.activeIntent.intentId, regIntent.intentId);
+
+    // 2. CONFIRMATION_PENDING -> heartbeat returns active=false
+    const detRes = await fetch(`${env.baseUrl}/api/rfid/hardware/uid-scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-RFID-API-Key': env.config.rfidApiKey },
+      body: JSON.stringify({ uid: '1234ABCD', deviceId: 'ESP32-RC522-01', trigger: 'auto', intentId: regIntent.intentId }),
+    });
+    assert.equal(detRes.status, 200);
+    assert.equal((await detRes.json()).state, 'CONFIRMATION_PENDING');
+
+    const hbPending = await postHeartbeat();
+    assert.equal(hbPending.activeIntent.active, false);
+
+    // 3. Unauthorized session attempting assign-confirm -> 403
+    const unauthConfirm = await fetch(`${env.baseUrl}/api/rfid/hardware/assign-confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: otherUser.cookieHeader, 'x-csrf-token': otherUser.csrfToken },
+      body: JSON.stringify({ intentId: regIntent.intentId, productId: product.id, uid: '1234ABCD' }),
+    });
+    assert.equal(unauthConfirm.status, 403);
+
+    // 4. Invalid productId on assign-confirm -> 404
+    const badProdConfirm = await fetch(`${env.baseUrl}/api/rfid/hardware/assign-confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: admin.cookieHeader, 'x-csrf-token': admin.csrfToken },
+      body: JSON.stringify({ intentId: regIntent.intentId, productId: 9999999, uid: '1234ABCD' }),
+    });
+    assert.equal(badProdConfirm.status, 404);
+
+    // 5. After cancellation -> heartbeat returns active=false
+    const cancelRes = await fetch(`${env.baseUrl}/api/rfid/hardware/scan-intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: admin.cookieHeader, 'x-csrf-token': admin.csrfToken },
+      body: JSON.stringify({ mode: 'identify', ttlSec: 60 }),
+    });
+    const { intent: cancelIntent } = await cancelRes.json();
+    assert.equal((await postHeartbeat()).activeIntent.active, true);
+
+    await fetch(`${env.baseUrl}/api/rfid/hardware/scan-intent/${cancelIntent.intentId}`, {
+      method: 'DELETE',
+      headers: { Cookie: admin.cookieHeader, 'x-csrf-token': admin.csrfToken },
+    });
+    assert.equal((await postHeartbeat()).activeIntent.active, false);
+
+    // 6. After expiry -> heartbeat returns active=false
+    await fetch(`${env.baseUrl}/api/rfid/hardware/scan-intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: admin.cookieHeader, 'x-csrf-token': admin.csrfToken },
+      body: JSON.stringify({ mode: 'identify', ttlSec: 1 }),
+    });
+    assert.equal((await postHeartbeat()).activeIntent.active, true);
+    await new Promise((r) => setTimeout(r, 1250));
+    assert.equal((await postHeartbeat()).activeIntent.active, false);
+  } finally {
+    env.close();
+  }
+});
+
+test('RfidScanModal heartbeat watchdog marks Online, times out to Offline, recovers Online, and cleans up', async () => {
+  const listeners = new Set();
+  let unsubscribed = false;
+  const statuses = [];
+
+  const subscribe = (eventType, handler) => {
+    assert.equal(eventType, 'hardware_uid_heartbeat');
+    listeners.add(handler);
+    return () => {
+      unsubscribed = true;
+      listeners.delete(handler);
+    };
+  };
+
+  const watchdog = createHeartbeatWatchdog({
+    subscribe,
+    timeoutMs: 80,
+    checkIntervalMs: 25,
+    onStatusChange: (isOnline) => statuses.push(isOnline),
+  });
+
+  // 1. Recent heartbeat -> Online
+  for (const fn of listeners) fn({ rc522Connected: true, rssi: -55 });
+  assert.equal(statuses[statuses.length - 1], true);
+
+  // 2. Missing heartbeat beyond timeout -> Offline
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(statuses[statuses.length - 1], false);
+
+  // 3. New heartbeat restores Online
+  for (const fn of listeners) fn({ payload: { rc522Connected: true, rssi: -52 } });
+  assert.equal(statuses[statuses.length - 1], true);
+
+  // 4. Cleanup clears timers & subscriptions
+  watchdog.destroy();
+  assert.equal(unsubscribed, true);
+  assert.equal(listeners.size, 0);
+  const countAtDestroy = statuses.length;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(statuses.length, countAtDestroy);
 });

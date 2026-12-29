@@ -28,11 +28,11 @@ export function Button({
   ...props
 }) {
   const variants = {
-    primary: 'bg-[#2864DC] text-white hover:bg-[#1E52BA] active:bg-[#18449D] border border-transparent shadow-xs',
-    secondary: 'bg-white text-[#2864DC] hover:bg-[#EAF1FF] active:bg-[#DCE8FF] border border-[#E5EAF1] hover:border-[#2864DC]',
-    tertiary: 'bg-[#F6F8FC] text-[#172B4D] hover:bg-[#EAF1FF] hover:text-[#2864DC] border border-[#E5EAF1] hover:border-[#C7DAFC]',
-    destructive: 'bg-[#FEF2F2] text-[#DC4C4C] hover:bg-[#FEE2E2] active:bg-[#FECACA] border border-[#FECACA]',
-    ghost: 'bg-transparent text-[#718096] hover:text-[#2864DC] hover:bg-[#EAF1FF] border border-transparent',
+    primary: 'bg-[#2563EB] text-white hover:bg-[#1D4ED8] active:bg-[#1E40AF] border border-transparent shadow-xs',
+    secondary: 'bg-white text-[#2563EB] hover:bg-[#EFF6FF] active:bg-[#DBEAFE] border border-[#E2E8F0] hover:border-[#2563EB]',
+    tertiary: 'bg-[#F8FAFC] text-[#0F172A] hover:bg-[#EFF6FF] hover:text-[#2563EB] border border-[#E2E8F0] hover:border-[#BFDBFE]',
+    destructive: 'bg-[#FEF2F2] text-[#DC2626] hover:bg-[#FEE2E2] active:bg-[#FECACA] border border-[#FECACA]',
+    ghost: 'bg-transparent text-[#64748B] hover:text-[#2563EB] hover:bg-[#EFF6FF] border border-transparent',
   };
 
   const sizes = {
@@ -104,15 +104,15 @@ export function Card({ title, subtitle, action, children, className = '', noPadd
 
 export function PageHeader({ title, subtitle, actions = null, badge = null }) {
   return (
-    <div className="mb-5 sm:mb-6 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3 sm:gap-4">
+    <div className="mb-3.5 sm:mb-4 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-2.5 sm:gap-3.5">
       <div className="min-w-0">
-        <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
-          <h1 className="text-[20px] sm:text-[24px] font-[650] tracking-[-0.02em] text-[#172B4D] leading-tight xl:whitespace-nowrap">
+        <div className="flex items-center gap-2 flex-wrap">
+          <h1 className="text-[20px] sm:text-[22px] font-bold tracking-[-0.02em] text-[#0F172A] leading-tight xl:whitespace-nowrap">
             {title}
           </h1>
           {badge}
         </div>
-        {subtitle && <p className="text-[12.5px] sm:text-[13px] text-[#718096] mt-1">{subtitle}</p>}
+        {subtitle && <p className="text-[12.5px] text-[#64748B] mt-0.5 leading-snug">{subtitle}</p>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2 shrink-0 w-full xl:w-auto no-print">{actions}</div>}
     </div>

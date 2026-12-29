@@ -7,4 +7,4 @@ data/
 .env
 logs/
 coverage/
-esp32_stylehub_rfid_firmware/
+esp32_stylehub_rfid_firmware/secrets.h

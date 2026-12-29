@@ -97,17 +97,20 @@ function SidebarNavContent({
                 onClick={onNavigate || undefined}
                 aria-label={item.label}
                 aria-current={active ? 'page' : undefined}
-                className={`flex items-center ${
-                  collapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3 py-3 sm:py-2.5'
-                } min-h-[44px] sm:min-h-0 rounded-lg text-[13px] border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2864DC] ${
+                className={`relative flex items-center ${
+                  collapsed ? 'justify-center px-2 py-2.5' : 'gap-3 px-3 py-2.5'
+                } min-h-[42px] sm:min-h-0 rounded-lg text-[13px] border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] ${
                   active
-                    ? 'bg-[#EAF1FF] text-[#2864DC] border-[#C7DAFC] font-semibold'
-                    : 'bg-transparent border-transparent text-[#172B4D] font-medium hover:bg-[#EAF1FF]/60 hover:text-[#2864DC]'
+                    ? 'bg-[#EFF6FF] text-[#2563EB] border-[#BFDBFE] font-semibold'
+                    : 'bg-transparent border-transparent text-[#0F172A] font-medium hover:bg-[#F8FAFC] hover:text-[#2563EB]'
                 }`}
               >
+                {active && !collapsed && (
+                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[#2563EB]" aria-hidden="true" />
+                )}
                 <Icon
-                  className={`w-[18px] h-[18px] shrink-0 transition-colors ${
-                    active ? 'text-[#2864DC]' : 'text-[#718096] group-hover/nav:text-[#2864DC]'
+                  className={`w-[17px] h-[17px] shrink-0 transition-colors ${
+                    active ? 'text-[#2563EB]' : 'text-[#64748B] group-hover/nav:text-[#2563EB]'
                   }`}
                   aria-hidden="true"
                 />
@@ -368,13 +371,13 @@ export default function Layout({ children }) {
 
               <Link
                 to="/dashboard"
-                className="flex lg:hidden items-center gap-2 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2864DC] rounded-lg pr-1"
+                className="flex lg:hidden items-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] rounded-lg pr-1"
               >
-                <BrandMark size={30} />
-                <span className="font-bold text-[15px] tracking-tight hidden sm:inline">
-                  <span className="text-[#172B4D]">Style</span>
-                  <span className="text-[#2864DC]">Hub</span>
-                </span>
+                <img
+                  src="/images/stylehub-logo.png"
+                  alt="StyleHub"
+                  className="h-7 w-auto max-w-[116px] object-contain object-left select-none"
+                />
               </Link>
 
               <span className="h-5 w-px bg-[#E5EAF1] hidden sm:inline-block lg:hidden shrink-0" aria-hidden="true" />
@@ -658,7 +661,7 @@ export default function Layout({ children }) {
           </header>
 
           {/* Clean Enterprise Workspace */}
-          <main className="flex-1 w-full max-w-[1600px] mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 min-w-0">
+          <main className="flex-1 w-full max-w-[1600px] mx-auto px-3 sm:px-6 lg:px-7 py-3.5 sm:py-5 min-w-0">
             <motion.div
               key={location.pathname}
               initial={{ opacity: 0, y: 4 }}
