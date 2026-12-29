@@ -135,6 +135,8 @@ export const ADMIN_NAV = {
     { label: 'Data Quality', path: '/admin/data-quality', perm: 'rfid.view' },
     { label: 'Dataset Management', path: '/admin/datasets', perm: 'datasets.view' },
     { label: 'Simulation Studio', path: '/admin/simulation', perm: 'rfid.ingest' },
+    { label: 'Database Backups', path: '/admin/backups', perm: 'settings.manage' },
+    { label: 'Reports & Exports', path: '/reports/custom', perm: 'reports.view' },
     { label: 'Audit Logs', path: '/admin/audit-logs', perm: 'admin.audit' },
   ],
 };
@@ -172,6 +174,7 @@ const ROUTE_META = {
   '/analytics/product-engagement': { group: 'Product Interactions', page: 'Engagement Segmentation' },
   '/analytics/funnel': { group: 'Product Interactions', page: 'Product Journey' },
   '/analytics/departments': { group: 'Product Interactions', page: "Men's vs Women's Analytics" },
+  '/analytics/sales': { group: 'Product Interactions', page: 'Sales & POS Conversion' },
   '/analytics/visit-trends': { group: 'Product Interactions', page: 'Interaction Trends' },
 
   '/admin/products': { group: 'Product Management', page: 'Product Catalog' },
@@ -215,10 +218,12 @@ const ROUTE_META = {
   '/admin/stores': { group: 'Administration', page: 'Stores & Zones' },
   '/admin/devices': { group: 'Administration', page: 'RFID Devices' },
   '/admin/audit-logs': { group: 'Administration', page: 'Audit Logs' },
+  '/admin/backups': { group: 'Administration', page: 'Database Backups' },
   '/admin/data-quality': { group: 'Administration', page: 'Data Quality' },
   '/admin/simulation': { group: 'Administration', page: 'Simulation Studio' },
 
   '/settings/general': { group: 'Settings', page: 'General & Store' },
+  '/settings/pos': { group: 'Settings', page: 'POS Integration' },
   '/settings/profile': { group: 'Settings', page: 'My Profile' },
   '/settings/notifications': { group: 'Settings', page: 'Notification Settings' },
   '/settings/analytics': { group: 'Settings', page: 'Analytics Rules' },

@@ -1,15 +1,17 @@
 import crypto from 'node:crypto';
-import { withTransaction } from '../db/connection.js';
-import { getSessionizationRules, processEventIntoSession } from './sessionizationService.js';
-import { createNotification, getNotificationSettings } from './notificationService.js';
+import { ensureAsyncDb } from '../db/connection.js';
+import { getSessionizationRulesAsync, processEventIntoSessionAsync } from './sessionizationService.js';
+import { createNotificationAsync, getNotificationSettingsAsync } from './notificationService.js';
 
 export function createRfidService(db, { wsService = null, logger = null } = {}) {
-  function getReaderThresholds() {
-    const rows = db.prepare(`
+  const adb = ensureAsyncDb(db);
+
+  async function getReaderThresholds() {
+    const rows = await adb.all(`
       SELECT setting_key, setting_value
       FROM system_settings
       WHERE setting_key IN ('reader_warning_threshold_sec', 'reader_offline_threshold_sec', 'signal_loss_threshold_sec', 'duplicate_window_sec')
-    `).all();
+    `);
     const map = Object.fromEntries(rows.map((r) => [r.setting_key, Number(r.setting_value)]));
     return {
       warningSec: Number.isFinite(map.reader_warning_threshold_sec) ? map.reader_warning_threshold_sec : 120,
@@ -26,47 +28,62 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     return d.toISOString();
   }
 
-  function resolveReaderZone(reader, payload) {
+  async function resolveReaderZone(reader, payload) {
     if (!reader) return null;
     const requestedZoneId = payload?.storeZoneId ? Number(payload.storeZoneId) : null;
     const requestedZoneCode = payload?.zoneCode ? String(payload.zoneCode).trim() : '';
 
     if (requestedZoneId) {
-      const assigned = db.prepare(`
+      const assigned = await adb.get(
+        `
         SELECT store_zone_id FROM reader_zone_assignments
         WHERE reader_id = ? AND store_zone_id = ? AND is_active = 1
-      `).get(reader.id, requestedZoneId);
+      `,
+        [reader.id, requestedZoneId]
+      );
       if (assigned) return assigned.store_zone_id;
-      const directZone = db.prepare(`SELECT id FROM store_zones WHERE id = ? AND store_id = ? AND deleted_at IS NULL`).get(requestedZoneId, reader.store_id);
+      const directZone = await adb.get(`SELECT id FROM store_zones WHERE id = ? AND store_id = ? AND deleted_at IS NULL`, [
+        requestedZoneId,
+        reader.store_id,
+      ]);
       if (directZone) return directZone.id;
     }
 
     if (requestedZoneCode) {
-      const zoneByCode = db.prepare(`
+      const zoneByCode = await adb.get(
+        `
         SELECT z.id
         FROM store_zones z
         JOIN reader_zone_assignments rza ON rza.store_zone_id = z.id
         WHERE rza.reader_id = ? AND rza.is_active = 1 AND z.code = ? AND z.deleted_at IS NULL
         LIMIT 1
-      `).get(reader.id, requestedZoneCode);
+      `,
+        [reader.id, requestedZoneCode]
+      );
       if (zoneByCode) return zoneByCode.id;
 
-      const storeZoneByCode = db.prepare(`
+      const storeZoneByCode = await adb.get(
+        `
         SELECT id FROM store_zones WHERE store_id = ? AND code = ? AND deleted_at IS NULL LIMIT 1
-      `).get(reader.store_id, requestedZoneCode);
+      `,
+        [reader.store_id, requestedZoneCode]
+      );
       if (storeZoneByCode) return storeZoneByCode.id;
     }
 
     if (reader.store_zone_id) return reader.store_zone_id;
-    const firstAssigned = db.prepare(`
+    const firstAssigned = await adb.get(
+      `
       SELECT store_zone_id FROM reader_zone_assignments
       WHERE reader_id = ? AND is_active = 1
       ORDER BY priority ASC, id ASC LIMIT 1
-    `).get(reader.id);
+    `,
+      [reader.id]
+    );
     return firstAssigned?.store_zone_id ?? null;
   }
 
-  function ingestEvent(payload, {
+  async function ingestEvent(payload, {
     sourceType = 'http',
     isSimulated = false,
     pipeline = null,
@@ -105,22 +122,28 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       ? String(payload.eventId || payload.eventUid).trim()
       : `EVT-${crypto.createHash('sha256').update(`${tagEpc}|${readerCode}|${normalizedTs}|${antennaPort}`).digest('hex').slice(0, 18).toUpperCase()}`;
 
-    const existing = db.prepare('SELECT id, event_uid, status FROM rfid_events WHERE event_uid = ?').get(eventUid);
+    const existing = await adb.get('SELECT id, event_uid, status FROM rfid_events WHERE event_uid = ?', [eventUid]);
     if (existing) {
       return { ok: true, deduplicated: true, status: 'duplicate', eventId: existing.id, eventUid };
     }
 
-    const reader = db.prepare(`
+    const reader = await adb.get(
+      `
       SELECT id, reader_code, store_id, store_zone_id, is_active, is_live_hardware, integration_mode, pipeline, status
       FROM rfid_readers
       WHERE reader_code = ? AND deleted_at IS NULL
-    `).get(readerCode);
+    `,
+      [readerCode]
+    );
 
-    const tag = db.prepare(`
+    const tag = await adb.get(
+      `
       SELECT id, epc, product_id, store_id, status
       FROM rfid_tags
       WHERE epc = ?
-    `).get(tagEpc);
+    `,
+      [tagEpc]
+    );
 
     const resolvedIsSimulated = isSimulated || sourceType === 'simulator' || reader?.pipeline === 'synthetic';
     const resolvedPipeline = pipeline || (resolvedIsSimulated ? 'synthetic' : 'physical');
@@ -144,18 +167,20 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     }
 
     const storeId = reader?.store_id ?? tag?.store_id ?? null;
-    const storeZoneId = resolveReaderZone(reader, payload);
+    const storeZoneId = await resolveReaderZone(reader, payload);
     const productId = tag?.product_id ?? null;
 
-    const result = withTransaction(db, () => {
-      const info = db.prepare(`
+    const result = await adb.transaction(async (tx) => {
+      const insertSql = `
         INSERT INTO rfid_events (
           event_uid, rfid_tag_id, tag_epc, rfid_reader_id, reader_code,
           store_id, store_zone_id, product_id, rssi, phase_deg, antenna_port,
           event_timestamp, status, event_type, is_simulated, source_type,
           pipeline, simulation_run_id, is_baseline, data_source_label, raw_payload
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+        ${tx.dialect === 'postgres' ? 'RETURNING id' : ''}
+      `;
+      const info = await tx.run(insertSql, [
         eventUid,
         tag?.id ?? null,
         tagEpc,
@@ -176,14 +201,16 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
         simulationRunId ?? null,
         isBaseline ? 1 : 0,
         resolvedLabel,
-        JSON.stringify(payload || {})
-      );
+        JSON.stringify(payload || {}),
+      ]);
 
       const insertedId = Number(info.lastInsertRowid);
-      const insertedEvent = db.prepare('SELECT * FROM rfid_events WHERE id = ?').get(insertedId);
+      const insertedEvent = await tx.get('SELECT * FROM rfid_events WHERE id = ?', [insertedId]);
+      const nowIso = new Date().toISOString();
 
       if (reader && eventStatus !== 'rejected') {
-        db.prepare(`
+        await tx.run(
+          `
           UPDATE rfid_readers
           SET last_event_at = ?,
               last_heartbeat_at = COALESCE(last_heartbeat_at, ?),
@@ -193,25 +220,31 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
                 ELSE status
               END,
               total_events = total_events + 1,
-              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              updated_at = ?
           WHERE id = ?
-        `).run(normalizedTs, normalizedTs, reader.id);
+        `,
+          [normalizedTs, normalizedTs, nowIso, reader.id]
+        );
       }
 
       if (tag && eventStatus !== 'rejected') {
-        db.prepare(`
+        await tx.run(
+          `
           UPDATE rfid_tags
-          SET last_seen_at = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          SET last_seen_at = ?, updated_at = ?
           WHERE id = ?
-        `).run(normalizedTs, tag.id);
+        `,
+          [normalizedTs, nowIso, tag.id]
+        );
       }
 
       let sessionResult = { action: 'skipped' };
       if (eventStatus === 'processed') {
-        sessionResult = processEventIntoSession(db, insertedEvent, rulesOverride);
+        sessionResult = await processEventIntoSessionAsync(tx, insertedEvent, rulesOverride);
       }
 
-      const finalEvent = db.prepare(`
+      const finalEvent = await tx.get(
+        `
         SELECT e.*, p.name AS product_name, p.sku AS product_sku, p.department,
                s.name AS store_name, z.name AS zone_name, z.code AS zone_code, r.name AS reader_name
         FROM rfid_events e
@@ -220,7 +253,9 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
         LEFT JOIN store_zones z ON z.id = e.store_zone_id
         LEFT JOIN rfid_readers r ON r.id = e.rfid_reader_id
         WHERE e.id = ?
-      `).get(insertedId);
+      `,
+        [insertedId]
+      );
 
       return { event: finalEvent, sessionResult };
     });
@@ -240,7 +275,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     };
   }
 
-  function ingestBatch(eventsArray, options = {}) {
+  async function ingestBatch(eventsArray, options = {}) {
     const results = [];
     let processed = 0;
     let duplicates = 0;
@@ -248,7 +283,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     let unmapped = 0;
 
     for (const item of eventsArray) {
-      const res = ingestEvent(item, options);
+      const res = await ingestEvent(item, options);
       results.push(res);
       if (res.status === 'processed') processed += 1;
       else if (res.status === 'duplicate') duplicates += 1;
@@ -266,7 +301,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     };
   }
 
-  function parseCsvAndIngest(csvText, options = {}) {
+  async function parseCsvAndIngest(csvText, options = {}) {
     const lines = String(csvText || '')
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -301,7 +336,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       });
     }
 
-    const summary = ingestBatch(batch, {
+    const summary = await ingestBatch(batch, {
       sourceType: 'csv',
       isSimulated: Boolean(options.isSimulated),
       pipeline: options.isSimulated ? 'synthetic' : 'physical',
@@ -309,23 +344,31 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     return { ok: true, ...summary };
   }
 
-  function recordHeartbeat({ readerCode, status = 'online', cpuTemp = null, signalNoise = null, firmwareVersion = null, uptimeSec = null, isSimulated = false }) {
-    const reader = db.prepare('SELECT id, reader_code, name, is_live_hardware, pipeline FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL').get(readerCode);
+  async function recordHeartbeat({ readerCode, status = 'online', cpuTemp = null, signalNoise = null, firmwareVersion = null, uptimeSec = null, isSimulated = false }) {
+    const reader = await adb.get('SELECT id, reader_code, name, is_live_hardware, pipeline FROM rfid_readers WHERE reader_code = ? AND deleted_at IS NULL', [
+      readerCode,
+    ]);
     if (!reader) return { ok: false, message: 'Unknown reader code' };
 
     const nowIso = new Date().toISOString();
     const resolvedStatus = reader.is_live_hardware === 0 && status === 'online' ? 'simulated' : status;
 
-    db.prepare(`
+    await adb.run(
+      `
       INSERT INTO reader_heartbeats (rfid_reader_id, status, cpu_temp, signal_noise, firmware_version, uptime_sec, is_simulated, recorded_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(reader.id, status === 'simulated' ? 'online' : status, cpuTemp, signalNoise, firmwareVersion, uptimeSec, isSimulated ? 1 : 0, nowIso);
+    `,
+      [reader.id, status === 'simulated' ? 'online' : status, cpuTemp, signalNoise, firmwareVersion, uptimeSec, isSimulated ? 1 : 0, nowIso]
+    );
 
-    db.prepare(`
+    await adb.run(
+      `
       UPDATE rfid_readers
       SET status = ?, last_heartbeat_at = ?, updated_at = ?
       WHERE id = ?
-    `).run(resolvedStatus, nowIso, nowIso, reader.id);
+    `,
+      [resolvedStatus, nowIso, nowIso, reader.id]
+    );
 
     if (wsService) {
       wsService.broadcast('rfid:reader_status', { readerId: reader.id, readerCode: reader.reader_code, status: resolvedStatus, lastHeartbeatAt: nowIso });
@@ -337,12 +380,11 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
   /**
    * Evaluate missing-read signal loss across recent sessions without claiming exact physical disappearance time.
    */
-  function evaluateSignalLoss({ thresholdSecOverride = null, nowMs = Date.now(), simulationRunId = null } = {}) {
-    const rules = getSessionizationRules(db);
+  async function evaluateSignalLoss({ thresholdSecOverride = null, nowMs = Date.now(), simulationRunId = null } = {}) {
+    const rules = await getSessionizationRulesAsync(adb);
     const thresholdSec = thresholdSecOverride ?? rules.signalLossThresholdSec;
 
-    // Check recent closed/active sessions that do not yet have a signal_loss_events row and have not been seen since
-    const candidates = db.prepare(`
+    const candidates = await adb.all(`
       SELECT s.id, s.rfid_tag_id, t.epc AS tag_epc, s.product_id, s.store_id, s.store_zone_id,
              s.rfid_reader_id, s.last_detected_at, s.pipeline, s.simulation_run_id, s.is_baseline, s.is_simulated
       FROM interaction_sessions s
@@ -357,7 +399,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
         )
       ORDER BY s.last_detected_at DESC
       LIMIT 100
-    `).all();
+    `);
 
     let created = 0;
     for (const c of candidates) {
@@ -370,38 +412,44 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       const confirmedIso = confirmed ? new Date(lastMs + thresholdSec * 1000).toISOString() : null;
       const status = confirmed ? 'confirmed' : 'inferred';
 
-      db.prepare(`
+      await adb.run(
+        `
         INSERT INTO signal_loss_events (
           rfid_tag_id, tag_epc, product_id, store_id, store_zone_id, rfid_reader_id,
           last_successful_detection_at, inferred_signal_loss_start_at, signal_loss_confirmed_at,
           missing_duration_sec, threshold_sec, status, pipeline, simulation_run_id, is_baseline, is_simulated
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        c.rfid_tag_id,
-        c.tag_epc,
-        c.product_id,
-        c.store_id,
-        c.store_zone_id,
-        c.rfid_reader_id,
-        c.last_detected_at,
-        inferredStartIso,
-        confirmedIso,
-        Number(missingSec.toFixed(1)),
-        thresholdSec,
-        status,
-        c.pipeline,
-        simulationRunId ?? c.simulation_run_id ?? null,
-        c.is_baseline,
-        c.is_simulated
+      `,
+        [
+          c.rfid_tag_id,
+          c.tag_epc,
+          c.product_id,
+          c.store_id,
+          c.store_zone_id,
+          c.rfid_reader_id,
+          c.last_detected_at,
+          inferredStartIso,
+          confirmedIso,
+          Number(missingSec.toFixed(1)),
+          thresholdSec,
+          status,
+          c.pipeline,
+          simulationRunId ?? c.simulation_run_id ?? null,
+          c.is_baseline,
+          c.is_simulated,
+        ]
       );
 
-      db.prepare(`
+      await adb.run(
+        `
         UPDATE interaction_sessions
         SET last_successful_detection_at = ?,
             inferred_signal_loss_start_at = ?,
             signal_loss_confirmed_at = ?
         WHERE id = ?
-      `).run(c.last_detected_at, inferredStartIso, confirmedIso, c.id);
+      `,
+        [c.last_detected_at, inferredStartIso, confirmedIso, c.id]
+      );
 
       created += 1;
     }
@@ -409,16 +457,16 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     return { evaluated: candidates.length, created, thresholdSec };
   }
 
-  function evaluateReaderHealth() {
-    const thresholds = getReaderThresholds();
-    const notifSettings = getNotificationSettings(db);
+  async function evaluateReaderHealth() {
+    const thresholds = await getReaderThresholds();
+    const notifSettings = await getNotificationSettingsAsync(adb);
     const nowMs = Date.now();
 
-    const readers = db.prepare(`
+    const readers = await adb.all(`
       SELECT id, reader_code, name, status, last_heartbeat_at, is_live_hardware, integration_mode, is_active, pipeline
       FROM rfid_readers
       WHERE deleted_at IS NULL AND is_active = 1
-    `).all();
+    `);
 
     const updated = [];
     for (const r of readers) {
@@ -428,7 +476,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
 
       if (!r.last_heartbeat_at) {
         if (r.status !== 'unknown') {
-          db.prepare(`UPDATE rfid_readers SET status = 'unknown' WHERE id = ?`).run(r.id);
+          await adb.run(`UPDATE rfid_readers SET status = 'unknown' WHERE id = ?`, [r.id]);
         }
         continue;
       }
@@ -439,7 +487,11 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       else if (ageSec >= thresholds.warningSec) nextStatus = 'warning';
 
       if (nextStatus !== r.status) {
-        db.prepare(`UPDATE rfid_readers SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`).run(nextStatus, r.id);
+        await adb.run(`UPDATE rfid_readers SET status = ?, updated_at = ? WHERE id = ?`, [
+          nextStatus,
+          new Date().toISOString(),
+          r.id,
+        ]);
         updated.push({ id: r.id, readerCode: r.reader_code, from: r.status, to: nextStatus });
 
         if (
@@ -448,7 +500,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
           notifSettings.alertsEnabled &&
           notifSettings.alertReaderOffline
         ) {
-          createNotification(db, {
+          await createNotificationAsync(adb, {
             alertType: 'reader_offline',
             severity: 'error',
             title: `RFID Reader Offline: ${r.reader_code}`,
@@ -463,7 +515,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
     return { checked: readers.length, transitions: updated };
   }
 
-  function generateSimulatedEvents({ count = 5, storeId = null, simulationRunId = null } = {}) {
+  async function generateSimulatedEvents({ count = 5, storeId = null, simulationRunId = null } = {}) {
     let query = `
       SELECT t.epc, t.product_id, t.store_id, p.default_zone_id,
              r.reader_code, z.code AS zone_code
@@ -483,7 +535,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       query += ' AND t.store_id = ?';
       params.push(Number(storeId));
     }
-    const candidates = db.prepare(query).all(...params);
+    const candidates = await adb.all(query, params);
     if (!candidates.length) {
       return { ok: false, message: 'No assigned tag + active virtual reader pairs available for simulation.' };
     }
@@ -502,7 +554,7 @@ export function createRfidService(db, { wsService = null, logger = null } = {}) 
       });
     }
 
-    const res = ingestBatch(batch, {
+    const res = await ingestBatch(batch, {
       sourceType: 'simulator',
       isSimulated: true,
       pipeline: 'synthetic',

@@ -324,11 +324,10 @@ export default function SmartMirrorPage() {
       {testResult && (
         <div
           role="status"
-          className={`px-4 py-2.5 rounded-xl border text-[12.5px] flex items-center justify-between gap-3 ${
-            testResult.ok
+          className={`px-4 py-2.5 rounded-xl border text-[12.5px] flex items-center justify-between gap-3 ${testResult.ok
               ? 'bg-emerald-50 border-emerald-200 text-[#15803D]'
               : 'bg-amber-50 border-amber-200 text-[#B45309]'
-          }`}
+            }`}
         >
           <div className="flex items-center gap-2">
             {testResult.ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <ShieldAlert className="w-4 h-4 shrink-0" />}
@@ -352,9 +351,8 @@ export default function SmartMirrorPage() {
               key={t.key}
               type="button"
               onClick={() => setSearchParams(t.key === 'live' ? {} : { tab: t.key })}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                active ? 'bg-[#2563EB] text-white font-semibold' : 'text-[#64748B] hover:text-[#2563EB] hover:bg-[#EFF6FF]'
-              }`}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${active ? 'bg-[#2563EB] text-white font-semibold' : 'text-[#64748B] hover:text-[#2563EB] hover:bg-[#EFF6FF]'
+                }`}
             >
               <Icon className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{t.label}</span>
@@ -516,13 +514,12 @@ export default function SmartMirrorPage() {
                             {formatCurrency(activeMirrorProduct.price, activeMirrorProduct.currency)}
                           </div>
                           <span
-                            className={`inline-block mt-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                              activeMirrorProduct.stockStatus === 'out_of_stock'
+                            className={`inline-block mt-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${activeMirrorProduct.stockStatus === 'out_of_stock'
                                 ? 'bg-red-500/20 text-red-200 border border-red-400/30'
                                 : activeMirrorProduct.stockStatus === 'low_stock'
                                   ? 'bg-amber-500/20 text-amber-200 border border-amber-400/30'
                                   : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30'
-                            }`}
+                              }`}
                           >
                             {activeMirrorProduct.stockStatus === 'out_of_stock'
                               ? 'Out of Stock'
@@ -545,11 +542,10 @@ export default function SmartMirrorPage() {
                                 key={sz}
                                 type="button"
                                 onClick={() => setSelectedSize(sz)}
-                                className={`min-w-[44px] h-10 px-3 rounded-xl text-[13px] font-semibold border transition-colors cursor-pointer ${
-                                  selectedSize === sz
+                                className={`min-w-[44px] h-10 px-3 rounded-xl text-[13px] font-semibold border transition-colors cursor-pointer ${selectedSize === sz
                                     ? 'bg-[#2563EB] border-[#60A5FA] text-white'
                                     : 'bg-white/5 border-white/15 text-slate-200 hover:bg-white/15'
-                                }`}
+                                  }`}
                               >
                                 {sz}
                               </button>
@@ -568,11 +564,10 @@ export default function SmartMirrorPage() {
                                 key={clr}
                                 type="button"
                                 onClick={() => setSelectedColor(clr)}
-                                className={`h-10 px-3.5 rounded-xl text-[12.5px] font-medium border transition-colors cursor-pointer ${
-                                  selectedColor === clr
+                                className={`h-10 px-3.5 rounded-xl text-[12.5px] font-medium border transition-colors cursor-pointer ${selectedColor === clr
                                     ? 'bg-[#2563EB] border-[#60A5FA] text-white'
                                     : 'bg-white/5 border-white/15 text-slate-200 hover:bg-white/15'
-                                }`}
+                                  }`}
                               >
                                 {clr}
                               </button>
@@ -733,11 +728,10 @@ export default function SmartMirrorPage() {
                   return (
                     <li key={step.step} className="flex items-start gap-3">
                       <div
-                        className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 border ${
-                          done
+                        className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 border ${done
                             ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#2563EB]'
                             : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#94A3B8]'
-                        }`}
+                          }`}
                       >
                         <Icon className="w-3.5 h-3.5" />
                       </div>
@@ -857,8 +851,8 @@ export default function SmartMirrorPage() {
 
           {analytics.mirrorTelemetry?.units?.length > 0 && (
             <Card
-              title="RFID Smart Mirror (SIMULATED) — 30-Day Mirror Sessions & UI Events"
-              subtitle="SYNTHETIC dataset across Mirror-01 and Mirror-02 (interactive fitting-room UI events)"
+              title="RFID Smart Mirror (SIMULATED) — Lifetime Mirror Sessions & UI Events"
+              subtitle="All-time synthetic device totals across Mirror-01 and Mirror-02 (interactive fitting-room UI events)"
             >
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
                 {analytics.mirrorTelemetry.units.map((u) => (

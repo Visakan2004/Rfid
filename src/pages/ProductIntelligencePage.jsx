@@ -415,7 +415,7 @@ export default function ProductIntelligencePage({ mode = 'performance' }) {
             <DataTable
               searchValue={search}
               onSearchChange={setSearch}
-              searchPlaceholder="Search product name, SKU, RFID EPC, category, size, or colour..."
+              searchPlaceholder="Search name, SKU, EPC, size, colour..."
               rows={filteredProducts}
               onRowClick={(p) => openDressDetail(p.id)}
               columns={[

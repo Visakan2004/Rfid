@@ -1,3 +1,5 @@
+import { ensureAsyncDb } from '../db/connection.js';
+
 function calcGrowthPct(current, previous) {
   if (previous === null || previous === undefined || previous <= 0) return null;
   return Number((((current - previous) / previous) * 100).toFixed(1));
@@ -44,19 +46,22 @@ function resolvePeriod(query = {}) {
 }
 
 export function createAiIntelligenceService(db) {
-  function getAiStoreIntelligence(query = {}) {
+  const adb = ensureAsyncDb(db);
+  const round1 = (expr) => (adb.dialect === 'postgres' ? `ROUND((${expr})::numeric, 1)` : `ROUND(${expr}, 1)`);
+
+  async function getAiStoreIntelligence(query = {}) {
     const range = resolvePeriod(query);
     const parsedHorizon = Number(query.forecastHorizon);
     const forecastHorizon = [7, 15, 30].includes(parsedHorizon) ? parsedHorizon : 7;
     const analysisTimestamp = new Date().toISOString();
 
-    const store = db.prepare(`SELECT id, name, code FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`).get() || {
+    const store = (await adb.get(`SELECT id, name, code FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`)) || {
       id: 1,
       name: 'StyleHub Fashion Store',
       code: 'SH-STR-01',
     };
 
-    const curSummary = db.prepare(`
+    const curSummaryRaw = await adb.get(`
       SELECT
         COUNT(*) AS total_interactions,
         SUM(CASE WHEN outcome = 'SOLD' THEN 1 ELSE 0 END) AS total_sold,
@@ -68,9 +73,18 @@ export function createAiIntelligenceService(db) {
       FROM interaction_sessions
       WHERE store_id = ? AND is_qualified = 1
         AND first_detected_at >= ? AND first_detected_at <= ?
-    `).get(store.id, range.startIso, range.endIso);
+    `, [store.id, range.startIso, range.endIso]);
+    const curSummary = {
+      total_interactions: Number(curSummaryRaw?.total_interactions || 0),
+      total_sold: Number(curSummaryRaw?.total_sold || 0),
+      total_tried: Number(curSummaryRaw?.total_tried || 0),
+      total_returned: Number(curSummaryRaw?.total_returned || 0),
+      inventory_movement: Number(curSummaryRaw?.inventory_movement || 0),
+      simulated_interactions: Number(curSummaryRaw?.simulated_interactions || 0),
+      days_with_data: Number(curSummaryRaw?.days_with_data || 0),
+    };
 
-    const prevSummary = db.prepare(`
+    const prevSummaryRaw = await adb.get(`
       SELECT
         COUNT(*) AS total_interactions,
         SUM(CASE WHEN outcome = 'SOLD' THEN 1 ELSE 0 END) AS total_sold,
@@ -80,9 +94,16 @@ export function createAiIntelligenceService(db) {
       FROM interaction_sessions
       WHERE store_id = ? AND is_qualified = 1
         AND first_detected_at >= ? AND first_detected_at <= ?
-    `).get(store.id, range.prevStartIso, range.prevEndIso);
+    `, [store.id, range.prevStartIso, range.prevEndIso]);
+    const prevSummary = {
+      total_interactions: Number(prevSummaryRaw?.total_interactions || 0),
+      total_sold: Number(prevSummaryRaw?.total_sold || 0),
+      total_tried: Number(prevSummaryRaw?.total_tried || 0),
+      total_returned: Number(prevSummaryRaw?.total_returned || 0),
+      inventory_movement: Number(prevSummaryRaw?.inventory_movement || 0),
+    };
 
-    const posAgg = db.prepare(`
+    const posAggRaw = await adb.get(`
       SELECT
         COUNT(*) AS cnt,
         COUNT(DISTINCT CASE WHEN quantity > 0 THEN transaction_ref END) AS completed_tx,
@@ -92,14 +113,26 @@ export function createAiIntelligenceService(db) {
         SUM(CASE WHEN is_simulated = 1 THEN 1 ELSE 0 END) AS simulated_pos_cnt
       FROM pos_transactions
       WHERE store_id = ? AND purchased_at >= ? AND purchased_at <= ?
-    `).get(store.id, range.startIso, range.endIso);
-    const prevPosAgg = db.prepare(`
+    `, [store.id, range.startIso, range.endIso]);
+    const posAgg = {
+      cnt: Number(posAggRaw?.cnt || 0),
+      completed_tx: Number(posAggRaw?.completed_tx || 0),
+      units_sold: Number(posAggRaw?.units_sold || 0),
+      returned_units: Number(posAggRaw?.returned_units || 0),
+      revenue_inr: Number(posAggRaw?.revenue_inr || 0),
+      simulated_pos_cnt: Number(posAggRaw?.simulated_pos_cnt || 0),
+    };
+    const prevPosAggRaw = await adb.get(`
       SELECT
         COALESCE(SUM(CASE WHEN quantity > 0 THEN quantity ELSE 0 END), 0) AS units_sold,
         COALESCE(SUM(CASE WHEN quantity < 0 THEN ABS(quantity) ELSE 0 END), 0) AS returned_units
       FROM pos_transactions
       WHERE store_id = ? AND purchased_at >= ? AND purchased_at <= ?
-    `).get(store.id, range.prevStartIso, range.prevEndIso);
+    `, [store.id, range.prevStartIso, range.prevEndIso]);
+    const prevPosAgg = {
+      units_sold: Number(prevPosAggRaw?.units_sold || 0),
+      returned_units: Number(prevPosAggRaw?.returned_units || 0),
+    };
 
     const posCount = posAgg?.cnt || 0;
     const totalInteractions = curSummary?.total_interactions || 0;
@@ -186,7 +219,7 @@ export function createAiIntelligenceService(db) {
     ];
 
     // 3. Store Performance Analysis
-    const dailyTrends = db.prepare(`
+    const dailyTrends = (await adb.all(`
       SELECT
         substr(first_detected_at, 1, 10) AS date,
         COUNT(*) AS interactions,
@@ -196,11 +229,17 @@ export function createAiIntelligenceService(db) {
       FROM interaction_sessions
       WHERE store_id = ? AND is_qualified = 1
         AND first_detected_at >= ? AND first_detected_at <= ?
-      GROUP BY date
+      GROUP BY substr(first_detected_at, 1, 10)
       ORDER BY date ASC
-    `).all(store.id, range.startIso, range.endIso);
+    `, [store.id, range.startIso, range.endIso])).map((r) => ({
+      ...r,
+      interactions: Number(r.interactions || 0),
+      sold: Number(r.sold || 0),
+      tried: Number(r.tried || 0),
+      returned: Number(r.returned || 0),
+    }));
 
-    const categoryPerformance = db.prepare(`
+    const categoryPerformance = (await adb.all(`
       SELECT
         c.id AS category_id,
         c.name AS category_name,
@@ -214,14 +253,24 @@ export function createAiIntelligenceService(db) {
       JOIN product_categories c ON c.id = p.category_id
       WHERE s.store_id = ? AND s.is_qualified = 1
         AND s.first_detected_at >= ? AND s.first_detected_at <= ?
-      GROUP BY c.id
+      GROUP BY c.id, c.name, c.department
       ORDER BY interactions DESC
-    `).all(store.id, range.startIso, range.endIso).map((c) => ({
-      ...c,
-      conversionPct: (c.tried + c.sold) > 0 ? Number(((c.sold / (c.tried + c.sold)) * 100).toFixed(1)) : 0,
-    }));
+    `, [store.id, range.startIso, range.endIso])).map((c) => {
+      const interactions = Number(c.interactions || 0);
+      const sold = Number(c.sold || 0);
+      const tried = Number(c.tried || 0);
+      const returned = Number(c.returned || 0);
+      return {
+        ...c,
+        interactions,
+        sold,
+        tried,
+        returned,
+        conversionPct: (tried + sold) > 0 ? Number(((sold / (tried + sold)) * 100).toFixed(1)) : 0,
+      };
+    });
 
-    const zoneRows = db.prepare(`
+    const zoneRows = (await adb.all(`
       SELECT
         z.id, z.code, z.name, z.zone_type,
         COUNT(s.id) AS interactions,
@@ -229,14 +278,22 @@ export function createAiIntelligenceService(db) {
         SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold,
         SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried,
         SUM(CASE WHEN s.outcome = 'RETURNED' THEN 1 ELSE 0 END) AS returned,
-        ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec
+        ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec
       FROM store_zones z
       LEFT JOIN interaction_sessions s ON s.store_zone_id = z.id
         AND s.is_qualified = 1 AND s.first_detected_at >= ? AND s.first_detected_at <= ?
       WHERE z.store_id = ? AND z.deleted_at IS NULL
-      GROUP BY z.id
+      GROUP BY z.id, z.code, z.name, z.zone_type
       ORDER BY interactions DESC, z.code ASC
-    `).all(range.startIso, range.endIso, store.id);
+    `, [range.startIso, range.endIso, store.id])).map((z) => ({
+      ...z,
+      interactions: Number(z.interactions || 0),
+      unique_epcs: Number(z.unique_epcs || 0),
+      sold: Number(z.sold || 0),
+      tried: Number(z.tried || 0),
+      returned: Number(z.returned || 0),
+      avg_duration_sec: Number(z.avg_duration_sec || 0),
+    }));
 
     const maxZoneInt = Math.max(1, ...zoneRows.map((z) => z.interactions || 0));
     const nonZeroZoneCounts = zoneRows.map((z) => z.interactions || 0).filter((c) => c > 0).sort((a, b) => a - b);
@@ -264,7 +321,7 @@ export function createAiIntelligenceService(db) {
     });
     const underperformingZones = zoneActivity.filter((z) => z.status === 'Underperforming' || z.status === 'No Activity');
 
-    const fittingRoomTrends = db.prepare(`
+    const fittingRoomTrends = (await adb.all(`
       SELECT
         substr(s.first_detected_at, 1, 10) AS date,
         COUNT(*) AS sessions
@@ -273,27 +330,37 @@ export function createAiIntelligenceService(db) {
       WHERE s.store_id = ? AND s.is_qualified = 1
         AND s.first_detected_at >= ? AND s.first_detected_at <= ?
         AND (z.zone_type = 'fitting_room' OR s.outcome = 'TRIED')
-      GROUP BY date
+      GROUP BY substr(s.first_detected_at, 1, 10)
       ORDER BY date ASC
-    `).all(store.id, range.startIso, range.endIso);
+    `, [store.id, range.startIso, range.endIso])).map((r) => ({ ...r, sessions: Number(r.sessions || 0) }));
 
-    const hourlyActivity = db.prepare(`
+    const hourExpr = adb.dialect === 'postgres'
+      ? "EXTRACT(HOUR FROM s.first_detected_at::timestamptz)::int"
+      : "CAST(strftime('%H', s.first_detected_at) AS INTEGER)";
+    const hourlyActivity = (await adb.all(`
       SELECT
-        CAST(strftime('%H', s.first_detected_at) AS INTEGER) AS hour,
-        strftime('%H:00', s.first_detected_at) AS label,
+        ${hourExpr} AS hour,
         COUNT(*) AS interactions,
         SUM(CASE WHEN z.zone_type = 'fitting_room' OR s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS fitting_room_sessions
       FROM interaction_sessions s
       LEFT JOIN store_zones z ON z.id = s.store_zone_id
       WHERE s.store_id = ? AND s.is_qualified = 1
         AND s.first_detected_at >= ? AND s.first_detected_at <= ?
-      GROUP BY hour
+      GROUP BY ${hourExpr}
       ORDER BY hour ASC
-    `).all(store.id, range.startIso, range.endIso);
+    `, [store.id, range.startIso, range.endIso])).map((r) => {
+      const hr = Number(r.hour || 0);
+      return {
+        hour: hr,
+        label: `${String(hr).padStart(2, '0')}:00`,
+        interactions: Number(r.interactions || 0),
+        fitting_room_sessions: Number(r.fitting_room_sessions || 0),
+      };
+    });
 
     // Product metrics with split-half trend for forecasting
     const midIso = new Date((Date.parse(range.startIso) + Date.parse(range.endIso)) / 2).toISOString();
-    const productStats = db.prepare(`
+    const productStats = (await adb.all(`
       SELECT
         p.id, p.sku, p.name, p.stock_status, p.unit_price,
         c.name AS category_name,
@@ -303,7 +370,7 @@ export function createAiIntelligenceService(db) {
         SUM(CASE WHEN s.outcome = 'SOLD' THEN 1 ELSE 0 END) AS sold,
         SUM(CASE WHEN s.outcome = 'TRIED' THEN 1 ELSE 0 END) AS tried,
         SUM(CASE WHEN s.outcome = 'RETURNED' THEN 1 ELSE 0 END) AS returned,
-        ROUND(COALESCE(AVG(s.duration_sec), 0), 1) AS avg_duration_sec,
+        ${round1('COALESCE(AVG(s.duration_sec), 0)')} AS avg_duration_sec,
         COUNT(DISTINCT t.id) AS tagged_units
       FROM products p
       LEFT JOIN product_categories c ON c.id = p.category_id
@@ -311,9 +378,20 @@ export function createAiIntelligenceService(db) {
       LEFT JOIN interaction_sessions s ON s.product_id = p.id
         AND s.is_qualified = 1 AND s.first_detected_at >= ? AND s.first_detected_at <= ?
       WHERE p.store_id = ? AND p.deleted_at IS NULL AND p.is_active = 1
-      GROUP BY p.id
+      GROUP BY p.id, p.sku, p.name, p.stock_status, p.unit_price, c.name
       ORDER BY interactions DESC
-    `).all(midIso, midIso, range.startIso, range.endIso, store.id);
+    `, [midIso, midIso, range.startIso, range.endIso, store.id])).map((p) => ({
+      ...p,
+      unit_price: Number(p.unit_price || 0),
+      interactions: Number(p.interactions || 0),
+      recent_interactions: Number(p.recent_interactions || 0),
+      earlier_interactions: Number(p.earlier_interactions || 0),
+      sold: Number(p.sold || 0),
+      tried: Number(p.tried || 0),
+      returned: Number(p.returned || 0),
+      avg_duration_sec: Number(p.avg_duration_sec || 0),
+      tagged_units: Number(p.tagged_units || 0),
+    }));
 
     const productRankings = productStats.slice(0, 15);
 
@@ -510,7 +588,7 @@ export function createAiIntelligenceService(db) {
     const repeatedlyReturned = [...productStats].filter((p) => p.returned > 0).sort((a, b) => b.returned - a.returned).slice(0, 6);
 
     // 6. Zone Transitions
-    const zoneTransitions = db.prepare(`
+    const zoneTransitions = (await adb.all(`
       SELECT
         pz.code AS from_code, pz.name AS from_zone,
         z.code AS to_code, z.name AS to_zone,
@@ -521,10 +599,10 @@ export function createAiIntelligenceService(db) {
       WHERE s.store_id = ? AND s.is_qualified = 1
         AND s.previous_zone_id IS NOT NULL AND pz.id != z.id
         AND s.first_detected_at >= ? AND s.first_detected_at <= ?
-      GROUP BY pz.id, z.id
+      GROUP BY pz.id, pz.code, pz.name, z.id, z.code, z.name
       ORDER BY transitions DESC
       LIMIT 10
-    `).all(store.id, range.startIso, range.endIso);
+    `, [store.id, range.startIso, range.endIso])).map((r) => ({ ...r, transitions: Number(r.transitions || 0) }));
 
     // 7. Evidence-Based AI Insights & Recommendations (every insight includes Finding, Supporting data, Business impact, Recommended action, Confidence)
     const insights = [];
@@ -686,11 +764,11 @@ export function createAiIntelligenceService(db) {
     }
 
     // 7g. Unusual RFID activity detection (offline readers or return spikes)
-    const offlineReaders = db.prepare(`
+    const offlineReaders = await adb.all(`
       SELECT reader_code, name, status
       FROM rfid_readers
       WHERE store_id = ? AND deleted_at IS NULL AND is_active = 1 AND status IN ('offline', 'disconnected')
-    `).all(store.id);
+    `, [store.id]);
     if (offlineReaders.length > 0) {
       insights.push({
         id: 'offline-readers',
@@ -790,9 +868,9 @@ export function createAiIntelligenceService(db) {
     };
   }
 
-  function askStoreAssistant(question = '', query = {}) {
+  async function askStoreAssistant(question = '', query = {}) {
     const q = String(question || '').trim().toLowerCase();
-    const intel = getAiStoreIntelligence(query);
+    const intel = await getAiStoreIntelligence(query);
 
     if (!q) {
       return {

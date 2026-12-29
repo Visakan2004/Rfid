@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs';
-import { withTransaction } from '../db/connection.js';
+import { ensureAsyncDb } from '../db/connection.js';
 import { recordAudit } from './auditService.js';
 
 const WEAK_PASSWORDS = new Set([
@@ -24,7 +24,7 @@ export function isStrongBootstrapPassword(password) {
  * - Never hardcodes fallback passwords.
  * - Requires ADMIN_BOOTSTRAP_PASSWORD (>= 12 chars) when creating a new admin.
  */
-export function provisionInitialAdmin(db, {
+export async function provisionInitialAdmin(db, {
   email = process.env.ADMIN_BOOTSTRAP_EMAIL || 'admin@stylehub.in',
   username = process.env.ADMIN_BOOTSTRAP_USERNAME || 'stylehub_admin',
   fullName = process.env.ADMIN_BOOTSTRAP_NAME || 'StyleHub Administrator',
@@ -32,10 +32,11 @@ export function provisionInitialAdmin(db, {
   bcryptRounds = 10,
   logger = null,
 } = {}) {
+  const adb = ensureAsyncDb(db);
   const normalizedEmail = String(email || '').trim().toLowerCase();
   const normalizedUsername = String(username || '').trim().toLowerCase();
 
-  const existingSuperAdmin = db.prepare(`
+  const existingSuperAdmin = await adb.get(`
     SELECT u.id, u.email, u.username
     FROM users u
     JOIN user_roles ur ON ur.user_id = u.id
@@ -44,14 +45,17 @@ export function provisionInitialAdmin(db, {
       AND u.deleted_at IS NULL
       AND u.status = 'active'
     LIMIT 1
-  `).get();
+  `);
 
-  const existingByIdentity = db.prepare(`
+  const existingByIdentity = await adb.get(
+    `
     SELECT id, email, username
     FROM users
     WHERE (LOWER(email) = ? OR LOWER(username) = ?) AND deleted_at IS NULL
     LIMIT 1
-  `).get(normalizedEmail, normalizedUsername);
+  `,
+    [normalizedEmail, normalizedUsername]
+  );
 
   // Never overwrite existing users
   if (existingByIdentity) {
@@ -83,7 +87,7 @@ export function provisionInitialAdmin(db, {
     };
   }
 
-  const roleRow = db.prepare(`SELECT id FROM roles WHERE slug = 'super_admin' LIMIT 1`).get();
+  const roleRow = await adb.get(`SELECT id FROM roles WHERE slug = 'super_admin' LIMIT 1`);
   if (!roleRow) {
     return {
       provisioned: false,
@@ -95,16 +99,22 @@ export function provisionInitialAdmin(db, {
   const hash = bcrypt.hashSync(password, bcryptRounds);
   let createdId = null;
 
-  withTransaction(db, () => {
-    const info = db.prepare(`
-      INSERT INTO users (username, email, full_name, password_hash, status, assigned_store_id)
-      VALUES (?, ?, ?, ?, 'active', NULL)
-    `).run(normalizedUsername, normalizedEmail, fullName, hash);
+  await adb.transaction(async (tx) => {
+    const insertSql =
+      tx.dialect === 'postgres'
+        ? `INSERT INTO users (username, email, full_name, password_hash, status, assigned_store_id)
+           VALUES (?, ?, ?, ?, 'active', NULL) RETURNING id`
+        : `INSERT INTO users (username, email, full_name, password_hash, status, assigned_store_id)
+           VALUES (?, ?, ?, ?, 'active', NULL)`;
+    const info = await tx.run(insertSql, [normalizedUsername, normalizedEmail, fullName, hash]);
     createdId = Number(info.lastInsertRowid);
-    db.prepare(`INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)`).run(createdId, roleRow.id);
+    await tx.run(`INSERT INTO user_roles (user_id, role_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, [
+      createdId,
+      roleRow.id,
+    ]);
   });
 
-  recordAudit(db, {
+  await recordAudit(adb, {
     actorUserId: createdId,
     actorEmail: normalizedEmail,
     action: 'auth.admin_bootstrapped',

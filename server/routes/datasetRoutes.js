@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import multer from 'multer';
+import { ensureAsyncDb } from '../db/connection.js';
 import { MAX_UPLOAD_BYTES } from '../services/datasetService.js';
 import { recordAudit } from '../services/auditService.js';
 
 export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetService, storageService = null }) {
+  const adb = ensureAsyncDb(db);
   const router = Router();
   const { authenticate, verifyCsrf, requirePermission } = authMiddleware;
   const datasetsBucket = config?.supabaseBuckets?.datasets || 'datasets';
@@ -26,28 +28,36 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
     });
   }
 
-  router.get('/summary', authenticate, requirePermission('datasets.view'), (req, res) => {
-    const datasets = datasetService.getDatasetSummaries();
-    res.json({
-      datasets,
-      fields: datasetService.DATASET_FIELDS,
-    });
+  router.get('/summary', authenticate, requirePermission('datasets.view'), async (req, res, next) => {
+    try {
+      const datasets = await datasetService.getDatasetSummaries();
+      res.json({
+        datasets,
+        fields: datasetService.DATASET_FIELDS,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.get('/history', authenticate, requirePermission('datasets.view'), (req, res) => {
-    const datasetKey = String(req.query.datasetKey || 'all');
-    const limit = Number(req.query.limit || 50);
-    const history = datasetService.listImportHistory(datasetKey, limit).map((row) => ({
-      ...row,
-      errors: (() => {
-        try {
-          return JSON.parse(row.errors_json || '[]');
-        } catch {
-          return [];
-        }
-      })(),
-    }));
-    res.json({ history });
+  router.get('/history', authenticate, requirePermission('datasets.view'), async (req, res, next) => {
+    try {
+      const datasetKey = String(req.query.datasetKey || 'all');
+      const limit = Number(req.query.limit || 50);
+      const history = (await datasetService.listImportHistory(datasetKey, limit)).map((row) => ({
+        ...row,
+        errors: (() => {
+          try {
+            return JSON.parse(row.errors_json || '[]');
+          } catch {
+            return [];
+          }
+        })(),
+      }));
+      res.json({ history });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/template', authenticate, requirePermission('datasets.view'), async (req, res, next) => {
@@ -65,7 +75,7 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
 
   router.get('/history/:batchId/errors/export', authenticate, requirePermission('datasets.view'), async (req, res, next) => {
     try {
-      const batch = db.prepare('SELECT * FROM dataset_imports WHERE id = ?').get(Number(req.params.batchId));
+      const batch = await adb.get('SELECT * FROM dataset_imports WHERE id = ?', [Number(req.params.batchId)]);
       if (!batch) {
         return res.status(404).json({ error: 'NOT_FOUND', message: 'Import batch not found.' });
       }
@@ -80,9 +90,9 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
     }
   });
 
-  router.get('/:key/records', authenticate, requirePermission('datasets.view'), (req, res) => {
+  router.get('/:key/records', authenticate, requirePermission('datasets.view'), async (req, res) => {
     try {
-      const result = datasetService.queryDatasetRecords({
+      const result = await datasetService.queryDatasetRecords({
         datasetKey: req.params.key,
         department: req.query.department || 'all',
         search: req.query.search || '',
@@ -169,9 +179,9 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
     }
   });
 
-  router.post('/preview/:previewId/revalidate', authenticate, verifyCsrf, requirePermission('datasets.import'), (req, res) => {
+  router.post('/preview/:previewId/revalidate', authenticate, verifyCsrf, requirePermission('datasets.import'), async (req, res) => {
     try {
-      const preview = datasetService.revalidatePreview({
+      const preview = await datasetService.revalidatePreview({
         previewId: req.params.previewId,
         sheetMappings: req.body.sheetMappings,
         columnMappings: req.body.columnMappings,
@@ -189,7 +199,7 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
       if (!previewId) {
         return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'previewId is required.' });
       }
-      const result = datasetService.confirmImport({
+      const result = await datasetService.confirmImport({
         previewId,
         selectedWorksheets,
         overwriteConfirmed: Boolean(overwriteConfirmed),
@@ -210,9 +220,8 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
           buffer: pending.buffer,
           contentType: pending.mimeType,
         });
-        const updStmt = db.prepare(`UPDATE dataset_imports SET storage_bucket = ?, storage_path = ? WHERE id = ?`);
         for (const b of result.batches) {
-          if (b.batchId) updStmt.run(stored.bucket, stored.objectPath, b.batchId);
+          if (b.batchId) await adb.run(`UPDATE dataset_imports SET storage_bucket = ?, storage_path = ? WHERE id = ?`, [stored.bucket, stored.objectPath, b.batchId]);
         }
         result.storageBucket = stored.bucket;
         result.storagePath = stored.objectPath;
@@ -228,7 +237,7 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
 
   router.get('/history/:batchId/download', authenticate, requirePermission('datasets.view'), async (req, res, next) => {
     try {
-      const batch = db.prepare('SELECT * FROM dataset_imports WHERE id = ?').get(Number(req.params.batchId));
+      const batch = await adb.get('SELECT * FROM dataset_imports WHERE id = ?', [Number(req.params.batchId)]);
       if (!batch) {
         return res.status(404).json({ error: 'NOT_FOUND', message: 'Import batch not found.' });
       }
@@ -247,9 +256,9 @@ export function createDatasetRoutes({ db, config = {}, authMiddleware, datasetSe
     }
   });
 
-  router.post('/history/:batchId/rollback', authenticate, verifyCsrf, requirePermission('datasets.import'), (req, res) => {
+  router.post('/history/:batchId/rollback', authenticate, verifyCsrf, requirePermission('datasets.import'), async (req, res) => {
     try {
-      const result = datasetService.rollbackImport(Number(req.params.batchId), {
+      const result = await datasetService.rollbackImport(Number(req.params.batchId), {
         user: req.auth.user,
         ipAddress: req.ip,
       });

@@ -1,4 +1,6 @@
-export function recordAudit(db, {
+import { ensureAsyncDb } from '../db/connection.js';
+
+export async function recordAudit(db, {
   actorUserId = null,
   actorEmail = null,
   action,
@@ -7,17 +9,20 @@ export function recordAudit(db, {
   ipAddress = null,
   metadata = {},
 }) {
-  const stmt = db.prepare(`
+  const adb = ensureAsyncDb(db);
+  await adb.run(
+    `
     INSERT INTO audit_logs (actor_user_id, actor_email, action, resource_type, resource_id, ip_address, metadata_json)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-  stmt.run(
-    actorUserId,
-    actorEmail,
-    action,
-    resourceType,
-    resourceId !== null && resourceId !== undefined ? String(resourceId) : null,
-    ipAddress,
-    JSON.stringify(metadata ?? {})
+  `,
+    [
+      actorUserId,
+      actorEmail,
+      action,
+      resourceType,
+      resourceId !== null && resourceId !== undefined ? String(resourceId) : null,
+      ipAddress,
+      JSON.stringify(metadata ?? {}),
+    ]
   );
 }

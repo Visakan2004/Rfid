@@ -123,7 +123,7 @@ test('End-to-End Administration, Reader Health, CSV Import & Recalculation Suite
 
     // Live hardware reader offline alert triggers when heartbeat is stale
     db.prepare(`UPDATE rfid_readers SET status = 'online', last_heartbeat_at = '2020-01-01T00:00:00.000Z' WHERE reader_code = 'RDR-CHI-01'`).run();
-    const health = rfidService.evaluateReaderHealth();
+    const health = await rfidService.evaluateReaderHealth();
     assert.ok(health.transitions.some((tr) => tr.readerCode === 'RDR-CHI-01' && tr.to === 'offline'));
 
     const notifRes = await fetch(`${baseUrl}/api/notifications`, { headers: { Cookie: cookieHeader(jar) } });

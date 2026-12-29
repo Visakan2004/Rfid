@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDatabase } from './connection.js';
-import { runMigrations } from './migrate.js';
+import { openAsyncDatabase } from './connection.js';
+import { runAsyncMigrations } from './migrate.js';
 import { config } from '../config.js';
 import { importPhaseBHistoricalData } from '../services/phaseBHistoricalImportService.js';
 
@@ -14,12 +14,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     console.error('Usage: node server/db/importPhaseBHistorical.js --file <path-to-StyleHub_Master_Dataset.xlsx>');
     process.exit(1);
   }
-  const db = openDatabase(config.dbPath);
+  const db = await openAsyncDatabase(config);
   try {
-    runMigrations(db);
+    await runAsyncMigrations(db);
     const stats = await importPhaseBHistoricalData(db, filePath);
     console.log('Phase B historical import complete:', JSON.stringify(stats, null, 2));
   } finally {
-    db.close();
+    await db.close();
   }
 }

@@ -195,14 +195,14 @@ test('Phase 9 & 10 Security, Product CRUD, Reports Consistency, Privacy & UI Com
     }
   });
 
-  await t.test('One-time admin provisioning creates missing admin securely and never overwrites existing users', () => {
+  await t.test('One-time admin provisioning creates missing admin securely and never overwrites existing users', async () => {
     const isoDb = openDatabase(':memory:');
     try {
       runMigrations(isoDb);
       seedCoreAuthAndSettings(isoDb, { bcryptRounds: 4 });
 
       // Missing password does not create a hardcoded fallback admin
-      const missingRes = provisionInitialAdmin(isoDb, {
+      const missingRes = await provisionInitialAdmin(isoDb, {
         email: 'owner@stylehub.in',
         username: 'owner_test',
         password: '',
@@ -212,7 +212,7 @@ test('Phase 9 & 10 Security, Product CRUD, Reports Consistency, Privacy & UI Com
       assert.equal(missingRes.reason, 'bootstrap_password_not_set');
 
       // Weak password is rejected
-      const weakRes = provisionInitialAdmin(isoDb, {
+      const weakRes = await provisionInitialAdmin(isoDb, {
         email: 'owner@stylehub.in',
         username: 'owner_test',
         password: 'Admin@1234',
@@ -222,7 +222,7 @@ test('Phase 9 & 10 Security, Product CRUD, Reports Consistency, Privacy & UI Com
       assert.equal(weakRes.reason, 'weak_bootstrap_password');
 
       // Strong password provisions the admin once
-      const okRes = provisionInitialAdmin(isoDb, {
+      const okRes = await provisionInitialAdmin(isoDb, {
         email: 'owner@stylehub.in',
         username: 'owner_test',
         password: 'StyleHub#SecureAdmin2026!',
@@ -232,7 +232,7 @@ test('Phase 9 & 10 Security, Product CRUD, Reports Consistency, Privacy & UI Com
       assert.equal(okRes.email, 'owner@stylehub.in');
 
       // Re-running never overwrites existing user
-      const dupRes = provisionInitialAdmin(isoDb, {
+      const dupRes = await provisionInitialAdmin(isoDb, {
         email: 'owner@stylehub.in',
         username: 'owner_test',
         password: 'Another#StrongPassword99',

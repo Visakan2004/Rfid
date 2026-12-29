@@ -115,11 +115,22 @@ export default function App() {
               {/* 5. AI Store Intelligence */}
               <Route path="/ai-intelligence" element={<ProtectedShell perm="analytics.view"><AiStoreIntelligencePage /></ProtectedShell>} />
               <Route path="/stores/digital-twin" element={<Navigate to="/3d-store" replace />} />
+              <Route path="/stores/overview" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="overview" /></ProtectedShell>} />
+              <Route path="/stores/movement" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="movement" /></ProtectedShell>} />
+              <Route path="/stores/heatmap" element={<ProtectedShell perm="stores.view"><StoreIntelligencePage mode="heatmap" /></ProtectedShell>} />
               <Route path="/stores/zone-performance" element={<Navigate to="/ai-intelligence?tab=zones" replace />} />
               <Route path="/stores/*" element={<Navigate to="/ai-intelligence?tab=zones" replace />} />
               <Route path="/bi/drill/:entityType/:entityId" element={<ProtectedShell perm="analytics.view"><BiDrillThroughPage /></ProtectedShell>} />
               <Route path="/bi/*" element={<Navigate to="/ai-intelligence" replace />} />
-              <Route path="/reports/*" element={<Navigate to="/ai-intelligence" replace />} />
+              <Route path="/reports/custom" element={<ProtectedShell perm="reports.view"><ReportsPage mode="custom" /></ProtectedShell>} />
+              <Route path="/reports/daily" element={<ProtectedShell perm="reports.view"><ReportsPage mode="daily" /></ProtectedShell>} />
+              <Route path="/reports/weekly" element={<ProtectedShell perm="reports.view"><ReportsPage mode="weekly" /></ProtectedShell>} />
+              <Route path="/reports/monthly" element={<ProtectedShell perm="reports.view"><ReportsPage mode="monthly" /></ProtectedShell>} />
+              <Route path="/reports/product" element={<ProtectedShell perm="reports.view"><ReportsPage mode="product" /></ProtectedShell>} />
+              <Route path="/reports/store" element={<ProtectedShell perm="reports.view"><ReportsPage mode="store" /></ProtectedShell>} />
+              <Route path="/reports/simulation" element={<ProtectedShell perm="reports.view"><ReportsPage mode="simulation" /></ProtectedShell>} />
+              <Route path="/reports/history" element={<ProtectedShell perm="reports.view"><ReportsPage mode="history" /></ProtectedShell>} />
+              <Route path="/reports/*" element={<Navigate to="/reports/custom" replace />} />
 
               {/* 7. Administration */}
               <Route path="/admin/users" element={<ProtectedShell perm="admin.users"><AdminPage mode="users" /></ProtectedShell>} />

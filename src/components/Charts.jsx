@@ -132,8 +132,8 @@ export function ChartCard({
       <section className={`bg-white rounded-xl border border-[#E5EAF1] shadow-[0_1px_2px_rgba(23,43,77,0.04)] hover:border-[#D0D9E6] transition-colors flex flex-col min-w-0 ${className}`}>
         <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[#EEF2F7] flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
           <div className="min-w-0 flex-1">
-            <h3 className="text-[14px] font-semibold text-[#172B4D] leading-snug">{title}</h3>
-            {subtitle && <p className="text-[12px] text-[#718096] mt-0.5 leading-snug">{subtitle}</p>}
+            <h3 className="text-[14px] font-semibold text-[#0F172A] leading-snug">{title}</h3>
+            {subtitle && <p className="text-[12px] text-[#64748B] mt-0.5 leading-snug">{subtitle}</p>}
           </div>
           <div className="flex items-center gap-1.5 shrink-0 max-w-full flex-wrap">
             {action}
@@ -272,15 +272,15 @@ export function TrendLineChart({ labels, datasets, yLabel = 'Sessions', height =
           scales: {
             x: {
               grid: { display: false },
-              border: { color: '#E5EAF1' },
-              ticks: { font: BASE_FONT, color: '#718096', maxRotation: 0, autoSkip: true, maxTicksLimit: 9 },
+              border: { color: '#E2E8F0' },
+              ticks: { font: BASE_FONT, color: '#64748B', maxRotation: 0, autoSkip: true, maxTicksLimit: 9 },
             },
             y: {
               beginAtZero: true,
               border: { display: false },
-              title: { display: true, text: yLabel, font: BASE_FONT, color: '#718096' },
-              ticks: { font: BASE_FONT, color: '#718096', precision: 0 },
-              grid: { color: '#EEF2F7' },
+              title: { display: true, text: yLabel, font: BASE_FONT, color: '#64748B' },
+              ticks: { font: BASE_FONT, color: '#64748B', precision: 0 },
+              grid: { color: '#F1F5F9' },
             },
           },
         }}
@@ -351,7 +351,7 @@ export function HorizontalBarChart({
           plugins: {
             legend: { display: false },
             tooltip: {
-              backgroundColor: '#172B4D',
+              backgroundColor: '#0F172A',
               padding: 10,
               cornerRadius: 8,
               callbacks: tooltipMeta
@@ -369,14 +369,22 @@ export function HorizontalBarChart({
             x: {
               beginAtZero: true,
               border: { display: false },
-              title: { display: true, text: label, font: BASE_FONT, color: '#718096' },
-              ticks: { font: BASE_FONT, color: '#718096', precision: 0 },
-              grid: { color: '#EEF2F7' },
+              title: { display: true, text: label, font: BASE_FONT, color: '#64748B' },
+              ticks: { font: BASE_FONT, color: '#64748B', precision: 0 },
+              grid: { color: '#F1F5F9' },
             },
             y: {
               border: { display: false },
               grid: { display: false },
-              ticks: { font: BASE_FONT, color: '#172B4D', autoSkip: false },
+              ticks: {
+                font: BASE_FONT,
+                color: '#0F172A',
+                autoSkip: false,
+                callback(value) {
+                  const lbl = String(this.getLabelForValue(value) ?? '');
+                  return lbl.length > 28 ? `${lbl.slice(0, 26)}…` : lbl;
+                },
+              },
             },
           },
         }}

@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { withTransaction } from '../db/connection.js';
-import { getSessionizationRules, classifyDuration } from './sessionizationService.js';
+import { ensureAsyncDb } from '../db/connection.js';
+import { getSessionizationRulesAsync, classifyDuration } from './sessionizationService.js';
 
 const require = createRequire(import.meta.url);
 const ExcelJS = require('exceljs');
@@ -107,6 +107,11 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
   if (!fs.existsSync(filePath)) {
     throw new Error(`Workbook not found: ${filePath}`);
   }
+  const adb = ensureAsyncDb(db);
+  const nowUtcExpr =
+    adb.dialect === 'postgres'
+      ? `to_char(timezone('UTC', NOW()), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+      : `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
 
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.readFile(filePath);
@@ -119,12 +124,12 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
   const simulationConfigRows = readSheetRows(workbook, 'Simulation_Config');
   const dailySummaryRows = readSheetRows(workbook, 'Daily_Summary');
 
-  const store = db.prepare(`SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`).get();
+  const store = await adb.get(`SELECT id, code, name FROM stores WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1`);
   if (!store) throw new Error('StyleHub Fashion Store record not found.');
 
   // Load Store Zones by code
   const zoneByCode = new Map(
-    db.prepare(`SELECT id, code, name, zone_type FROM store_zones WHERE store_id = ? AND deleted_at IS NULL`).all(store.id).map((z) => [z.code, z])
+    (await adb.all(`SELECT id, code, name, zone_type FROM store_zones WHERE store_id = ? AND deleted_at IS NULL`, [store.id])).map((z) => [z.code, z])
   );
   const requireZone = (code) => {
     const z = zoneByCode.get(code);
@@ -147,22 +152,22 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
 
   // Preload Phase A EPC & SKU mappings
   const epcMap = new Map();
-  for (const t of db.prepare(`
+  for (const t of await adb.all(`
     SELECT t.id, t.epc, t.product_id, t.variant_id, t.variant_code, t.sku, t.zone_id, p.department
     FROM rfid_tags t
     JOIN products p ON p.id = t.product_id
     WHERE t.status != 'retired' AND p.deleted_at IS NULL
-  `).all()) {
+  `)) {
     epcMap.set(t.epc, t);
   }
 
   const variantBySku = new Map();
-  for (const v of db.prepare(`
+  for (const v of await adb.all(`
     SELECT v.id, v.variant_id, v.product_id, v.sku, v.color, v.size, v.selling_price_inr, p.department
     FROM product_variants v
     JOIN products p ON p.id = v.product_id
     WHERE p.deleted_at IS NULL
-  `).all()) {
+  `)) {
     variantBySku.set(v.sku, v);
   }
 
@@ -301,30 +306,31 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
     };
   });
 
-  const rules = getSessionizationRules(db);
+  const rules = await getSessionizationRulesAsync(db);
   const fileStat = fs.statSync(filePath);
   const batchCode = `PHASE-B-HIST-${Date.now().toString(36).toUpperCase()}`;
 
-  const result = withTransaction(db, () => {
+  const result = await adb.transaction(async (tx) => {
     // 1. Create audit batch record
-    const batchInfo = db.prepare(`
+    const batchRow = await tx.get(`
       INSERT INTO dataset_imports (
         batch_code, dataset_key, worksheet_name, file_name, file_format, file_size_bytes,
         import_mode, status, total_rows, inserted_rows, updated_rows, rejected_rows,
         imported_by, imported_by_email
       ) VALUES (?, 'phase_b_historical_bundle', '7-sheets', ?, 'xlsx', ?, 'upsert', 'committed', ?, 0, 0, 0, ?, ?)
-    `).run(
+      RETURNING id
+    `, [
       batchCode,
       path.basename(filePath),
       fileStat.size,
       validatedReaderEvents.length + validatedMirrorSessions.length + validatedMirrorEvents.length + validatedPos.length + validatedDailySummaries.length + deviceConfigRows.length + simulationConfigRows.length,
       importedBy,
       importedByEmail
-    );
-    const importBatchId = Number(batchInfo.lastInsertRowid);
+    ]);
+    const importBatchId = Number(batchRow.id);
 
     // 2. Ensure historical simulation run record (protected from reset)
-    db.prepare(`
+    await tx.run(`
       INSERT INTO simulation_runs (
         run_code, is_baseline, status, scenario, seed, speed,
         signal_loss_threshold_sec, return_threshold_sec,
@@ -339,17 +345,17 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         events_processed = excluded.events_processed,
         config_json = excluded.config_json,
         data_source = 'imported'
-    `).run(
+    `, [
       rules.signalLossThresholdSec,
       rules.returnRuleThresholdSec,
       validatedReaderEvents.length,
       validatedReaderEvents.filter((e) => e.status === 'processed').length,
       JSON.stringify({ source: path.basename(filePath), windowDays: 30, ending: '2026-12-07' })
-    );
-    const histRunId = db.prepare(`SELECT id FROM simulation_runs WHERE run_code = 'SIM-HIST-MASTER-30D'`).get().id;
+    ]);
+    const histRunId = (await tx.get(`SELECT id FROM simulation_runs WHERE run_code = 'SIM-HIST-MASTER-30D'`)).id;
 
     // 3. Configure Devices from Device_Config (ZXO-01..03, Mirror-01..02) in rfid_readers & reader_zone_assignments
-    const upsertReader = db.prepare(`
+    const upsertReaderSql = `
       INSERT INTO rfid_readers (
         reader_code, name, model, store_id, store_zone_id,
         integration_mode, pipeline, is_live_hardware, status,
@@ -367,8 +373,8 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         config_json = excluded.config_json,
         deleted_at = NULL,
         is_active = 1,
-        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    `);
+        updated_at = ${nowUtcExpr}
+    `;
 
     const readerZoneCover = {
       'ZXO-01': [z05, z01, z02, z07, z08, z09, z06],
@@ -378,10 +384,11 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
       'Mirror-02': [z10, z01, z03, z07, z08, z09],
     };
 
-    const insertZoneAssign = db.prepare(`
-      INSERT OR IGNORE INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active)
+    const insertZoneAssignSql = `
+      INSERT INTO reader_zone_assignments (reader_id, store_zone_id, priority, is_active)
       VALUES (?, ?, ?, 1)
-    `);
+      ON CONFLICT DO NOTHING
+    `;
 
     const readerIdByCode = new Map();
     const deviceConfigsClean = [];
@@ -399,7 +406,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
       const model = isMirror ? 'RFID Smart Mirror (SIMULATED)' : 'Skanixa ZX-O (SIMULATED)';
       const friendlyName = `${devName} — ${assignedZoneLabel} (${code})`;
 
-      upsertReader.run(
+      await tx.run(upsertReaderSql, [
         code,
         friendlyName,
         model,
@@ -414,12 +421,14 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
           dataStatus,
           simulated: true,
         })
-      );
-      const readerRow = db.prepare(`SELECT id FROM rfid_readers WHERE reader_code = ?`).get(code);
+      ]);
+      const readerRow = await tx.get(`SELECT id FROM rfid_readers WHERE reader_code = ?`, [code]);
       readerIdByCode.set(code, readerRow.id);
 
-      db.prepare(`DELETE FROM reader_zone_assignments WHERE reader_id = ?`).run(readerRow.id);
-      zonesList.forEach((z, idx) => insertZoneAssign.run(readerRow.id, z.id, idx + 1));
+      await tx.run(`DELETE FROM reader_zone_assignments WHERE reader_id = ?`, [readerRow.id]);
+      for (let idx = 0; idx < zonesList.length; idx += 1) {
+        await tx.run(insertZoneAssignSql, [readerRow.id, zonesList[idx].id, idx + 1]);
+      }
 
       deviceConfigsClean.push({
         deviceId: code,
@@ -438,19 +447,19 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
       notes: cellScalar(r.Notes),
     }));
 
-    const upsertSetting = db.prepare(`
+    const upsertSettingSql = `
       INSERT INTO system_settings (setting_key, setting_value, value_type, category, description)
       VALUES (?, ?, ?, 'rfid', ?)
       ON CONFLICT(setting_key) DO UPDATE SET
         setting_value = excluded.setting_value,
-        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    `);
+        updated_at = ${nowUtcExpr}
+    `;
 
-    upsertSetting.run('phase_b_device_config', JSON.stringify(deviceConfigsClean), 'json', 'Simulated Skanixa ZX-O & Smart Mirror configuration from Phase B');
-    upsertSetting.run('phase_b_simulation_config', JSON.stringify(simConfigClean), 'json', 'Historical + Live Simulation configuration from Phase B');
+    await tx.run(upsertSettingSql, ['phase_b_device_config', JSON.stringify(deviceConfigsClean), 'json', 'Simulated Skanixa ZX-O & Smart Mirror configuration from Phase B']);
+    await tx.run(upsertSettingSql, ['phase_b_simulation_config', JSON.stringify(simConfigClean), 'json', 'Historical + Live Simulation configuration from Phase B']);
 
     // Update Smart Mirror config to point to Store 1 Z10 and Mirror-01 while preserving flags
-    const existingSmRaw = db.prepare(`SELECT setting_value FROM system_settings WHERE setting_key = 'smart_mirror_config'`).get()?.setting_value;
+    const existingSmRaw = (await tx.get(`SELECT setting_value FROM system_settings WHERE setting_key = 'smart_mirror_config'`))?.setting_value;
     let existingSm = {};
     try { existingSm = existingSmRaw ? JSON.parse(existingSmRaw) : {}; } catch { existingSm = {}; }
     const nextSmCfg = {
@@ -467,10 +476,10 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
       sizeRequestEnabled: existingSm.sizeRequestEnabled ?? true,
       colorRequestEnabled: existingSm.colorRequestEnabled ?? true,
     };
-    upsertSetting.run('smart_mirror_config', JSON.stringify(nextSmCfg), 'json', 'RFID Smart Mirror fitting-room configuration');
+    await tx.run(upsertSettingSql, ['smart_mirror_config', JSON.stringify(nextSmCfg), 'json', 'RFID Smart Mirror fitting-room configuration']);
 
     // 4. Import POS_Sales (617 rows) into pos_transactions (idempotent upsert on transaction_ref)
-    const upsertPos = db.prepare(`
+    const upsertPosSql = `
       INSERT INTO pos_transactions (
         transaction_ref, store_id, product_id, variant_id, sku, rfid_tag_id,
         quantity, amount, currency, payment_method, transaction_status, source_label,
@@ -492,15 +501,15 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         data_source = 'imported',
         data_source_label = 'SIMULATED_SYNTHETIC',
         import_batch_id = excluded.import_batch_id
-    `);
+    `;
 
     let posInserted = 0;
     let posUpdated = 0;
-    const existingPosRefs = new Set(db.prepare(`SELECT transaction_ref FROM pos_transactions WHERE data_source = 'imported'`).all().map((r) => r.transaction_ref));
+    const existingPosRefs = new Set((await tx.all(`SELECT transaction_ref FROM pos_transactions WHERE data_source = 'imported'`)).map((r) => r.transaction_ref));
     for (const p of validatedPos) {
       if (existingPosRefs.has(p.txRef)) posUpdated += 1;
       else posInserted += 1;
-      upsertPos.run(
+      await tx.run(upsertPosSql, [
         p.txRef,
         store.id,
         p.tagRow.product_id,
@@ -515,17 +524,17 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         p.purchasedAt,
         histRunId,
         importBatchId
-      );
+      ]);
     }
 
     // Reload imported POS rows indexed by rfid_tag_id for evidence-based session matching
     const posByTagId = new Map();
-    for (const pr of db.prepare(`
+    for (const pr of await tx.all(`
       SELECT id, transaction_ref, rfid_tag_id, quantity, transaction_status, purchased_at
       FROM pos_transactions
       WHERE data_source = 'imported'
       ORDER BY purchased_at ASC
-    `).all()) {
+    `)) {
       if (!posByTagId.has(pr.rfid_tag_id)) posByTagId.set(pr.rfid_tag_id, []);
       posByTagId.get(pr.rfid_tag_id).push({ ...pr, ms: Date.parse(pr.purchased_at), used: false });
     }
@@ -549,8 +558,8 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
     };
 
     // 5. Import Reader_Events (6,319 rows) into rfid_events (preserving timestamps & marking TAG_REPEATED as duplicate)
-    const existingEventUids = new Set(db.prepare(`SELECT event_uid FROM rfid_events WHERE event_uid IS NOT NULL`).all().map((r) => r.event_uid));
-    const insertReaderEvent = db.prepare(`
+    const existingEventUids = new Set((await tx.all(`SELECT event_uid FROM rfid_events WHERE event_uid IS NOT NULL`)).map((r) => r.event_uid));
+    const insertReaderEventSql = `
       INSERT INTO rfid_events (
         event_uid, tag_epc, rfid_tag_id, product_id, variant_id, sku,
         store_id, store_zone_id, rfid_reader_id, reader_code, device_name,
@@ -558,7 +567,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         is_simulated, event_type, raw_event_type, read_count, simulation_batch_id,
         pipeline, simulation_run_id, is_baseline, data_source_label, data_source, import_batch_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'simulator', ?, 1, ?, ?, ?, ?, 'synthetic', ?, 0, 'SIMULATED_SYNTHETIC', 'imported', ?)
-    `);
+    `;
 
     let readerEventsInserted = 0;
     let readerEventsSkipped = 0;
@@ -568,7 +577,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         continue;
       }
       const readerId = readerIdByCode.get(ev.readerCode) || null;
-      insertReaderEvent.run(
+      await tx.run(insertReaderEventSql, [
         ev.eventUid,
         ev.tagRow.epc,
         ev.tagRow.id,
@@ -590,17 +599,17 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         ev.simulationBatchId,
         histRunId,
         importBatchId
-      );
+      ]);
       readerEventsInserted += 1;
       existingEventUids.add(ev.eventUid);
     }
 
     // 6. Import Mirror_Sessions (1,566 rows) + linked Smart Mirror interaction_sessions
     const existingMirrorSessByUid = new Map(
-      db.prepare(`SELECT id, mirror_session_uid, interaction_session_id FROM mirror_sessions`).all().map((r) => [r.mirror_session_uid, r])
+      (await tx.all(`SELECT id, mirror_session_uid, interaction_session_id FROM mirror_sessions`)).map((r) => [r.mirror_session_uid, r])
     );
 
-    const insertMirrorSess = db.prepare(`
+    const insertMirrorSessSql = `
       INSERT INTO mirror_sessions (
         mirror_session_uid, session_start, session_end, duration_sec,
         rfid_tag_id, tag_epc, product_id, variant_id, sku, department,
@@ -608,9 +617,10 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         primary_interaction, mirror_outcome, customer_ref, interaction_session_id,
         is_simulated, data_source, data_source_label, import_batch_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'imported', 'SIMULATED_SYNTHETIC', ?)
-    `);
+      RETURNING id
+    `;
 
-    const insertInteractionSess = db.prepare(`
+    const insertInteractionSessSql = `
       INSERT INTO interaction_sessions (
         session_code, rfid_tag_id, product_id, variant_id, sku,
         store_id, store_zone_id, rfid_reader_id, previous_zone_id,
@@ -620,7 +630,8 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         pipeline, simulation_run_id, is_baseline, last_successful_detection_at,
         data_source, data_source_label
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, 'closed', 1, ?, ?, ?, ?, 1, 'synthetic', ?, 0, ?, 'imported', 'SIMULATED_SYNTHETIC')
-    `);
+      RETURNING id
+    `;
 
     const mirrorChildCounts = new Map();
     for (const me of validatedMirrorEvents) {
@@ -662,7 +673,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
       const detCount = Math.max(1, mirrorChildCounts.get(ms.mirrorSessionUid) || 1);
       const cls = classifyDuration(ms.durationSec, rules);
       const sessCode = `PHB-MS-${ms.mirrorSessionUid}`;
-      const isessInfo = insertInteractionSess.run(
+      const isessRow = await tx.get(insertInteractionSessSql, [
         sessCode,
         ms.tagRow.id,
         ms.tagRow.product_id,
@@ -682,11 +693,11 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         posId,
         histRunId,
         ms.sessionEnd
-      );
-      const interactionSessionId = Number(isessInfo.lastInsertRowid);
+      ]);
+      const interactionSessionId = Number(isessRow.id);
       interactionSessionsFromMirror += 1;
 
-      const msInfo = insertMirrorSess.run(
+      const msRow = await tx.get(insertMirrorSessSql, [
         ms.mirrorSessionUid,
         ms.sessionStart,
         ms.sessionEnd,
@@ -707,9 +718,9 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         ms.customerRef,
         interactionSessionId,
         importBatchId
-      );
+      ]);
       existingMirrorSessByUid.set(ms.mirrorSessionUid, {
-        id: Number(msInfo.lastInsertRowid),
+        id: Number(msRow.id),
         mirror_session_uid: ms.mirrorSessionUid,
         interaction_session_id: interactionSessionId,
       });
@@ -717,14 +728,14 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
     }
 
     // 7. Import Mirror_Events (5,432 rows)
-    const existingMirrorEventUids = new Set(db.prepare(`SELECT mirror_event_uid FROM mirror_events`).all().map((r) => r.mirror_event_uid));
-    const insertMirrorEvent = db.prepare(`
+    const existingMirrorEventUids = new Set((await tx.all(`SELECT mirror_event_uid FROM mirror_events`)).map((r) => r.mirror_event_uid));
+    const insertMirrorEventSql = `
       INSERT INTO mirror_events (
         mirror_event_uid, mirror_session_id, mirror_session_uid, event_timestamp,
         mirror_reader_id, mirror_code, rfid_tag_id, tag_epc, product_id, variant_id, sku,
         event_type, event_result, store_id, is_simulated, data_source, data_source_label, import_batch_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'imported', 'SIMULATED_SYNTHETIC', ?)
-    `);
+    `;
 
     let mirrorEventsInserted = 0;
     let mirrorEventsSkipped = 0;
@@ -735,7 +746,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
       }
       const sessRef = existingMirrorSessByUid.get(me.mirrorSessionUid);
       const mirrorReaderId = readerIdByCode.get(me.mirrorCode) || null;
-      insertMirrorEvent.run(
+      await tx.run(insertMirrorEventSql, [
         me.mirrorEventUid,
         sessRef ? sessRef.id : null,
         me.mirrorSessionUid,
@@ -751,16 +762,17 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         me.eventResult,
         store.id,
         importBatchId
-      );
+      ]);
       mirrorEventsInserted += 1;
       existingMirrorEventUids.add(me.mirrorEventUid);
     }
 
     // 8. Sessionize non-duplicate Reader_Events into interaction_sessions cleanly (only once if not already built)
-    const existingReaderSessions = db.prepare(`
+    const existingReaderSessionsRow = await tx.get(`
       SELECT COUNT(*) AS cnt FROM interaction_sessions
       WHERE simulation_run_id = ? AND data_source = 'imported' AND rule_version = 'phase_b_reader_v1'
-    `).get(histRunId).cnt;
+    `, [histRunId]);
+    const existingReaderSessions = Number(existingReaderSessionsRow?.cnt || 0);
 
     let interactionSessionsFromReaders = 0;
     if (existingReaderSessions === 0) {
@@ -782,7 +794,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         eventsByTag.get(ev.tagRow.id).push(ev);
       }
 
-      const insertReaderSess = db.prepare(`
+      const insertReaderSessSql = `
         INSERT INTO interaction_sessions (
           session_code, rfid_tag_id, product_id, variant_id, sku,
           store_id, store_zone_id, rfid_reader_id, previous_zone_id,
@@ -792,7 +804,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
           pipeline, simulation_run_id, is_baseline, last_successful_detection_at,
           data_source, data_source_label
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', 1, 'phase_b_reader_v1', ?, ?, ?, ?, 'synthetic', ?, 0, ?, 'imported', 'SIMULATED_SYNTHETIC')
-      `);
+      `;
 
       let readerSessSeq = 0;
 
@@ -873,7 +885,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
               : null;
 
           readerSessSeq += 1;
-          insertReaderSess.run(
+          await tx.run(insertReaderSessSql, [
             `PHB-RE-${tagId}-${readerSessSeq}`,
             tagId,
             g.ev.tagRow.product_id,
@@ -895,7 +907,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
             isQualified,
             histRunId,
             g.lastTs
-          );
+          ]);
           interactionSessionsFromReaders += 1;
           prevSessionZone = g.zone;
           prevSessionLastMs = g.lastMs;
@@ -904,7 +916,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
     }
 
     // 9. Import Daily_Summary (30 rows)
-    const upsertDaily = db.prepare(`
+    const upsertDailySql = `
       INSERT INTO historical_daily_summaries (
         summary_date, store_id, reader_event_count, mirror_session_count, pos_transaction_count,
         is_simulated, data_source, data_status, import_batch_id
@@ -915,20 +927,20 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         pos_transaction_count = excluded.pos_transaction_count,
         data_status = excluded.data_status,
         import_batch_id = excluded.import_batch_id,
-        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    `);
+        updated_at = ${nowUtcExpr}
+    `;
 
-    const existingDates = new Set(db.prepare(`SELECT summary_date FROM historical_daily_summaries`).all().map((r) => r.summary_date));
+    const existingDates = new Set((await tx.all(`SELECT summary_date FROM historical_daily_summaries`)).map((r) => r.summary_date));
     let dailyInserted = 0;
     let dailyUpdated = 0;
     for (const d of validatedDailySummaries) {
       if (existingDates.has(d.summaryDate)) dailyUpdated += 1;
       else dailyInserted += 1;
-      upsertDaily.run(d.summaryDate, store.id, d.readerEventCount, d.mirrorSessionCount, d.posTransactionCount, d.dataStatus, importBatchId);
+      await tx.run(upsertDailySql, [d.summaryDate, store.id, d.readerEventCount, d.mirrorSessionCount, d.posTransactionCount, d.dataStatus, importBatchId]);
     }
 
     // 10. Refresh reader counters
-    db.exec(`
+    await tx.exec(`
       UPDATE rfid_readers
       SET total_events = (SELECT COUNT(*) FROM rfid_events WHERE rfid_events.rfid_reader_id = rfid_readers.id),
           last_event_at = COALESCE((SELECT MAX(event_timestamp) FROM rfid_events WHERE rfid_events.rfid_reader_id = rfid_readers.id), last_event_at)
@@ -937,12 +949,12 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
 
     const totalInserted = posInserted + readerEventsInserted + mirrorSessionsInserted + mirrorEventsInserted + dailyInserted;
     const totalUpdated = posUpdated + dailyUpdated;
-    db.prepare(`UPDATE dataset_imports SET inserted_rows = ?, updated_rows = ? WHERE id = ?`).run(totalInserted, totalUpdated, importBatchId);
+    await tx.run(`UPDATE dataset_imports SET inserted_rows = ?, updated_rows = ? WHERE id = ?`, [totalInserted, totalUpdated, importBatchId]);
 
-    db.prepare(`
+    await tx.run(`
       INSERT INTO audit_logs (actor_user_id, actor_email, action, resource_type, resource_id, metadata_json)
       VALUES (?, ?, 'phase_b.historical_import', 'dataset_import', ?, ?)
-    `).run(
+    `, [
       importedBy,
       importedByEmail,
       batchCode,
@@ -961,7 +973,7 @@ export async function importPhaseBHistoricalData(db, filePath, { importedBy = nu
         interactionSessionsFromMirror,
         interactionSessionsFromReaders,
       })
-    );
+    ]);
 
     return {
       batchCode,

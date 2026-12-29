@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -25,6 +25,7 @@ import { useToast } from '../context/ToastContext.jsx';
 import { useWebSocket } from '../context/WebSocketContext.jsx';
 import DressDetailDrawer from '../components/DressDetailDrawer.jsx';
 import { DEPARTMENT_SHORT_LABELS } from '../utils/catalogueTaxonomy.js';
+import { applyOptimisticRankingUpdate, canOptimisticallyApplyScan, createLatestRequestGuard } from '../utils/liveScanSync.js';
 import {
   BiToolbar,
   Button,
@@ -129,19 +130,28 @@ export default function ExecutiveDashboard() {
   const [eventPage, setEventPage] = useState(1);
   const [inspectedEvent, setInspectedEvent] = useState(null);
 
+  const reqGuardRef = useRef(createLatestRequestGuard());
+  const seenScanKeysRef = useRef(new Set());
   const loadDashboard = useCallback(async (isRefresh = false) => {
+    const seq = reqGuardRef.current.next();
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     setError('');
     try {
       const qs = buildQuery(effectiveFilters);
       const execRes = await apiRequest(`/api/analytics/executive${qs}`);
-      setData(execRes);
+      if (reqGuardRef.current.isCurrent(seq)) {
+        setData(execRes);
+      }
     } catch (err) {
-      setError(err.message);
+      if (reqGuardRef.current.isCurrent(seq)) {
+        setError(err.message);
+      }
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reqGuardRef.current.isCurrent(seq)) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [effectiveFilters]);
 
@@ -150,12 +160,12 @@ export default function ExecutiveDashboard() {
   }, [loadDashboard]);
 
   useEffect(() => {
-    apiRequest('/api/products?pageSize=300')
+    apiRequest('/api/catalog/products?pageSize=300')
       .then((res) => {
         if (Array.isArray(res?.items)) setProductOptions(res.items);
       })
       .catch(() => {});
-    apiRequest('/api/categories')
+    apiRequest('/api/catalog/categories')
       .then((res) => {
         if (Array.isArray(res?.items)) setCategories(res.items);
         else if (Array.isArray(res)) setCategories(res);
@@ -185,11 +195,24 @@ export default function ExecutiveDashboard() {
   useEffect(() => {
     const unsub1 = subscribe('rfid:reader_status', () => loadDashboard(true));
     const unsub2 = subscribe('simulation:state', () => loadDashboard(true));
+    const unsub3 = subscribe('hardware_uid_scan', (msg) => {
+      const scan = msg?.payload || msg;
+      if (!scan?.sessionRecorded || !scan?.productId) return;
+      if (effectiveFilters.dataSource === 'simulated') return;
+
+      if (canOptimisticallyApplyScan(scan, effectiveFilters)) {
+        setData((prev) => applyOptimisticRankingUpdate(prev, scan, seenScanKeysRef.current));
+      }
+
+      // Always refresh authoritative filtered analytics in background
+      loadDashboard(true);
+    });
     return () => {
       unsub1();
       unsub2();
+      unsub3();
     };
-  }, [subscribe, loadDashboard]);
+  }, [subscribe, loadDashboard, effectiveFilters]);
 
   async function handleQuickExport() {
     setExporting(true);

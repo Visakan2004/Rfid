@@ -28,18 +28,22 @@ export function createAuthMiddleware(authService, config) {
     res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
   }
 
-  function authenticate(req, res, next) {
-    const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
-    const validated = authService.validateSession(rawToken);
-    if (!validated) {
-      return res.status(401).json({
-        error: 'UNAUTHORIZED',
-        message: 'Authentication required. Please sign in.',
-      });
-    }
+  async function authenticate(req, res, next) {
+    try {
+      const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
+      const validated = await authService.validateSession(rawToken);
+      if (!validated) {
+        return res.status(401).json({
+          error: 'UNAUTHORIZED',
+          message: 'Authentication required. Please sign in.',
+        });
+      }
 
-    req.auth = validated;
-    return next();
+      req.auth = validated;
+      return next();
+    } catch (err) {
+      return next(err);
+    }
   }
 
   function verifyCsrf(req, res, next) {

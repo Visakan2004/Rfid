@@ -107,7 +107,7 @@ test('Simplified 5-Area 3D Store, Trial Rooms, Embedded Smart Mirrors & POS Bill
 
   await t.test('live fitting_room simulation links trial room + mirror session without overwriting history or creating duplicates', async () => {
     const beforeBaseline = db.prepare(`SELECT COUNT(*) AS c FROM interaction_sessions WHERE is_baseline = 1`).get().c;
-    const simState = simulationService.startSimulation({
+    const simState = await simulationService.startSimulation({
       scenario: 'fitting_room_interaction',
       speed: 2,
       totalSteps: 2,

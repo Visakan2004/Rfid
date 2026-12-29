@@ -14,7 +14,8 @@
     "start": "NODE_ENV=production node server/index.js",
     "migrate": "node server/db/migrate.js",
     "seed": "node server/db/seed.js",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "test:postgres-connection": "node scripts/test-postgres-connection.mjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -28,6 +29,7 @@
     "lucide-react": "^0.487.0",
     "multer": "^1.4.5-lts.2",
     "pdfkit": "^0.16.0",
+    "pg": "^8.23.1",
     "react": "^19.1.0",
     "react-chartjs-2": "^5.3.0",
     "react-dom": "^19.1.0",

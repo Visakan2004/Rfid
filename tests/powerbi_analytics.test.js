@@ -237,4 +237,36 @@ test('Power BI Interactive Analytics System Suite', async (t) => {
     const durSeries = getDurationBandColors(['0-15s', '16-45s', '46-90s', '91-180s', '180s+']);
     assert.equal(new Set(durSeries).size, durSeries.length);
   });
+
+  await t.test('verifies 5-department catalog counts, bounded tryOnConversionRate, POS net sales, and product dataSource scoping', async () => {
+    const execAll = await (await fetch(`${ctx.baseUrl}/api/analytics/executive?datePreset=30d`, { headers })).json();
+    const convKpi = execAll.kpis?.find((k) => k.id === 'try_on_conversion');
+    if (convKpi && convKpi.value !== null && convKpi.value !== undefined) {
+      assert.ok(convKpi.value >= 0 && convKpi.value <= 100, `Conversion rate out of bounds: ${convKpi.value}`);
+    }
+
+    // POS gross/returned/net consistency
+    const simPos = execAll.simulatedPosMetrics;
+    if (simPos?.available) {
+      assert.equal(simPos.netUnitsSold, simPos.unitsSold - simPos.returnedUnits);
+      assert.ok(simPos.grossRevenue >= simPos.netRevenue);
+      assert.equal(Number((Math.max(0, simPos.grossRevenue - simPos.returnedAmount)).toFixed(2)), simPos.netRevenue);
+    }
+
+    // Consolidated kids department + sub-departments (boys, girls, baby) catalog & tagged counts
+    const kidsExec = await (await fetch(`${ctx.baseUrl}/api/analytics/executive?datePreset=30d&department=kids`, { headers })).json();
+    assert.ok(kidsExec.departmentComparison.women.totalCatalogProducts > 0);
+    assert.ok(kidsExec.departmentComparison.men.totalCatalogProducts > 0);
+    assert.equal(
+      kidsExec.departmentComparison.kids.totalCatalogProducts,
+      kidsExec.departmentComparison.boys.totalCatalogProducts +
+        kidsExec.departmentComparison.girls.totalCatalogProducts +
+        kidsExec.departmentComparison.baby.totalCatalogProducts
+    );
+
+    // Product intelligence respects dataSource=live vs simulated for POS sales
+    const prodLive = await (await fetch(`${ctx.baseUrl}/api/analytics/products?datePreset=30d&dataSource=live`, { headers })).json();
+    const totalLivePosUnits = prodLive.products.reduce((acc, p) => acc + Number(p.pos_units_sold || 0), 0);
+    assert.equal(totalLivePosUnits, 0);
+  });
 });

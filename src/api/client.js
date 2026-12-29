@@ -15,7 +15,7 @@ export class ApiError extends Error {
 }
 
 export async function apiRequest(path, options = {}) {
-  const { method = 'GET', body, headers = {}, rawResponse = false } = options;
+  const { method = 'GET', body, headers = {}, rawResponse = false, timeoutMs = 25000, signal: externalSignal } = options;
   const reqHeaders = { ...headers };
 
   if (body && !(body instanceof FormData)) {
@@ -29,12 +29,42 @@ export async function apiRequest(path, options = {}) {
     }
   }
 
-  const res = await fetch(path, {
-    method,
-    credentials: 'include',
-    headers: reqHeaders,
-    body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', () => controller.abort(externalSignal.reason), { once: true });
+    }
+  }
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: 'include',
+      headers: reqHeaders,
+      body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut || err?.name === 'AbortError') {
+      throw new ApiError(408, 'REQUEST_TIMEOUT', 'Request timed out. The server took too long to respond.');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   if (rawResponse) {
     if (!res.ok) {

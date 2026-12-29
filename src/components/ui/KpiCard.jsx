@@ -68,60 +68,82 @@ export function KpiCard({
   const isNegative = hasChange && changePct < 0;
   const animatedValue = useAnimatedNumber(isMissing ? 'N/A' : value);
 
-  const Wrapper = onClick ? 'button' : 'div';
+  const isClickable = Boolean(onClick);
   const dotColor =
     statusDot === 'online'
-      ? 'bg-[#15966A]'
+      ? 'bg-[#16A34A]'
       : statusDot === 'warning'
-        ? 'bg-[#D99020]'
+        ? 'bg-[#D97706]'
         : statusDot === 'offline'
-          ? 'bg-[#DC4C4C]'
+          ? 'bg-[#DC2626]'
           : null;
 
+  const handleCardKeyDown = isClickable
+    ? (e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onClick(e);
+        }
+      }
+    : undefined;
+
   return (
-    <Wrapper
-      type={onClick ? 'button' : undefined}
-      onClick={onClick || undefined}
-      className={`group h-full w-full bg-white rounded-xl border border-[#E5EAF1] shadow-[0_1px_2px_rgba(23,43,77,0.04)] p-4 sm:p-5 text-left flex flex-col justify-between transition-all duration-150 hover:border-[#2864DC]/55 hover:shadow-sm ${onClick ? 'cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#2864DC]/25' : ''
-        }`}
+    <div
+      role={isClickable ? 'button' : undefined}
+      tabIndex={isClickable ? 0 : undefined}
+      onClick={isClickable ? onClick : undefined}
+      onKeyDown={handleCardKeyDown}
+      className={`group h-full w-full bg-white rounded-xl border border-[#E2E8F0] shadow-[0_1px_2px_rgba(15,23,42,0.04)] p-3.5 sm:p-4 text-left flex flex-col justify-between transition-all duration-150 hover:border-[#2563EB]/50 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)] ${
+        isClickable ? 'cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB]/30' : ''
+      }`}
     >
       {/* Top Row: Compact Icon Badge + Metric Title */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           {Icon && (
-            <div className="w-8 h-8 rounded-lg bg-[#EAF1FF] group-hover:bg-[#DCE8FF] text-[#2864DC] flex items-center justify-center shrink-0 transition-colors">
-              <Icon className="w-4 h-4" aria-hidden="true" />
+            <div className="w-7 h-7 rounded-lg bg-[#EFF6FF] group-hover:bg-[#DBEAFE] text-[#2563EB] flex items-center justify-center shrink-0 transition-colors">
+              <Icon className="w-3.5 h-3.5" aria-hidden="true" />
             </div>
           )}
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1 min-w-0">
             {dotColor && <span className={`w-2 h-2 rounded-full ${dotColor} shrink-0`} aria-hidden="true" />}
-            <span className="text-[12px] font-medium text-[#718096] group-hover:text-[#172B4D] leading-snug transition-colors truncate">
+            <span className="text-[12px] font-medium text-[#64748B] group-hover:text-[#0F172A] leading-snug transition-colors truncate">
               {title}
             </span>
-            {tooltip && <InfoTooltip text={tooltip} />}
+            {tooltip && (
+              <span
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+                className="inline-flex shrink-0"
+              >
+                <InfoTooltip text={tooltip} />
+              </span>
+            )}
           </div>
         </div>
-        {onClick && (
-          <ArrowRight className="w-3.5 h-3.5 text-[#2864DC] opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all shrink-0" aria-hidden="true" />
+        {isClickable && (
+          <ArrowRight className="w-3.5 h-3.5 text-[#2563EB] opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all shrink-0" aria-hidden="true" />
         )}
       </div>
 
-      {/* Middle Row: 28px Bold Tabular KPI Number + Sparkline */}
-      <div className="mt-3.5 flex items-end justify-between gap-3">
+      {/* Middle Row: 26px Bold Tabular KPI Number + Sparkline */}
+      <div className="mt-2.5 flex items-end justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-baseline gap-1.5 flex-wrap">
             <span
-              className={`text-[28px] font-bold tracking-[-0.025em] leading-none tabular-nums ${isMissing ? 'text-[#94A3B8]' : 'text-[#172B4D]'
-                }`}
+              className={`text-[25px] sm:text-[26px] font-bold tracking-[-0.025em] leading-none tabular-nums ${
+                isMissing ? 'text-[#94A3B8]' : 'text-[#0F172A]'
+              }`}
             >
               {isMissing ? 'N/A' : typeof animatedValue === 'number' ? animatedValue.toLocaleString() : animatedValue}
             </span>
             {!isMissing && unit && typeof value === 'number' && (
-              <span className="text-[12px] font-medium text-[#718096]">{unit}</span>
+              <span className="text-[11.5px] font-medium text-[#64748B]">{unit}</span>
             )}
           </div>
           {subValue && (
-            <p className="text-[12px] text-[#718096] mt-1.5 truncate" title={subValue}>{subValue}</p>
+            <p className="text-[11.5px] text-[#64748B] mt-1 truncate" title={subValue}>{subValue}</p>
           )}
         </div>
 
@@ -129,7 +151,7 @@ export function KpiCard({
       </div>
 
       {(provenance || dataSource) && (
-        <div className="mt-2.5 flex items-center justify-between gap-2 text-[10.5px]">
+        <div className="mt-2 flex items-center justify-between gap-2 text-[10.5px]">
           {dataSource && (
             <span className="text-[#64748B] truncate" title={dataSource}>{dataSource}</span>
           )}
@@ -143,15 +165,15 @@ export function KpiCard({
 
       {/* Bottom Row: Compact Delta Trend Pill + Previous Period Value */}
       {(!hideComparison || hasChange) && (
-        <div className="mt-3.5 pt-2.5 border-t border-[#F1F5F9] flex items-center justify-between gap-2">
+        <div className="mt-2.5 pt-2 border-t border-[#F1F5F9] flex items-center justify-between gap-2">
           {hasChange ? (
             <>
               <span
                 className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums shrink-0 ${isPositive
-                    ? 'bg-[#EAF1FF] text-[#2864DC]'
+                    ? 'bg-[#F0FDF4] text-[#16A34A]'
                     : isNegative
-                      ? 'bg-[#FEF2F2] text-[#DC4C4C]'
-                      : 'bg-[#F6F8FC] text-[#718096]'
+                      ? 'bg-[#FEF2F2] text-[#DC2626]'
+                      : 'bg-[#F8FAFC] text-[#64748B]'
                   }`}
               >
                 {isPositive ? (
@@ -177,7 +199,7 @@ export function KpiCard({
           )}
         </div>
       )}
-    </Wrapper>
+    </div>
   );
 }
 

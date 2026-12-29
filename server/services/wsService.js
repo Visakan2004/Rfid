@@ -16,25 +16,30 @@ export function createWsService(server, authService, logger) {
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set();
 
-  server.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url || '/', 'http://localhost');
-    if (url.pathname !== '/ws') {
-      socket.destroy();
-      return;
-    }
+  server.on('upgrade', async (request, socket, head) => {
+    try {
+      const url = new URL(request.url || '/', 'http://localhost');
+      if (url.pathname !== '/ws') {
+        socket.destroy();
+        return;
+      }
 
-    const cookies = parseCookieHeader(request.headers.cookie || '');
-    const session = authService.validateSession(cookies[SESSION_COOKIE_NAME]);
-    if (!session) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
+      const cookies = parseCookieHeader(request.headers.cookie || '');
+      const session = await authService.validateSession(cookies[SESSION_COOKIE_NAME]);
+      if (!session) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
 
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      ws.auth = session;
-      wss.emit('connection', ws, request);
-    });
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        ws.auth = session;
+        wss.emit('connection', ws, request);
+      });
+    } catch (err) {
+      logger?.error('WebSocket upgrade failed', { message: err.message });
+      socket.destroy();
+    }
   });
 
   wss.on('connection', (ws) => {
